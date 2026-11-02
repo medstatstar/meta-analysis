@@ -61,7 +61,7 @@
 
 ## 2. ① 方向判断 → 委托 ct-literature 全面检索
 
-- **本技能侧已有**：`topic-selection.md` 的 4 维评分（临床/可行性/数据/新颖性，任一 ≤2 一票否决）+ R1–R7 交叉检查 + `generate_topic_report.py`，以及**选题门控** `scripts/topic_gate.py`（确定性检测 ct-literature 是否安装并路由）。
+- **本技能侧已有**：`topic-selection.md` 的 6 维评分（临床/可行性/数据/新颖性/异质性可控性/偏倚与可重复性，任一 ≤2 一票否决）+ R1–R7 交叉检查 + `generate_topic_report.py`，以及**选题门控** `scripts/topic_gate.py`（确定性检测 ct-literature 是否安装并路由）。
 - **选题门控（必读）**：进入选题轨第一步先跑 `python scripts/topic_gate.py --topic "<topic>"`：
   - ct-literature **已安装** → 直接调用它做全面检索（见下方命令），其 `.merged.json` 作为 Stage 4 新颖性证据；
   - ct-literature **未安装** → AskUserQuestion 询问「安装后继续 / 简单分析」；选简单分析则直接调 **ct-search 远端服务**（`adapters/ctsearch_client.py search --source europepmc ...`），无需安装 ct-literature；
@@ -71,9 +71,12 @@
   ```bash
   python <ct-literature>/scripts/ct_literature.py \
       --topic "osimertinib advanced NSCLC" --review-type meta-analysis \
-      --with-europepmc --with-semantic-scholar --year-from 2018 --safety --prisma --run \
+      --with-europepmc --with-semantic-scholar --year-from 2018 --prisma --run \
       --out-dir ./lit
   ```
+  > ⚠️ `--cochrane` / `--safety` 都不要加：前者是「仅 CDSR」聚焦模式（丢弃全部非 Cochrane
+  > 记录），后者是安全性偏向模式（AE/PV lane + 安全词命中无条件纳入）。Cochrane 层命中数
+  > 用 `literature_probe.py --layer cochrane` 单独取。
   产出的 `lit_report.html` / `lit_report.xlsx` / `.merged.json` 作为选题报告的新颖性证据补充。
 
 - **边界**：PROSPERO 注册库、非英文数据库仍属「引导人工」步骤（ct-literature `--with-prospero` 为保留接口，无 token 时静默跳过，不声称可用）。

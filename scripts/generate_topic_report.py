@@ -19,6 +19,7 @@ import argparse
 import html
 import json
 import os as _os
+import re
 import sys
 from datetime import date
 
@@ -46,16 +47,29 @@ VERDICT_ZH = {
     "hold": "暂缓",
     "not_recommended": "不建议",
     "veto": "一票否决",
+    "unverified": "未验证（探针不可用，结论不得外推）",
 }
 
 RISK_ZH = {"green": "🟢 低", "yellow": "🟡 中", "red": "🔴 高"}
+
+
+VETO_DIM_ZH = {
+    "novelty": "新颖性",
+    "clinical": "临床价值",
+    "feasibility": "方法学可行性",
+    "data": "数据可得性",
+    "heterogeneity": "异质性可控性",
+    "reproducibility": "偏倚与可重复性",
+}
 
 
 def verdict_label(v):
     if not v:
         return "—"
     if isinstance(v, str) and v.startswith("veto:"):
-        return "一票否决 (veto)"
+        dim = v.split(":", 1)[1]
+        dim_zh = VETO_DIM_ZH.get(dim, dim)
+        return f"一票否决 (veto:{dim} · {dim_zh}维度触发)"
     return VERDICT_ZH.get(v, v)
 
 
@@ -118,39 +132,61 @@ def _pico_table(pico):
     p = pico or {}
     st = p.get("search_terms", {})
     rows = [
-        ["P", p.get("P", ""), st.get("P", "")],
-        ["I/E", p.get("I", ""), st.get("I", "")],
-        ["C", p.get("C", ""), st.get("C", "")],
-        ["O", p.get("O", ""), st.get("O", "")],
+        ["P 人群", p.get("P", ""), st.get("P", "")],
+        ["I/E 干预/暴露", p.get("I", ""), st.get("I", "")],
+        ["C 对照", p.get("C", ""), st.get("C", "")],
+        ["O 结局", p.get("O", ""), st.get("O", "")],
     ]
-    table = _md_table(["Element", "Definition", "Search terms"], rows)
+    table = _md_table(["Element 要素", "Definition 定义", "Search terms 检索词"], rows)
     if st.get("filters"):
-        table += "\n\nFilters: " + str(st["filters"])
+        table += "\n\nFilters 过滤: " + str(st["filters"])
     return table
 
 
 def _score_table(scores, anchors):
-    """Render the four-dimension score table."""
+    """Render the six-dimension score table (0–5 per dim, total 0–30)."""
     s = scores or {}
     a = anchors or {}
     rows = [
-        ["Clinical value", s.get("clinical", "—"), a.get("clinical", "")],
-        ["Methodological feasibility", s.get("feasibility", "—"), a.get("feasibility", "")],
-        ["Data availability", s.get("data", "—"), a.get("data", "")],
-        ["Novelty", s.get("novelty", "—"), a.get("novelty", "")],
+        ["Clinical value 临床价值", s.get("clinical", "—"), a.get("clinical", "")],
+        ["Methodological feasibility 方法学可行性", s.get("feasibility", "—"), a.get("feasibility", "")],
+        ["Data availability 数据可得性", s.get("data", "—"), a.get("data", "")],
+        ["Novelty 新颖性", s.get("novelty", "—"), a.get("novelty", "")],
+        ["Heterogeneity controllability 异质性可控性", s.get("heterogeneity", "—"), a.get("heterogeneity", "")],
+        ["Bias & reproducibility 偏倚与可重复性", s.get("reproducibility", "—"), a.get("reproducibility", "")],
     ]
     total = s.get("total", "—")
-    return _md_table(["Dimension", "Score /5", "Anchor reason"], rows) + \
-        f"\n\n**Total**: {total}/20 — 评分规则: ≥17 强烈建议 / ≥14 建议 / ≥10 暂缓 / <10 不建议; 任一维 ≤2 一票否决"
+    total_max = s.get("total_max")
+    if not isinstance(total_max, int):
+        _n = len([k for k in ("clinical", "feasibility", "data", "novelty",
+                              "heterogeneity", "reproducibility")
+                  if isinstance(s.get(k), int)])
+        total_max = 5 * _n if _n else 30
+    return _md_table(["Dimension 维度", "Score /5 评分", "Anchor reason 评分锚点"], rows) + \
+        f"\n\n**Total 总分**: {total}/{total_max} — 评分规则: ≥25 强烈建议 / ≥21 建议 / ≥15 暂缓 / <15 不建议; 任一维 ≤2 一票否决"
+
+
+def _rule_span(checks):
+    """从实际 cross_checks 里派生规则区间（如 R1–R7），不再硬编码 R1–R6。
+
+    2026-11-02 修：契约 §R1–R7 已定义 R7，但渲染层标题写死 R1–R6，
+    导致即使输入含 R7 也不呈现，候选方向排序是否合规无法被核验。
+    """
+    rules = [str(c.get("rule")) for c in (checks or []) if c.get("rule")]
+    if not rules:
+        return "R1–R7"
+    return rules[0] if len(rules) == 1 else "%s–%s" % (rules[0], rules[-1])
 
 
 def _cross_check_summary(checks):
-    """Summarize R1-R6 cross-check results."""
+    """Summarize cross-check results (span derived from the actual rule list)."""
+    span = _rule_span(checks)
     if not checks:
-        return "未记录 (Full 模式必须运行 R1–R6)"
+        return ("未记录 (Full 模式必须运行 %s) / Not recorded (Full mode must run %s)"
+                % (span, span))
     fired = [c for c in checks if c.get("triggered")]
     if not fired:
-        return "R1–R6 全部通过 (无规则触发)"
+        return "%s 全部通过 (无规则触发) / All passed (no rule triggered)" % span
     parts = [f"{c.get('rule')} 触发 → {c.get('note', '已重审')}" for c in fired]
     return "; ".join(parts)
 
@@ -172,7 +208,7 @@ def _compliance_sections(comp):
 # ---------------------------------------------------------------------------
 
 def _radar_svg(scores):
-    """Inline SVG radar chart of the four-dimension scores (0–5).
+    """Inline SVG radar chart of the six-dimension scores (0–5).
 
     Returns an <svg> string. Gracefully degrades to 0 when a value is missing.
     """
@@ -183,9 +219,11 @@ def _radar_svg(scores):
         ("方法学可行性", s.get("feasibility", 0)),
         ("数据可得性", s.get("data", 0)),
         ("新颖性", s.get("novelty", 0)),
+        ("异质性可控性", s.get("heterogeneity", 0)),
+        ("偏倚与可重复性", s.get("reproducibility", 0)),
     ]
     n = len(dims)
-    cx, cy, R, maxv = 240, 210, 120, 5
+    cx, cy, R, maxv = 260, 210, 120, 5
     angles = [-math.pi / 2 + 2 * math.pi * i / n for i in range(n)]
 
     rings = ""
@@ -219,10 +257,15 @@ def _radar_svg(scores):
         f'cy="{cy + (R * (val / maxv)) * math.sin(angles[i]):.1f}" r="3" fill="#388e5a"/>'
         for i, (name, val) in enumerate(dims))
     total = s.get("total", "")
+    total_max = s.get("total_max")
+    if not isinstance(total_max, int):
+        total_max = 5 * len([k for k in ("clinical", "feasibility", "data", "novelty",
+                                         "heterogeneity", "reproducibility")
+                             if isinstance(s.get(k), int)]) or 30
     title = (f'<text x="{cx}" y="20" font-size="13" text-anchor="middle" fill="#164">'
-             f'四维评分（满分 5，合计 {total}/20）</text>')
-    return (f'<svg viewBox="0 0 480 410" xmlns="http://www.w3.org/2000/svg" '
-            f'style="max-width:480px;width:100%;height:auto">{title}{rings}{axes}'
+             f'六维评分 Six-Dimension Scores（满分 5，合计 {total}/{total_max}）</text>')
+    return (f'<svg viewBox="0 0 520 410" xmlns="http://www.w3.org/2000/svg" '
+            f'style="max-width:520px;width:100%;height:auto">{title}{rings}{axes}'
             f'{data_poly}{dots}{labels}</svg>')
 
 
@@ -270,7 +313,7 @@ def _gap_bar_svg(candidates):
         bars += (f'<text x="{x0 + bw + 6:.1f}" y="{y + 16}" font-size="11" fill="#333">{rtxt}</text>')
         y += 42
     title = (f'<text x="10" y="18" font-size="13" fill="#164">'
-             f'候选方向真实缺口（窄/宽 PubMed SR-MA 对比比，越短越值得做）</text>')
+             f'候选方向真实缺口 Candidate Real-Gap（窄/宽 PubMed SR-MA 对比比，越短越值得做 / narrow-over-broad ratio, shorter = more worth doing）</text>')
     return (f'<svg viewBox="0 0 {W} {H}" xmlns="http://www.w3.org/2000/svg" '
             f'style="max-width:760px;width:100%;height:auto">{title}{ref}{bars}</svg>')
 
@@ -289,15 +332,98 @@ def _candidate_landscape_table(cands):
             c.get("cochrane", "—"),
             c.get("disposition", "—"),
         ])
-    return _md_table(["候选方向", "缺口判定", "窄PubMed(5y)", "对比比", "Cochrane", "处置"], rows)
+    return _md_table(["候选方向 Candidate", "缺口判定 Gap", "窄PubMed(5y) Narrow", "对比比 Ratio", "Cochrane", "处置 Disposition"], rows)
 
 
 # ---------------------------------------------------------------------------
 # Renderers
 # ---------------------------------------------------------------------------
 
+def _reconstruction_section(rec):
+    """Render the optional Novelty Reconstruction Pathway section (§12).
+
+    Accepts a dict with keys: why, primary_outcome, secondary_outcome,
+    subgroups, analysis, score_impact, validation, caveats. All optional;
+    only non-empty keys are rendered. Values may be str or list of str.
+    """
+    if not rec:
+        return ""
+    out = []
+
+    def _block(label, val, note=None):
+        if not val:
+            return
+        body = _fmt_bullets(val) if isinstance(val, list) else str(val)
+        line = f"**{label}**\n\n{body}"
+        if note:
+            line += f"\n\n> {note}"
+        out.append(line)
+
+    _block("为什么必须重构 / Why reconstruct", rec.get("why"))
+    _block("重构后的主要结局 / Reconstructed primary outcomes", rec.get("primary_outcome"),
+           "连续变量（MD/SMD）取代复合硬终点（HR）作为主要结局；复合硬终点降为次要/验证性结局。")
+    _block("次要结局 / Secondary outcomes", rec.get("secondary_outcome"))
+    _block("预设亚组（增量核心）/ Pre-specified subgroups (core increment)", rec.get("subgroups"))
+    _block("分析要点 / Analysis considerations", rec.get("analysis"))
+    _block("评分影响预估 / Expected score impact", rec.get("score_impact"))
+    _block("缺口验证步骤 / Gap validation steps", rec.get("validation"),
+           "重构方向在候选全景中标记为 unverified，须以独立探针（含 --cochrane）验证后方可定稿方案。")
+    _block("风险与注意事项 / Caveats", rec.get("caveats"))
+    if not out:
+        return ""
+    return "\n\n".join(out)
+
+
 def _sec(num, title, body):
     return f"\n---\n\n## {num}. {title}\n\n{body}"
+
+
+def _derive_verdict(scores):
+    """输入契约缺 `verdict` 时按 scores 现场推导（与 adapters/topic_assess._verdict 同口径）。
+
+    2026-11-02 修：原先只读不推导，缺字段就渲染成「—」——一份 13/20 的评估
+    最终结论是空白。推导口径与规则层保持一致：
+      任一维未验证 → unverified；任一维 ≤2 → veto:<dim>；其余按总分阈值。
+    2026-11-02 扩维：六维满分 30，阈值 25/21/15。
+    """
+    s = scores or {}
+    dims = ("clinical", "feasibility", "data", "novelty",
+            "heterogeneity", "reproducibility")
+    # 2026-11-02 兼容：旧输入只有四维，缺维按「不适用」处理（不参与总分），
+    # 不因此判 unverified；但已有维度为 None（探针故障）时仍保持 unverified。
+    present = [k for k in dims if isinstance(s.get(k), int)]
+    if not present:
+        return "unverified"
+    veto = [(k, s[k]) for k in present if s[k] <= 2]
+    if veto:
+        return "veto:%s" % min(veto, key=lambda kv: kv[1])[0]
+    total = s.get("total")
+    total_max = s.get("total_max") or (5 * len(present))
+    if not isinstance(total, (int, float)):
+        total = sum(s[k] for k in present)
+    # 动态阈值：按实际分母取同一比例（旧 4 维 20 分制 / 新 6 维 30 分制）。
+    if not isinstance(total_max, (int, float)) or total_max <= 0:
+        total_max = 5 * len(present)
+    if total >= total_max * (25.0 / 30.0):
+        return "strongly_recommend"
+    if total >= total_max * (21.0 / 30.0):
+        return "recommend"
+    if total >= total_max * (15.0 / 30.0):
+        return "hold"
+    return "not_recommended"
+
+
+def _resolve_verdict(d):
+    """返回 (verdict, source)。source = 'contract' | 'derived'。
+
+    `verdict_raw` 优先于 `verdict`：assess() 会把 `verdict` 归一成 `"veto"`、
+    把带维度的 `veto:<dim>` 放在 `verdict_raw`。只读 `verdict` 会丢掉
+    「哪一维触发否决」这个信息。
+    """
+    v = d.get("verdict_raw") or d.get("verdict")
+    if v:
+        return v, "contract"
+    return _derive_verdict(d.get("scores")), "derived"
 
 
 def build_markdown(d):
@@ -310,41 +436,58 @@ def build_markdown(d):
     dedup = d.get("dedup") or {}
     pros = d.get("prospero") or {}
 
+    _verdict, _verdict_src = _resolve_verdict(d)
+    _total = _g(d.get("scores"), "total", "—")
+    _total_max = _g(d.get("scores"), "total_max", None)
+    if not isinstance(_total_max, int):
+        _sc0 = d.get("scores") or {}
+        _n0 = len([k for k in ("clinical", "feasibility", "data", "novelty",
+                               "heterogeneity", "reproducibility")
+                   if isinstance(_sc0.get(k), int)])
+        _total_max = 5 * _n0 if _n0 else 30
+    _verdict_note = (" — 由六维评分现场推导（输入未提供 verdict 字段）"
+                     if _verdict_src == "derived" else "")
+
     sections = [
         f"# {d.get('title', 'Untitled')}\n\n"
         f"**Slug**: `{d.get('slug', '')}` | **Date**: {d.get('date', '')} | "
         f"**Path**: {d.get('path', '')}\n\n"
-        f"**Verdict**: **{verdict_label(d.get('verdict'))}** "
-        f"(total {_g(d.get('scores'), 'total', '—')}/20)",
-        _sec(1, "Background & Rationale", d.get("background", "")),
-        _sec(2, "PICO/PECO Decomposition", pico),
-        _sec(3, "Meta Type & Rationale",
-             f"**Type**: {d.get('meta_type', '—')}\n\n{d.get('meta_type_rationale', '')}"),
-        _sec(4, "Four-Dimension Assessment",
+        f"**Verdict 结论**: **{verdict_label(_verdict)}** "
+        f"(total 总分 {_total}/{_total_max}){_verdict_note}",
+        _sec(1, "Background & Rationale（背景与立题依据）", d.get("background", "")),
+        _sec(2, "PICO/PECO Decomposition（研究问题解构）", pico),
+        _sec(3, "Meta Type & Rationale（分析类型与依据）",
+             f"**Type 类型**: {d.get('meta_type', '—')}\n\n{d.get('meta_type_rationale', '')}"),
+        _sec(4, "Six-Dimension Assessment（六维评估）",
              f"{scores}\n\nRADAR_CHART_PLACEHOLDER\n\n"
-             f"**Cross-check rules (R1–R6)**: {cc}\n\n"
-             f"### 候选方向缺口全景\n\n{_candidate_landscape_table(d.get('candidate_landscape'))}\n\n"
+             f"**Cross-check rules 交叉检查规则 ({_rule_span(d.get('cross_checks'))})**: {cc}\n\n"
+             f"### 候选方向缺口全景 / Candidate Landscape\n\n{_candidate_landscape_table(d.get('candidate_landscape'))}\n\n"
              f"GAPBAR_CHART_PLACEHOLDER"),
-        _sec(5, "Dedup Search Report",
-             _md_table(["Layer", "Result"], [
+        _sec(5, "Dedup Search Report（查重检索报告）",
+             _md_table(["Layer 层级", "Result 结果"], [
                  ["PROSPERO", dedup.get("prospero", "")],
                  ["Cochrane", dedup.get("cochrane", "")],
-                 ["PubMed (5y)", dedup.get("pubmed", "")],
-                 ["Non-English", dedup.get("non_english", "")],
-             ]) + f"\n\nNear-duplicate: **{dedup.get('near_duplicate', '')}**\n\n"
-                  f"**Increment**: {dedup.get('increment', '')}"),
-        _sec(6, "Search Strategy & Expected Yield",
-             f"{d.get('search_strategy', '')}\n\nExpected studies: {d.get('expected_studies', '')}"),
-        _sec(7, "PRISMA 2020 / AMSTAR-2 Pre-check",
-             "**PRISMA 2020 key items**:\n\n| Item | Status | Note |\n|---|---|---|\n" + prisma_rows +
-             "\n**AMSTAR-2 critical domains**:\n\n| Domain | Status | Note |\n|---|---|---|\n" + amstar_rows +
-             f"\n**Overall compliance risk**: {risk_label(comp)} — {comp.get('note', '')}"),
-        _sec(8, "Primary Outcomes & Effect Measures", _fmt_bullets(d.get("outcomes"))),
-        _sec(9, "Pre-specified Subgroups & Sensitivity",
-             f"Subgroups: {_fmt_list(d.get('subgroups'))}\n\nSensitivity: {_fmt_list(d.get('sensitivity'))}"),
-        _sec(10, "Potential Risks & Mitigations", _fmt_bullets(d.get("risks"))),
-        _sec(11, "Recommended Next Actions", _fmt_bullets(d.get("next_actions"))),
+                 ["PubMed (5y 近5年)", dedup.get("pubmed", "")],
+                 ["Non-English 非英文库", dedup.get("non_english", "")],
+             ]) + f"\n\nNear-duplicate 近重复: **{dedup.get('near_duplicate', '')}**\n\n"
+                  f"**Increment 增量**: {dedup.get('increment', '')}"),
+        _sec(6, "Search Strategy & Expected Yield（检索策略与预期产出）",
+             f"{d.get('search_strategy', '')}\n\nExpected studies 预期纳入研究: {d.get('expected_studies', '')}"),
+        _sec(7, "PRISMA 2020 / AMSTAR-2 Pre-check（合规预检）",
+             "**PRISMA 2020 key items 关键条目**:\n\n| Item 条目 | Status 状态 | Note 说明 |\n|---|---|---|\n" + prisma_rows +
+             "\n**AMSTAR-2 critical domains 关键领域**:\n\n| Domain 领域 | Status 状态 | Note 说明 |\n|---|---|---|\n" + amstar_rows +
+             f"\n**Overall compliance risk 总体合规风险**: {risk_label(comp)} — {comp.get('note', '')}"),
+        _sec(8, "Primary Outcomes & Effect Measures（主要结局与效应量）", _fmt_bullets(d.get("outcomes"))),
+        _sec(9, "Pre-specified Subgroups & Sensitivity（预设亚组与敏感性分析）",
+             f"Subgroups 亚组: {_fmt_list(d.get('subgroups'))}\n\nSensitivity 敏感性分析: {_fmt_list(d.get('sensitivity'))}"),
+        _sec(10, "Potential Risks & Mitigations（潜在风险与对策）", _fmt_bullets(d.get("risks"))),
+        _sec(11, "Recommended Next Actions（建议的后续步骤）", _fmt_bullets(d.get("next_actions"))),
     ]
+
+    # §12 Novelty Reconstruction Pathway (optional, rendered only when provided)
+    rec_body = _reconstruction_section(d.get("reconstruction"))
+    if rec_body:
+        sections.append(_sec(12, "Novelty Reconstruction Pathway（新颖性重构路径）", rec_body))
 
     # §22 governance (RAG checklist + stratified acceptance)
     # Default to zh (primary user); explicit lang in meta or score_anchors
@@ -363,8 +506,8 @@ def build_markdown(d):
     # PROSPERO mapping appendix (conditional)
     if pros.get("ready") or pros.get("mapping_note"):
         missing = _fmt_list(pros.get("missing")) or "none"
-        sections.append(_sec("A", "PROSPERO Registration Mapping",
-                             f"Ready: {pros.get('ready', '—')} | Missing: {missing}\n\n"
+        sections.append(_sec("A", "PROSPERO Registration Mapping（PROSPERO 注册对照）",
+                             f"Ready 就绪: {pros.get('ready', '—')} | Missing 缺失: {missing}\n\n"
                              f"{pros.get('mapping_note', '')}"))
 
     body = "\n".join(sections)
@@ -417,9 +560,9 @@ def _gap_section(gap):
     narrow = gap.get("narrow", {}) or {}
     broad = gap.get("broad", {}) or {}
     ratio = gap.get("ratio_narrow_over_broad")
-    lines = ["\n## 真实缺口证据（实时探针）",
+    lines = ["\n## 真实缺口证据（实时探针） / Real-Gap Evidence (Live Probe)",
              "- **Cochrane (CDSR)**: %s" % narrow.get("cochrane", "—"),
-             "- **PubMed SR/MA（近 5 年）**: %s" % narrow.get("pubmed", "—")]
+             "- **PubMed SR/MA（近 5 年 / last 5y）**: %s" % narrow.get("pubmed", "—")]
     if broad:
         bt = broad.get("topic", "宽泛方向")
         bp = broad.get("pubmed", "—")
@@ -439,30 +582,33 @@ def _gap_section(gap):
 def build_quick_card(d):
     """Quick assessment: 1-page decision card (not a full report).
 
-    Fuses the 4-dimension score card with live real-gap evidence so the card
+    Fuses the 6-dimension score card with live real-gap evidence so the card
     carries BOTH the score verdict AND the dedup-probe gap signal (R7 grounding).
     """
     s = d.get("scores") or {}
     lines = [
-        f"# Quick Assessment — {d.get('title', 'Untitled')}",
+        f"# Quick Assessment 快速评估 — {d.get('title', 'Untitled')}",
         "",
-        f"**Date**: {d.get('date', '')} | **Slug**: `{d.get('slug', '')}`",
+        f"**Date 日期**: {d.get('date', '')} | **Slug**: `{d.get('slug', '')}`",
         "",
-        "| Dimension | Score /5 |",
+        "| Dimension 维度 | Score /5 评分 |",
         "|---|---|",
-        f"| Clinical value | {s.get('clinical', '—')} |",
-        f"| Methodological feasibility | {s.get('feasibility', '—')} |",
-        f"| Data availability | {s.get('data', '—')} |",
-        f"| Novelty | {s.get('novelty', '—')} |",
-        f"| **Total** | **{s.get('total', '—')}/20** |",
+        f"| Clinical value 临床价值 | {s.get('clinical', '—')} |",
+        f"| Methodological feasibility 方法学可行性 | {s.get('feasibility', '—')} |",
+        f"| Data availability 数据可得性 | {s.get('data', '—')} |",
+        f"| Novelty 新颖性 | {s.get('novelty', '—')} |",
+        f"| Heterogeneity controllability 异质性可控性 | {s.get('heterogeneity', '—')} |",
+        f"| Bias & reproducibility 偏倚与可重复性 | {s.get('reproducibility', '—')} |",
+        f"| **Total 总分** | **{s.get('total', '—')}/{s.get('total_max', 30)}** |",
         "",
-        f"**Verdict (screen only)**: {verdict_label(d.get('verdict'))}",
+        f"**Verdict 结论 (screen 筛查)**: {verdict_label(d.get('verdict'))}",
         _gap_section(d.get("gap")),
         "",
-        f"**Key risks**: {_fmt_list(d.get('key_risks')) or '—'}",
+        f"**Key risks 关键风险**: {_fmt_list(d.get('key_risks')) or '—'}",
         "",
         "> ⚠️ Quick assessment is a screen, NOT a final go/no-go. "
-        "Recommend Full assessment if any dimension is ⚠️/❌ or verdict is hold/veto.",
+        "Recommend Full assessment if any dimension is ⚠️/❌ or verdict is hold/veto.\n"
+        "> ⚠️ 快速评估仅为筛查，不是最终 go/no-go 结论；任一维度 ⚠️/❌ 或判定为 hold/veto 时，建议做 Full 完整评估。",
     ]
     return "\n".join(lines)
 
@@ -476,51 +622,98 @@ def _html_escape(s):
     return html.escape(str(s), quote=True)
 
 
+_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+
+
+def _inline_md(s):
+    """行内标记：**bold** 交替配对 + `code`。输入须已 HTML 转义。"""
+    parts = s.split("**")
+    if len(parts) > 1:
+        s = parts[0] + "".join(
+            (f"<strong>{p}</strong>" if i % 2 else p) for i, p in enumerate(parts[1:], 1))
+    return _INLINE_CODE_RE.sub(r"<code>\1</code>", s)
+
+
 def md_to_html(md):
-    """Minimal Markdown → HTML for report display (headings, tables, bold, lists)."""
+    """Markdown → HTML（报告显示用）。
+
+    2026-11-02 重写，修四处渲染缺陷：
+      ① 空行不再一律转 `<br>`（原实现导致 `<br>` 满屏、行距失控）；
+      ② 列表项用 `<ul>` 包裹（原实现输出裸 `<li>`，HTML 不合法）；
+      ③ 行内反引号渲染为 `<code>`（原实现把反引号原样吐出）；
+      ④ 表格 header 用显式状态标志（原实现靠 `"<table>" in out[-1]` 字符串包含判断，
+         单元格内容含 `<table>` 就会误判）。
+    占位符仍以 `<p>RADAR_CHART_PLACEHOLDER</p>` 形式输出，保持与 build_html 的替换契约不变。
+    """
     out = []
     in_table = False
-    for line in md.splitlines():
-        s = _html_escape(line)
-        if s.startswith("|"):
-            cells = [c.strip() for c in s.strip("|").split("|")]
+    in_list = False
+    header_seen = False
+
+    def _close_table():
+        nonlocal in_table, header_seen
+        if in_table:
+            out.append("</table>")
+            in_table = False
+            header_seen = False
+
+    def _close_list():
+        nonlocal in_list
+        if in_list:
+            out.append("</ul>")
+            in_list = False
+
+    for raw in md.splitlines():
+        s = _html_escape(raw).rstrip()
+        line = s.strip()
+
+        if line.startswith("|"):
+            _close_list()
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            # 分隔行：全部单元格由 - : 空格 组成（如 `---` / `:--:`）
+            if cells and all(c and set(c) <= {"-", ":", " "} for c in cells):
+                continue
             if not in_table:
                 out.append("<table>")
                 in_table = True
-            if set(cells) <= {"---", ""}:
-                continue
-            tag = "th" if (in_table and len(out) and "<table>" in out[-1] or len(out) == 0) else "td"
-            # crude: first row after table start = header
-            out.append("<tr>" + "".join(f"<{tag}>{c}</{tag}>" for c in cells) + "</tr>")
+                header_seen = False
+            tag = "td" if header_seen else "th"
+            out.append("<tr>" + "".join(
+                f"<{tag}>{_inline_md(c)}</{tag}>" for c in cells) + "</tr>")
+            header_seen = True
+            continue
+
+        _close_table()
+
+        if not line:
+            _close_list()
+            continue
+        if line.startswith("### "):
+            _close_list()
+            out.append(f"<h3>{_inline_md(line[4:])}</h3>")
+        elif line.startswith("## "):
+            _close_list()
+            out.append(f"<h2>{_inline_md(line[3:])}</h2>")
+        elif line.startswith("# "):
+            _close_list()
+            out.append(f"<h1>{_inline_md(line[2:])}</h1>")
+        elif line.startswith("> "):
+            _close_list()
+            out.append(f"<blockquote>{_inline_md(line[2:])}</blockquote>")
+        elif line.startswith("- ") or line.startswith("* "):
+            if not in_list:
+                out.append("<ul>")
+                in_list = True
+            out.append(f"<li>{_inline_md(line[2:])}</li>")
+        elif len(line) >= 3 and not line.strip("-").strip():
+            _close_list()
+            out.append("<hr>")
         else:
-            if in_table:
-                out.append("</table>")
-                in_table = False
-            if s.startswith("### "):
-                out.append(f"<h3>{s[4:]}</h3>")
-            elif s.startswith("## "):
-                out.append(f"<h2>{s[3:]}</h2>")
-            elif s.startswith("# "):
-                out.append(f"<h1>{s[2:]}</h1>")
-            elif s.startswith("> "):
-                out.append(f"<blockquote>{s[2:]}</blockquote>")
-            elif s.startswith("- ") or s.startswith("* "):
-                out.append(f"<li>{s[2:]}</li>")
-            elif s.strip() == "---":
-                out.append("<hr>")
-            elif s.strip() == "":
-                out.append("<br>")
-            else:
-                s2 = s.replace("**", "<strong>", 1)
-                # naive alternating bold
-                parts = s.split("**")
-                if len(parts) > 1:
-                    s2 = parts[0] + "".join(
-                        (f"<strong>{p}</strong>" if i % 2 else p) for i, p in enumerate(parts[1:], 1)
-                    )
-                out.append(f"<p>{s2}</p>")
-    if in_table:
-        out.append("</table>")
+            _close_list()
+            out.append(f"<p>{_inline_md(line)}</p>")
+
+    _close_table()
+    _close_list()
     return "\n".join(out)
 
 

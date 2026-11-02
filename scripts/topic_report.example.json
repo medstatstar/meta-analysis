@@ -25,13 +25,18 @@
     "feasibility": 4,
     "data": 3,
     "novelty": 4,
-    "total": 15
+    "heterogeneity": 4,
+    "reproducibility": 4,
+    "total": 23,
+    "total_max": 30
   },
   "score_anchors": {
     "clinical": "OS/PFS benefit is a real clinical decision for 2nd-line therapy selection; magnitude still debated by class vs single drug",
     "feasibility": "Clean 2-arm design, standard effect measures (HR for time-to-event, RR for ORR); no missing-data reconstruction needed",
     "data": "Published summary HRs available for ~10 RCTs; 2 trials require hazard-ratio extraction from KM (moderate effort)",
-    "novelty": "2024 meta covered 18 trials but without PD-L1 TPS subgroup; 3 post-2024 trials add evidence (verified in dedup layer 3)"
+    "novelty": "2024 meta covered 18 trials but without PD-L1 TPS subgroup; 3 post-2024 trials add evidence (verified in dedup layer 3)",
+    "heterogeneity": "k≈10 且 PICOS 齐备 → 可预设 PD-L1 TPS 亚组 + 随机效应模型",
+    "reproducibility": "PROSPERO 可检索但未注册 → 数据提取前完成预登记（AMSTAR-2 要求）"
   },
   "cross_checks": [
     {"rule": "R1", "triggered": false, "note": "PICO decomposable to drug list"},
@@ -39,7 +44,8 @@
     {"rule": "R3", "triggered": true, "note": "Novelty=4 re-verified against 2024 meta; increment = TPS subgroup + 3 new trials"},
     {"rule": "R4", "triggered": false, "note": "I2>50% trigger pre-set, subgroup plan exists"},
     {"rule": "R5", "triggered": false, "note": "OS/PFS→HR, ORR→RR aligned"},
-    {"rule": "R6", "triggered": false, "note": "PROSPERO in next actions"}
+    {"rule": "R6", "triggered": false, "note": "PROSPERO in next actions"},
+    {"rule": "R7", "triggered": false, "note": "候选方向按 ratio 升序（0.1 → 0.8），饱和方向未列为首选"}
   ],
   "dedup": {
     "prospero": "2 registered reviews found (CRD4202xxxxxx, CRD4202yyyyyy): same PICO — exact-dup risk for the OS endpoint",
@@ -49,6 +55,10 @@
     "near_duplicate": "near-dup vs 2024 meta (18 trials); increment = 3 new trials + PD-L1 TPS subgroup absent from prior review",
     "increment": "Adds 3 post-2024 trials and a pre-specified PD-L1 TPS subgroup analysis absent from the 2024 review"
   },
+  "candidate_landscape": [
+    {"label": "候选方向 A（真实缺口）", "ratio": 0.1, "narrow_pubmed": 224, "cochrane": 4, "verdict": "real_gap", "disposition": "首选"},
+    {"label": "候选方向 B（已饱和）", "ratio": 0.8, "narrow_pubmed": 600, "cochrane": 12, "verdict": "saturated", "disposition": "放弃"}
+  ],
   "search_strategy": "PubMed via E-utilities + Cochrane + PROSPERO (user opt-in run). PRISMA-S style: MeSH + free text, filters Meta-Analysis[pt]/RCT[pt], 2021-2026. Grey: conference abstracts (ASCO/ESMO) via manual screen.",
   "expected_studies": "~10 RCTs (approx 8-12); anticipated 5,000-6,000 patients",
   "compliance": {

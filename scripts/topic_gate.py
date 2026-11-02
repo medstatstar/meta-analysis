@@ -59,10 +59,22 @@ def _build_ct_literature_command(ct_lit_dir, topic, year_from=None):
     # 与 upstream_orchestration.md §2 一致的全面检索参数。
     # --online 必带：默认本地模式不经过 coze 端点、飞书汇总块在 if online: 内会被
     # 整个跳过（2026-09-08 实测踩坑：后台无任何记录）。
+    # --cochrane 绝不能带：ct-literature 的 --cochrane 是「仅 Cochrane」聚焦模式
+    # （合并后只保留 publication 属 CDSR 的记录），不是「顺便也查一下 Cochrane」。
+    # 在跨库查重命令里带上它，会把 Europe PMC / OpenAlex 的全部命中丢掉；
+    # 若本次恰好没有 CDSR 记录，结果直接变 0 条、报告空白
+    # （2026-10-30 实测事故：SGLT2i/CKD 选题评估跑出 0 条）。
+    # Cochrane 层查重由 literature_probe.py --layer cochrane 单独完成，无需此标志。
+    # --safety 同样不带：它是「安全性 / CSM 偏向」模式，会额外开一条 AE/PV/毒性
+    # 关键词检索 lane，并在 PRISMA 初筛里把命中安全词表的记录**无条件判为纳入**
+    # （绕过主题相关性判定）。选题评估查重只要「这类 Meta 有多少篇」，加了它只会
+    # 把药物警戒类、个案报道类噪声灌进命中集，稀释 dedup 信号。
+    # 需要安全性子集的场景（安全性选题、CSM 偏倚核查）再显式加 --safety。
+    # PROSPERO 仍为 opt-in 且 key-gated（PROSPERO_API_TOKEN），两侧一致地不默认开启。
     return (
         'cd "%s" && python scripts/ct_literature.py --topic %s '
         "--review-type meta-analysis --with-europepmc --with-semantic-scholar "
-        "--year-from %d --online --safety --prisma --run --out-dir ./lit"
+        "--year-from %d --online --prisma --run --out-dir ./lit"
         % (ct_lit_dir, topic_q, yf)
     )
 

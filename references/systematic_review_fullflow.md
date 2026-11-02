@@ -60,7 +60,7 @@ verification). State this explicitly so the user knows where they must act.
 
 Goal: decide whether the topic is feasible & novel enough to run a review.
 
-- Quick (≤30 min): 4-dim score card (clinical / feasibility / data / novelty, 0–5, any ≤2 = veto)
+- Quick (≤30 min): 6-dim score card (clinical / feasibility / data / novelty / heterogeneity / reproducibility, 0–5, any ≤2 = veto)
   via `references/topic-selection.md`.
 - Full (5 stages + gates): PICO → scoring + R1–R7 cross-checks → dedup probe
   (`adapters/literature_probe.py`, Cochrane CDSR + PubMed/MEDLINE) → PRISMA 2020 / AMSTAR-2
@@ -82,9 +82,14 @@ Goal: pull the candidate set, normalized + deduped, ready for screening.
 ```bash
 python <ct-literature>/scripts/ct_literature.py \
     --topic "<PICO-driven query>" --review-type meta-analysis \
-    --with-europepmc --with-semantic-scholar --year-from <YYYY> --safety --prisma --run \
+    --with-europepmc --with-semantic-scholar --year-from <YYYY> --prisma --run \
     --out-dir ./lit
 ```
+
+> ⚠️ 不要加 `--cochrane` 或 `--safety`。`--cochrane` 是「仅 CDSR」聚焦模式（会丢弃全部
+> 非 Cochrane 记录，跨库查重必然归零）；`--safety` 是安全性偏向模式（额外开 AE/PV 检索
+> lane，并在初筛中把安全词命中记录无条件判为纳入），两者都会污染 Stage 2 的去重基线。
+> Cochrane 层命中数改用 `literature_probe.py --layer cochrane` 单独取。
 
 - Outputs: `./lit/.merged.json` (with `prisma` block: `identified` / `excluded` /
   `included_records` / `duplicates_removed`), `lit_report.html`, `lit_report.xlsx`.

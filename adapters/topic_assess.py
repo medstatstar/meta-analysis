@@ -14,12 +14,14 @@ probes (Europe PMC dedup + ClinicalTrials.gov registry):
   - data availability       (from real registered-trial / SR-MA counts)
   - novelty / saturation    (from real existing SR/MA counts)
   - methodological feasibility (from expected study count k + PICOS completeness)
+  - heterogeneity controllability (from expected study count k + PICOS precision)
+  - bias & reproducibility  (from PROSPERO registration status + grey-lit risk)
   - clinical value          (JUDGMENT dimension — local default = mid, flagged
                              `needs_human`; override via `clinical_override`
                              when an LLM/coze is in the loop, per user intent)
-  - total / verdict         (>=17 strongly_recommend / >=14 recommend /
-                             >=10 hold / <10 not_recommended; any dim <=2 → veto)
-  - R1–R6 cross-checks      (rule-based)
+  - total / verdict         (>=25 strongly_recommend / >=21 recommend /
+                             >=15 hold / <15 not_recommended; any dim <=2 → veto)
+  - R1–R7 cross-checks      (rule-based)
   - PRISMA 2020 / AMSTAR-2 pre-check (static topic-stage rubric)
   - dedup paragraph          (real Cochrane/PubMed counts + PROSPERO auto-probe
                                status / manual link)
@@ -191,6 +193,19 @@ def _score_data(primary_total, pubmed_hits, cochrane_hits, primary_source="regis
 
 
 def _score_novelty(pubmed_hits, cochrane_hits):
+    """新颖性评分：高分的含义是「检索验证过、确实找不到同类文献」。
+
+    2026-11-02 修（P0）：原先两个 hit 都是 None 时会落进 n==0 分支拿满分 5，
+    于是「探针故障」被当成「极新颖」——网络抖一下，一个烂大街的题目就能拿 5/5。
+    现按契约 topic-selection.md §89 处理：探针不可用 → unverified，不给分、
+    不参与总分、结论不得外推。只有一个源可用时用该源计数，仍属「已验证」。
+    """
+    if pubmed_hits is None and cochrane_hits is None:
+        return None, "unverified", _tr(
+            "去重探针不可用（PubMed 与 Cochrane 均未取到命中数）→ 新颖性未验证，"
+            "不给分、不参与总分；须先跑通探针再判定",
+            "dedup probe unavailable (neither PubMed nor Cochrane returned hits) → "
+            "novelty unverified; not scored and excluded from the total")
     n = (pubmed_hits or 0) + (cochrane_hits or 0)
     if n == 0:
         return 5, "empty", _tr("近无同类综述（新颖，但需警惕原始研究不足）",
@@ -262,20 +277,131 @@ def _score_clinical(topic, override):
                         "local default mid-point; clinical value is a judgement item — confirm manually or with an LLM"), None
 
 
+def _score_heterogeneity(primary_total, pubmed_hits, missing, sources=None):
+    """F4 异质性可控性（0–5）。
+
+    选题阶段无法直接测 I²（需数据），用两个可观测代理：
+      ① 预期可纳入研究数 k——研究越多，越可能预设亚组/元回归；
+      ② PICOS 精度——四要素齐备、精度无缺口 → 人群/干预定义清晰，
+        异质性来源可控。
+    可选 sources（异质性来源类别数，来自 enrichment/LLM）≥3 类时降档。
+    """
+    k = primary_total if primary_total is not None else pubmed_hits
+    if k is None:
+        return None, "unverified", _tr(
+            "无真实探针数据 → 无法评估异质性可控性",
+            "no real probe data → heterogeneity controllability cannot be assessed")
+    n_missing = len(missing or [])
+    if k < 2:
+        return 1, "low_k", _tr(
+            "预期可纳入研究 k=%s < 2 → 无法做亚组/异质性分析" % k,
+            "expected includable studies k=%s < 2 → subgroup/heterogeneity analysis not feasible" % k)
+    if n_missing >= 3:
+        return 2, "coarse_picos", _tr(
+            "PICOS 缺 %d 要素 → 人群/干预定义粗，异质性来源多" % n_missing,
+            "PICOS missing %d elements → coarse population/intervention definition; many heterogeneity sources" % n_missing)
+    if isinstance(sources, int) and sources >= 3:
+        return 3, "multi_source", _tr(
+            "≥3 类异质性来源 → 须预设分层/元回归",
+            "≥3 categories of heterogeneity sources → pre-specified stratification / meta-regression required")
+    if k >= 10 and n_missing <= 1:
+        return 5, "controlled", _tr(
+            "k=%s 且 PICOS 齐备 → 可预设亚组/元回归，异质性可控" % k,
+            "k=%s with complete PICOS → pre-specified subgroups / meta-regression feasible; heterogeneity controllable" % k)
+    if k >= 5:
+        return 4, "mostly_controlled", _tr(
+            "k=%s → 具备分层分析条件" % k,
+            "k=%s → stratified analysis is feasible" % k)
+    return 3, "moderate", _tr(
+        "k=%s 有限 → 常规随机效应模型" % k,
+        "k=%s is limited → conventional random-effects model" % k)
+
+
+def _score_reproducibility(prospero, grey_risk=None):
+    """F6 偏倚与可重复性（0–5）。
+
+    选题阶段最可行的代理是 PROSPERO 注册状态（协议预发表 = 偏倚控制的核心
+    证据）+ 灰色文献风险。允许 reproducibility_override 覆盖。
+    """
+    if grey_risk == "high":
+        return 2, "high_grey_risk", _tr(
+            "灰色文献风险高 → 发表偏倚风险显著",
+            "high grey-literature risk → substantial publication-bias risk")
+    status = (prospero or {}).get("status")
+    hit = (prospero or {}).get("hit_count")
+    if status == "available" and hit:
+        return 5, "registered", _tr(
+            "已在 PROSPERO 注册（有匹配方案）",
+            "registered in PROSPERO (matching protocol found)")
+    if status == "available":
+        return 4, "planned", _tr(
+            "PROSPERO 可检索但未注册 → 建议尽早预登记",
+            "PROSPERO searchable but not registered → register as early as possible")
+    return 3, "unregistered", _tr(
+        "未检索到 PROSPERO 注册记录 → 需在数据提取前完成预登记",
+        "no PROSPERO registration found → complete pre-registration before data extraction")
+
+
+def _apply_override(base, override, base_note):
+    """应用 LLM/coze 覆盖（int 或 {"score":int,"rationale":str}）。"""
+    if isinstance(override, dict):
+        try:
+            return int(override.get("score")), (override.get("rationale") or base_note)
+        except (TypeError, ValueError):
+            return base, base_note
+    if override is not None:
+        try:
+            return int(override), base_note
+        except (TypeError, ValueError):
+            return base, base_note
+    return base, base_note
+
+
 # ---------------------------------------------------------------------------
 # Verdict
 # ---------------------------------------------------------------------------
+_VETO_DIMS = ("clinical", "feasibility", "data", "novelty",
+              "heterogeneity", "reproducibility")
+_DIM_ZH = {"clinical": "临床价值", "feasibility": "方法学可行性",
+           "data": "数据可得性", "novelty": "新颖性",
+           "heterogeneity": "异质性可控性",
+           "reproducibility": "偏倚与可重复性"}
+_DIM_EN = {"clinical": "clinical value", "feasibility": "methodological feasibility",
+           "data": "data availability", "novelty": "novelty",
+           "heterogeneity": "heterogeneity controllability",
+           "reproducibility": "bias & reproducibility"}
+
+
 def _verdict(total, scores):
-    if scores.get("data", 5) <= 1:
-        return "veto:data", _tr("数据不足以支撑 meta（预期研究数 k<2）",
-                                "not enough data to support a meta-analysis (expected studies k<2)")
-    if total >= 17:
+    """裁决（2026-11-02 重写，对齐 SKILL.md §107 与报告正文口径）。
+
+    三条优先级：
+      1. **任一维未验证（None）** → `unverified`：探针不可用时结论不得外推
+         （契约 topic-selection.md §89）。
+      2. **任一维 ≤2 → 一票否决**（`veto:<dim>`）。原实现只判 `data <= 1`，
+         导致「任一维 ≤2 一票否决」这条规范长期只写在文字里、从未生效。
+      3. 总分阈值（六维满分 30）：≥25 强烈建议 / ≥21 建议 / ≥15 暂缓 / <15 不建议。
+    """
+    scores = scores or {}
+    if any(scores.get(k) is None for k in _VETO_DIMS):
+        return "unverified", _tr(
+            "存在未验证维度（去重探针不可用）→ 结论不得外推，须补齐数据后重评",
+            "at least one dimension is unverified (dedup probe unavailable) — "
+            "conclusions must not be extrapolated; re-assess once data is available")
+    _veto = [(k, scores[k]) for k in _VETO_DIMS
+             if isinstance(scores.get(k), int) and scores[k] <= 2]
+    if _veto:
+        dim, val = min(_veto, key=lambda kv: kv[1])
+        return "veto:%s" % dim, _tr(
+            "%s仅 %d/5（任一维 ≤2 → 一票否决）" % (_DIM_ZH[dim], val),
+            "%s scored %d/5 (any dimension <=2 triggers a veto)" % (_DIM_EN[dim], val))
+    if total >= 25:
         return "strongly_recommend", _tr("证据充分、缺口明确，可推进",
                                          "adequate evidence with a clear gap — proceed")
-    if total >= 14:
+    if total >= 21:
         return "recommend", _tr("总体可行，推进前补齐缺口说明",
                                 "generally feasible; document the gap before proceeding")
-    if total >= 10:
+    if total >= 15:
         return "hold", _tr("存在短板，建议先补强再启动",
                            "there are weak points — strengthen them before starting")
     return "not_recommended", _tr("多项偏弱，暂不建议启动",
@@ -283,10 +409,79 @@ def _verdict(total, scores):
 
 
 # ---------------------------------------------------------------------------
-# Cross-checks R1–R6 (rule-based)
+# Cross-checks R1–R7 (rule-based)
 # ---------------------------------------------------------------------------
-def _cross_checks(picos, missing, pubmed_hits, cochrane_hits, novelty_label):
+def _cross_checks(picos, missing, pubmed_hits, cochrane_hits, novelty_label,
+                  novelty_score=None, probe_used=True, candidates=None):
+    """R1–R7 交叉检查。
+
+    规则族统一口径（契约 references/topic-selection.md §R1–R7）：
+    **某维度打了高分，但配套证据/预案缺失 → 触发，逼重审该维**。
+    触发不等于结论错误，只表示"这一维的支撑不足，必须在报告里点名重新核查过"。
+
+    2026-11-02 修：R3 原实现写成 `novelty_label in ("saturated",)`，
+    即"新颖性低就触发"，与契约「新颖性≥4 但没有去重检索证据」**方向相反**。
+    后果是双向失效：探针故障打高分时漏报（最该抓的场景），
+    而新颖性本已饱和、证据齐全时误报。
+    """
     n_sr = (pubmed_hits or 0) + (cochrane_hits or 0)
+
+    # R3 契约口径：新颖性 ≥4（声称这方向几乎没人做过）必须由检索记录兜底。
+    _nov_unverified = novelty_score is None
+    _nov_high = isinstance(novelty_score, int) and novelty_score >= 4
+    _no_evidence = (not probe_used) or (pubmed_hits is None and cochrane_hits is None)
+    _r3 = _nov_unverified or (_nov_high and _no_evidence)
+    if _nov_unverified:
+        _r3_note = _tr("新颖性未验证：去重探针不可用，不得声称方向新颖，须先跑通检索",
+                       "novelty unverified: the dedup probe is unavailable — do not claim "
+                       "the direction is novel until the search has actually run")
+    elif _nov_high and _no_evidence:
+        _r3_note = _tr("新颖性 %s/5 却无去重检索记录 —— 高分必须由检索证据支撑" % novelty_score,
+                       "novelty %s/5 but no dedup search evidence recorded — a high score "
+                       "must be backed by retrieval evidence" % novelty_score)
+    else:
+        _r3_note = _tr("新颖性 %s/5，已由 %d 篇同类 SR/MA 检索记录支撑" % (novelty_score, n_sr),
+                       "novelty %s/5, backed by %d similar SR/MA retrieval records"
+                       % (novelty_score, n_sr))
+
+    # R7 契约口径：候选方向必须按「真实缺口」排序（ratio = 窄/宽 PubMed，越小越缺），
+    # 且不得把已饱和/泛化方向列为首选。2026-11-02 新增——此前只实现 R1–R6，
+    # 但契约 §R7 与 §293 已明确要求，导致「候选排序是否合规」无法被核验。
+    _cands = [c for c in (candidates or []) if isinstance(c, dict)]
+    if not _cands:
+        _r7, _r7_note = False, _tr(
+            "未提供候选方向，R7 无法校验（须人工确认排序基于真实缺口）",
+            "no candidate directions supplied — R7 cannot be checked; confirm manually "
+            "that the ranking is grounded in the real gap")
+    else:
+        _top = _cands[0]
+        _top_ratio = _top.get("ratio")
+        _top_v = str(_top.get("verdict") or "").lower()
+        _top_sat = _top_v == "saturated" or (
+            isinstance(_top_ratio, (int, float)) and _top_ratio >= 0.5)
+        _ratios = [c.get("ratio") for c in _cands if isinstance(c.get("ratio"), (int, float))]
+        _misordered = any(_ratios[i] > _ratios[i + 1] for i in range(len(_ratios) - 1))
+        if _top_sat:
+            _r7, _r7_note = True, _tr(
+                "首选方向「%s」已饱和（verdict=%s, ratio=%s）—— 须改选真实缺口方向"
+                % (_top.get("label") or "—", _top_v or "未标注", _top_ratio),
+                "the top candidate \"%s\" is saturated (verdict=%s, ratio=%s) — "
+                "pick a direction with a real gap instead"
+                % (_top.get("label") or "—", _top_v or "unlabelled", _top_ratio))
+        elif _misordered:
+            _r7, _r7_note = True, _tr(
+                "候选方向未按缺口排序（ratio 非升序：%s）—— 须按 narrow/broad 真实比值重排"
+                % _ratios,
+                "candidates are not ranked by evidence gap (ratio not ascending: %s) — "
+                "re-rank by the real narrow/broad ratio" % _ratios)
+        else:
+            _r7, _r7_note = False, _tr(
+                "首选方向「%s」非饱和（verdict=%s, ratio=%s），排序按缺口升序"
+                % (_top.get("label") or "—", _top_v or "未标注", _top_ratio),
+                "the top candidate \"%s\" is not saturated (verdict=%s, ratio=%s); "
+                "ranking follows ascending gap ratio"
+                % (_top.get("label") or "—", _top_v or "unlabelled", _top_ratio))
+
     checks = [
         {"rule": "R1", "triggered": bool(missing),
          "note": (_tr("PICO 可分解", "PICO can be decomposed") if not missing else
@@ -295,10 +490,7 @@ def _cross_checks(picos, missing, pubmed_hits, cochrane_hits, novelty_label):
         {"rule": "R2", "triggered": False,
          "note": _tr("默认 pairwise；若涉及 ≥3 同时干预需评估 NMA",
                      "default is pairwise; if ≥3 interventions are compared concurrently, consider NMA")},
-        {"rule": "R3", "triggered": novelty_label in ("saturated",),
-         "note": (_tr("新颖性已复核，同类 SR/MA=%d，须明确增量" % n_sr,
-                      "novelty reviewed: %d similar SR/MA — the increment must be explicit" % n_sr)
-                  if novelty_label in ("saturated",) else _tr("新颖性合理", "novelty is reasonable"))},
+        {"rule": "R3", "triggered": _r3, "note": _r3_note},
         {"rule": "R4", "triggered": False,
          "note": _tr("异质性预案（I²>50% 触发亚组）由技能提供",
                      "heterogeneity contingency (subgroup analysis triggered at I²>50%) is provided by the skill")},
@@ -307,6 +499,7 @@ def _cross_checks(picos, missing, pubmed_hits, cochrane_hits, novelty_label):
                      "outcome–effect-measure alignment (time-to-event → HR, binary → RR/OR)")},
         {"rule": "R6", "triggered": False,
          "note": _tr("PROSPERO 注册列入后续动作", "PROSPERO registration is listed as a follow-up action")},
+        {"rule": "R7", "triggered": _r7, "note": _r7_note},
     ]
     return checks
 
@@ -335,7 +528,9 @@ def _compliance():
 # ---------------------------------------------------------------------------
 def assess(topic, picos=None, missing=None, dedup=None, registry=None, rct=None,
            clinical_override=None, prospero=None, curation=None, topic_en=None,
-           lang="zh"):
+           lang="zh", candidates=None,
+           heterogeneity_override=None, reproducibility_override=None,
+           heterogeneity_sources=None, grey_risk=None):
     """Build the full local topic assessment.
 
     Args:
@@ -350,8 +545,18 @@ def assess(topic, picos=None, missing=None, dedup=None, registry=None, rct=None,
                clinical is NOT flagged needs_human (tag="coze") and rationale kept.
         curation: optional dict {"recommend":bool,"reason":str} from coze topic
                curation; rendered as a separate panel in the web UI.
+        heterogeneity_override / reproducibility_override: optional int (0-5)
+               or {"score":int,"rationale":str} to override F4/F6 (e.g. from
+               enrichment or an LLM that has seen the protocol).
+        heterogeneity_sources: optional int — number of distinct heterogeneity
+               source categories (from enrichment); >=3 downgrades F4.
+        grey_risk: optional str ("high") — grey-literature risk flag for F6.
         topic_en: optional English search term; PROSPERO probe uses this
                   for the manual-check URL instead of the raw Chinese topic.
+        candidates: optional list of candidate directions
+                  [{label, ratio, narrow_pubmed, cochrane, verdict, disposition}]
+                  used by R7 to verify the ranking is grounded in the real gap
+                  (ascending narrow/broad ratio, saturated direction must not be top).
 
     Returns: assessment dict aligned with generate_topic_report schema.
     """
@@ -370,11 +575,9 @@ def assess(topic, picos=None, missing=None, dedup=None, registry=None, rct=None,
     nov_s, nov_label, nov_note = _score_novelty(pubmed_hits, cochrane_hits)
     fea_s, fea_note = _score_feasibility(primary_total, pubmed_hits, missing, primary_source)
     cli_s, cli_needs, cli_note, cli_rationale = _score_clinical(topic, clinical_override)
-
-    scores = {"clinical": cli_s, "feasibility": fea_s, "data": data_s,
-              "novelty": nov_s, "total": cli_s + fea_s + data_s + nov_s}
-    verdict_key, verdict_note = _verdict(scores["total"], scores)
-    cross_checks = _cross_checks(picos, missing, pubmed_hits, cochrane_hits, nov_label)
+    het_s, het_label, het_note = _score_heterogeneity(
+        primary_total, pubmed_hits, missing, heterogeneity_sources)
+    het_s, het_note = _apply_override(het_s, heterogeneity_override, het_note)
 
     # PROSPERO 自动检索（真实尝试 + 优雅降级；上游故障时不编造数据）
     # 2026-09-25：优先用英文检索词（PROSPERO 是英文注册库，中文 topic 检索≈0 命中）
@@ -401,6 +604,26 @@ def assess(topic, picos=None, missing=None, dedup=None, registry=None, rct=None,
             (_prospero.get("error") or "上游故障"), _pu),
             "auto-search unavailable (%s); check manually: %s" % (
             (_prospero.get("error") or "upstream failure"), _pu))
+
+    rep_s, rep_label, rep_note = _score_reproducibility(_prospero, grey_risk)
+    rep_s, rep_note = _apply_override(rep_s, reproducibility_override, rep_note)
+
+    # 2026-11-02：六维评分（新增 F4 异质性可控性 / F6 偏倚与可重复性）。
+    # 未验证维度（值 None）不参与总分，同时输出 total_max 让渲染层知道分母
+    # （六维满分 30，缺维则按实际维度数）。
+    _dims = ("clinical", "feasibility", "data", "novelty",
+             "heterogeneity", "reproducibility")
+    _vals = {"clinical": cli_s, "feasibility": fea_s, "data": data_s,
+             "novelty": nov_s, "heterogeneity": het_s, "reproducibility": rep_s}
+    _scored = [k for k in _dims if isinstance(_vals.get(k), int)]
+    scores = dict(_vals)
+    scores["total"] = sum(_vals[k] for k in _scored)
+    scores["total_max"] = 5 * len(_scored)
+    verdict_key, verdict_note = _verdict(scores["total"], scores)
+    cross_checks = _cross_checks(picos, missing, pubmed_hits, cochrane_hits, nov_label,
+                                 novelty_score=nov_s,
+                                 probe_used=nov_label != "unverified",
+                                 candidates=candidates)
 
     # dedup paragraph
     cochrane_txt = ("%s Cochrane reviews" % cochrane_hits) if cochrane_hits is not None else _tr("未探针", "not probed")
@@ -461,12 +684,16 @@ def assess(topic, picos=None, missing=None, dedup=None, registry=None, rct=None,
             "feasibility": fea_note,
             "data": data_note,
             "novelty": nov_note,
+            "heterogeneity": het_note,
+            "reproducibility": rep_note,
         },
         "evidence_tags": {
             "clinical": "coze" if not cli_needs else "judgment",
             "feasibility": data_conf if data_conf != "unverified" else "unverified",
             "data": data_conf,
             "novelty": "probe" if gap["probe_used"] else "unverified",
+            "heterogeneity": het_label,
+            "reproducibility": rep_label,
         },
         "verdict": verdict_key if not verdict_key.startswith("veto") else "veto",
         "verdict_raw": verdict_key,
@@ -494,13 +721,14 @@ def assess(topic, picos=None, missing=None, dedup=None, registry=None, rct=None,
         "assessed_on": datetime.date.today().isoformat(),
         "local": True,
         "note": _tr(
-            "本地确定性评估：数据/新颖性/方法可行性由真实探针（Europe PMC + "
-            "ClinicalTrials.gov）驱动；临床价值维度"
+            "本地确定性评估：数据/新颖性/方法可行性/异质性/可重复性由真实探针（Europe PMC + "
+            "ClinicalTrials.gov + PROSPERO 状态）驱动；临床价值维度"
             + ("已由 Coze/LLM 评估覆盖" if not cli_needs else
                "属判断项，默认中值并标注需人工/LLM 确认（可用 clinical_override 由 Coze 覆盖）")
             + "。",
-            "Local deterministic assessment: data / novelty / feasibility are driven by real probes "
-            "(Europe PMC + ClinicalTrials.gov); the clinical-value dimension "
+            "Local deterministic assessment: data / novelty / feasibility / heterogeneity / "
+            "reproducibility are driven by real probes (Europe PMC + ClinicalTrials.gov + "
+            "PROSPERO status); the clinical-value dimension "
             + ("was assessed by Coze/LLM" if not cli_needs else
                "is a judgement item, defaulted to the mid-point and flagged for manual/LLM confirmation "
                "(Coze can override it via clinical_override)")

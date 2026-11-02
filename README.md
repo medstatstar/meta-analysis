@@ -44,7 +44,7 @@ The **systematic-review workflow** (upstream gate) comes first; everything else 
 
 | Scenario | Try saying in chat |
 |:---|:---|
-| Topic feasibility check | "Judge my topic: efficacy of ×××" (real literature hit counts + 4-dim score verdict) |
+| Topic feasibility check | "Judge my topic: efficacy of ×××" (real literature hit counts + 6-dim score verdict) |
 | Full topic report | "Produce the full topic-assessment report" (PICO → scoring → dedup → compliance pre-check → 11-section report) |
 | Literature retrieval | "Run a systematic search on this topic" (**workbench Literature Prep**: multi-source + dedup + report, delegated to ct-literature) |
 | Title/abstract screening (PRISMA) | "Screen the search results" (**workbench**: machine pre-screen + per-record human verdict, PRISMA counts produced automatically) |
@@ -283,7 +283,7 @@ Below are **16 real cases**, graded by difficulty (★ basic / ★★ advanced /
 > I'll use the **topic-assessment** framework to pin down the direction. First I run the **in-skill dedup probe (real Cochrane + PubMed hit counts)** to check the evidence gap, then propose candidates — a saturated direction is never pushed as the top pick.
 >
 > **First, cross out the saturated directions**: the generic "SGLT2i on cardiorenal outcomes in CKD" is highly saturated.
-> **Candidate ① Meta specific to non-diabetic CKD (top recommendation)**: Cochrane 1 / PubMed (last 5 years) 38 — about 1/11 of the broad direction → a real gap; initial 4-dim score: clinical 5 / feasibility 4 / data 4 / novelty 5.
+> **Candidate ① Meta specific to non-diabetic CKD (top recommendation)**: Cochrane 1 / PubMed (last 5 years) 38 — about 1/11 of the broad direction → a real gap; initial 6-dim score: clinical 5 / feasibility 4 / data 4 / novelty 5 / heterogeneity 4 / reproducibility 4.
 > **Candidate ② Net-benefit / benefit–risk framework**: Cochrane 5 / PubMed 442 → a gap.
 > **Candidate ③ Specific glomerular diseases (FSGS / membranous / ADPKD / lupus)**: FSGS Cochrane 0 → a very deep gap, but RCTs are sparse and power risk is high.
 > **Suggestion**: take ① first. Next step: a full topic assessment (PICO breakdown + dedup search + PRISMA / AMSTAR-2 pre-check).

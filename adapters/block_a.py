@@ -264,7 +264,7 @@ def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_a
     picos, missing = _infer_picos(topic)
     # 2026-10-25：人工确认的 PICOS 覆盖启发式推断（工作台「PICOS 推断」面板可编辑后回传）。
     # 只接受非空字符串；未提供/空白的维度保留推断值，缺失维度按合并结果重算。
-    # 这解决「界面提示须人工补全、却没有入口」——补全后的值真正进入四维评分与 A2 检索主题。
+    # 这解决「界面提示须人工补全、却没有入口」——补全后的值真正进入六维评分与 A2 检索主题。
     if isinstance(picos_override, dict):
         for _k in ("P", "I", "C", "O", "S"):
             _v = picos_override.get(_k)
@@ -376,7 +376,7 @@ def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_a
             report["feasibility"]["crowding"] = "moderate"
             report["feasibility"]["expected_studies"] = primary_total
 
-    # 2026-09-24：本地确定性选题评分（4 维 + R1-R6 + PRISMA/AMSTAR-2 预检 + real-gap）
+    # 2026-09-24：本地确定性选题评分（6 维 + R1-R7 + PRISMA/AMSTAR-2 预检 + real-gap）
     if run_local_assessment:
         try:
             _assess = topic_assess.assess(

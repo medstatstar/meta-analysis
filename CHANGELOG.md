@@ -1,8 +1,74 @@
 # Changelog / 变更日志
 
-All notable changes to the `meta-analysis` skill are recorded here. Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), versioning follows [Semantic Semantic Versioning](https://semver.org/).
+All notable changes to the `meta-analysis` skill are recorded here. Format based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
+
+## [1.0.1] — 2026-11-01 · 修复 ss_schema_ext 缺失导致线上服务不可用
+
+- **P0 修复**：`workbench/server.py` 裸 import `ss_schema_ext`（样本估算扩展字段层），但 `build_publish.py` 白名单漏列该文件 → 载荷缺文件 → 线上 `ModuleNotFoundError` → 服务起不来
+- **修复**：`build_publish.py` 的 `WHITELIST_FILES` 和 `REQUIRED_IN_PAYLOAD` 新增 `workbench/ss_schema_ext.py`
+- **同步**：从 `_publish_tmp` 干净副本重新构建发布，线上已恢复可用
+
+## [1.0.0] — 2026-10-24 · 工作台应用初版发布
+
+## [2.23.0] — 2026-11-02 · 选题评估扩为六维（对齐 ct-literature）
+
+> 背景：报告用四维（临床价值/方法学可行性/数据可得性/新颖性），而 ct-literature 的 `--meta-topic-eval` 早已用六维（F1–F6）。四维是六维的子集，缺 **F4 异质性可控性** 与 **F6 偏倚与可重复性**——这两维此前只作为 R4/R6 交叉检查（触发式提醒），不参与计分。
+
+### Changed（评分模型变更，历史报告判定会改写）
+- **六维评分**：在原有四维基础上新增
+  - `heterogeneity` 异质性可控性：由「预期可纳入研究数 k + PICOS 精度」推导（k<2 → 1；PICOS 缺 ≥3 → 2；≥3 类异质性来源 → 3；k≥10 且 PICOS 齐备 → 5）；
+  - `reproducibility` 偏倚与可重复性：由「PROSPERO 注册状态 + 灰色文献风险」推导（已注册 → 5；可检索未注册 → 4；未注册 → 3；高风险 → 2）。
+- **阈值重定**：总分 0–20 → 0–30，≥17/≥14/≥10 → **≥25/≥21/≥15**；「任一维 ≤2 一票否决」保持。
+- **裁决兼容**：`generate_topic_report._derive_verdict` 改为「缺维按不适用、阈值按实际分母动态」——旧的四维输入仍按 20 分制判定，不因缺维误判 `unverified`。
+- `total_max` 全程动态（六维 30 / 旧四维 20 / 探针故障按实际维度）。
+- 渲染层：评分表 6 行、雷达图 6 维、Quick 卡 6 行、`run_topic_assessment.py` 表 6 行、`gov22.py` 维度名与「六维评分规则」文案。
+- `assess()` 新增 `heterogeneity_override` / `reproducibility_override` / `heterogeneity_sources` / `grey_risk` 参数。
+
+### 影响
+- 历史报告的裁决会改写（与 B2 补一票否决同类语义变更），需重跑；
+- 六维中 F4/F6 为**确定性代理**（非真实 I²/偏倚测量），报告已标注证据标签，不得当作已验证结论。
+
+## [2.22.2] — 2026-11-02 · 选题裁决层对齐契约（新颖性/R3/一票否决/R7）
+
+> 背景：`topic_report.html` 一份 13/20 的评估，结论栏显示「—」；追查发现「规则写在文档里、代码没实现」共 7 处，导致**数字是真的、结论是错的**。
+
+### Fixed（P0，会改变结论）
+- **新颖性探针失败被当成极新颖**：`_score_novelty(None, None)` 因 `(None or 0)+(None or 0)==0` 落进 `n==0` 分支返回 `5/"empty"` —— 网络抖一下，烂大街的题就能拿 5/5。现按契约 §89 返回 `None/"unverified"`：不给分、不参与总分，`scores` 增出 `total_max`（缺一维则 15）让分母如实。
+- **「任一维 ≤2 一票否决」从未生效**：`_verdict()` 只判 `data <= 1`，与 `SKILL.md:107` 及报告正文口径不符。现对四维统一判定，取最低分维度作为 `veto:<dim>`；任一维为 `None` 时优先返回 `unverified`（结论不得外推）。
+- **R3 语义写反**：契约 §R3 是「新颖性 ≥4 但无去重检索证据」（防虚高），代码写成 `novelty_label in ("saturated")`（分低就触发）——两者互斥，造成双向失效：探针故障打高分时**漏报**，而饱和且证据齐全时**误报**。现改为 `novelty_score >= 4 and not probe_used`（未验证时也触发）。
+- **报告 verdict 缺失渲染成「—」**：`generate_topic_report.py` 只读不推导。新增 `_derive_verdict()` / `_resolve_verdict()`，缺字段时按四维现场推导并标注「由四维评分现场推导（输入未提供 verdict 字段）」；`VERDICT_ZH` 补 `unverified`。
+
+### Added
+- **R7 实现**（契约 §R7/§293 早有定义、代码只到 R1–R6）：校验候选方向按真实缺口排序——首选已饱和（`verdict=saturated` 或 `ratio>=0.5`）或 ratio 非升序均判触发；无候选时显式声明「无法校验」，不静默通过。`assess()` 新增 `candidates` 参数。
+- `tests/test_topic_verdict_r3.py`：25 项回归用例，覆盖上述四类语义 + 渲染层。
+
+### Fixed（P1，取值与文案）
+- `gov22.py`：`cochron` typo 三处（223/328/365）→ `cochrane`。此前 RAG 清单显示「Cochrane 0」、确定性层 metrics 显示「Cochrane=未探针」，而实际为 29 篇，造成同一报告内 §4/§5 与 §22.16 自相矛盾。
+- `gov22.py:322`（en:368）：ClinicalTrials.gov 条目原插入 `dedup.prospero` 的说明文字（PROSPERO 免责语串到注册库上），且**未检索却列为「确定性工具层·可独立验收」**。现按 `registry.total` 是否真实存在分别表述，未检索则写明「不计入确定性层」，并在 §22.16 未覆盖项新增「注册库未检索」条目。
+- `gov22.py`：`evidence_tags` 缺失时两处 fallback 默认值不一致（RAG 清单 `unverified` vs §22.17 `judgment`），同一维度在一份报告里两种说法。统一为 `unverified`；同时把「默认中值 %s/5」改为「当前评分 %s/5；判断项，非探针算出」（原措辞在 LLM 覆盖评分时失实）。
+- R 规则区间文案 `R1–R6` → `R1–R7`（gov22 6 处 + 渲染层标题改为由 `_rule_span()` 从实际 checks 派生，不再硬编码）。
+- §22.16「RAG **三列**待核对清单」→「RAG 待核对清单（问题 / 原文位置 / 依据 / 已覆盖 / 备注）」，与实际 5 列一致。
+
+### Changed（渲染层）
+- `md_to_html()` 重写：①空行不再转 `<br>`（原实现 `<br>` 满屏）；②列表用 `<ul>` 包裹（原为裸 `<li>`，HTML 不合法）；③行内反引号渲染 `<code>`；④表格 header 改用显式状态标志（原靠 `"<table>" in out[-1]` 字符串包含判断，单元格含 `<table>` 即误判）。占位符替换契约保持不变。
+
+## [Unreleased] - 2026-10-30 · 选题报告标题双语 + 重构路径专节 + gov22 容错
+
+### Added
+- `generate_topic_report.py`：新增可选 §12「Novelty Reconstruction Pathway（新颖性重构路径）」与渲染器 `_reconstruction_section()`——输入 JSON 带 `reconstruction` 字段（dict：why/primary_outcome/secondary_outcome/subgroups/analysis/score_impact/validation/caveats，str 或 list）时渲染专节，否则跳过。verdict 为 veto/hold（R7 触发、方向饱和）时**必须**填充该字段，把"如何重构解锁增量"从 next_actions 一句话提升为详细专节
+- `references/topic-selection.md`：输出契约补 `reconstruction` 字段 schema 与填充规范（含"何时必须填、每键写什么、验证步骤须含 fallback"）
+
+### Changed
+- `generate_topic_report.py`：`verdict_label()` 对 `veto:<dim>` 前缀点名触发维度——报告头部现显示「一票否决 (veto:novelty · 新颖性维度触发）」而非笼统的「一票否决 (veto)」，与对话输出/评估结论的关键强调一致
+- `generate_topic_report.py`：Full 报告 11 节标题 + 附录 A、PICO/四维/查重/合规各表头、R1–R6 交叉检查行、Verdict 行、Quick 决策卡标题与警示语全部改为「English（中文）」双语；两个内嵌 SVG 图表标题同步双语
+- `gov22.py`：§22.16/§22.17 治理附录在 zh 分支下的 h2/h3 标题与「指标/验收结论」字段名双语化；新增 `_bi()` 层标题中英映射，en 分支行为不变
+
+### Fixed
+- `gov22.py`：**根治 2026-10-30 实测崩溃**——`gap.narrow.cochrane/pubmed` 为非数值（如"人工核查"说明文字）时 `n_sr += …` 抛 `TypeError: int + str`。新增模块级 `_num()` 宽容数值化（str→int/float 解析失败降级 None），`build_rag_checklist` 与分层验收两处 n_sr 计算均改走 `_num`；顺带统一 legacy 笔误键 `cochron` 的向后兼容读取。已回归测试：数值/非数值两种输入均正常产出报告
+- `topic_gate.py`：**撤销**上一版「命令模板补 `--cochrane`」的改动。该标志在 ct-literature 中是**「仅 Cochrane」聚焦模式**（合并后只保留 CDSR 记录），不是「顺便也查一下 Cochrane」；放进跨库查重模板会把 Europe PMC / OpenAlex 的全部命中丢弃。2026-10-30 实测：SGLT2i/CKD 选题评估按此模板执行后，102 条原始记录去重剩 99 条、经 `--cochrane` 过滤后归零，报告显示「仅找到 0 篇唯一文献」。现模板不带该标志，Cochrane 层查重改由 `literature_probe.py --layer cochrane` 单独给出（真源：ct-literature `--cochrane` 帮助文本已标注 `(focus)`）
+- `topic_gate.py` + 3 处参考文档（`topic-selection.md` / `systematic_review_fullflow.md` / `upstream_orchestration.md`）：命令模板统一去掉 `--safety`。理由：`--safety` 是 ct-literature 的「安全性 / CSM 偏向」模式——会额外开一条 AE/PV/毒性关键词检索 lane，并在 PRISMA 初筛中把命中安全词表的记录**无条件判为纳入**（`screen_prisma._passes_screen` 里 `if safety and _is_safety(work): return True`，绕过主题相关性判定）。选题查重与 Stage-2 检索只需要「这类研究有多少篇」，带上它只会灌入药物警戒/个案报道噪声、稀释 dedup 信号。安全性选题或 CSM 偏倚核查场景再显式加回。三处文档同时补一条警示，避免下一个人又从旧模板抄回去
 
 ## [2.22.1] - 2026-10-30 · 选题评估去重探针双口径化
 

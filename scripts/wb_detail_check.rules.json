@@ -5,11 +5,17 @@
     "values": ["seed", "result"]
   },
   "dupctl": {
-    "pairs": [["重新评估", "确认 PICOS 并重新评估"]],
-    "generic_similarity": false
+    "concepts": [
+      {
+        "names": ["n_sim"],
+        "keywords": ["蒙特卡洛", "精确功效带", "monte carlo"],
+        "owner": "schema"
+      }
+    ]
   },
   "enable": {
     "scope": true,
-    "dupctl": false
+    "dupctl": true,
+    "dupdst": true
   }
 }

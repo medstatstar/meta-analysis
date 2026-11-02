@@ -449,7 +449,7 @@ def translate_ui_texts(texts, timeout=_TIMEOUT, use_cache=True):
 # PICOS 五维翻译（2026-10-25）
 #
 # 背景：Meta 分析选题本质是英文检索，但工作台输入是中文。PICOS 此前一路中文：
-# 进了四维评分、进了 A1 报告表格、还被拼进 A2 检索主题 —— 检索库里混中文必然失配。
+# 进了六维评分、进了 A1 报告表格、还被拼进 A2 检索主题 —— 检索库里混中文必然失配。
 # 这里给「翻译确认」环节提供 PICOS 英文化能力，用户确认后再用于检索。
 #
 # 与 translate_ui_texts 的区别：那个用「软件界面本地化」prompt，翻 PICOS 内容会

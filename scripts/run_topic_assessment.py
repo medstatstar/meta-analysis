@@ -6,8 +6,8 @@ run_topic_assessment.py — 本地选题评估全流程（无需 coze / 无需 L
 把三个真实/确定性环节串起来，产出一份完整的选题评价：
   1. literature_probe.dedup_probe  → 真实 Europe PMC 命中数（Cochrane / PubMed SR-MA）
   2. registry_probe.probe_local    → 真实 ClinicalTrials.gov 已注册试验数
-  3. topic_assess.assess            → 确定性 4 维评分(临床/方法/数据/新颖性,0-5) + 裁决
-                                      + R1-R6 交叉核查 + PRISMA/AMSTAR-2 预检 + real-gap
+  3. topic_assess.assess            → 确定性 6 维评分(临床/方法/数据/新颖性/异质性/可重复性,0-5) + 裁决
+                                      + R1-R7 交叉核查 + PRISMA/AMSTAR-2 预检 + real-gap
 
 临床价值维度属判断项：本地默认中值并标注「需人工/LLM 确认」，可用 --clinical 由
 LLM/人工覆盖（对齐用户意图：判断类维度本就该用 LLM/Coze 能力）。
@@ -46,18 +46,22 @@ def render_md(topic, a):
         "**评估日期**：%s  " % a.get("assessed_on", ""),
         "**裁决**：**%s** —— %s" % (v, vt),
         "",
-        "## 四维评分（各 0–5，总分 %d/20）" % s["total"],
+        "## 六维评分（各 0–5，总分 %d/%d）" % (s["total"], s.get("total_max", 30)),
         "",
         "| 维度 | 得分 | 证据来源 | 锚点理由 |",
         "| --- | --- | --- | --- |",
-        "| 临床价值 | %d | %s | %s |" % (s["clinical"], et.get("clinical", "—"),
+        "| 临床价值 | %s | %s | %s |" % (s.get("clinical", "—"), et.get("clinical", "—"),
                                           a["score_anchors"].get("clinical", "")),
-        "| 方法可行性 | %d | %s | %s |" % (s["feasibility"], et.get("feasibility", "—"),
+        "| 方法可行性 | %s | %s | %s |" % (s.get("feasibility", "—"), et.get("feasibility", "—"),
                                             a["score_anchors"].get("feasibility", "")),
-        "| 数据可得性 | %d | %s | %s |" % (s["data"], et.get("data", "—"),
+        "| 数据可得性 | %s | %s | %s |" % (s.get("data", "—"), et.get("data", "—"),
                                           a["score_anchors"].get("data", "")),
-        "| 新颖性 | %d | %s | %s |" % (s["novelty"], et.get("novelty", "—"),
+        "| 新颖性 | %s | %s | %s |" % (s.get("novelty", "—"), et.get("novelty", "—"),
                                        a["score_anchors"].get("novelty", "")),
+        "| 异质性可控性 | %s | %s | %s |" % (s.get("heterogeneity", "—"), et.get("heterogeneity", "—"),
+                                            a["score_anchors"].get("heterogeneity", "")),
+        "| 偏倚与可重复性 | %s | %s | %s |" % (s.get("reproducibility", "—"), et.get("reproducibility", "—"),
+                                              a["score_anchors"].get("reproducibility", "")),
         "",
         "## 真实探针证据",
         "",
@@ -66,7 +70,7 @@ def render_md(topic, a):
         "- 注册库（ClinicalTrials.gov）：%s" % a.get("expected_studies", "未探针"),
         "- 真实缺口判定：%s" % a["gap"].get("label", "—"),
         "",
-        "## 交叉核查 R1–R6",
+        "## 交叉核查 R1–R7",
         "",
     ]
     for c in a.get("cross_checks", []):
@@ -92,7 +96,7 @@ def render_md(topic, a):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="本地选题评估（真实探针 + 确定性 4 维评分）")
+    ap = argparse.ArgumentParser(description="本地选题评估（真实探针 + 确定性 6 维评分）")
     ap.add_argument("--topic", required=True, help="选题（可中文，自动翻译为英文检索词）")
     ap.add_argument("--topic-en", default=None, help="英文检索词（提供则优先用于检索）")
     ap.add_argument("--year-from", type=int, default=None, help="起始年份（PubMed 层）")

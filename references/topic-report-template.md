@@ -39,7 +39,7 @@ self-check (Gate 2).*
 *Chosen via decision tree (`topic-selection.md`); ≥3 arms → NMA, not pairwise
 (R2 guard).*
 
-## 4. Four-Dimension Assessment（四维评估）
+## 4. Six-Dimension Assessment（六维评估）
 
 | Dimension | Score /5 | Anchor reason |
 |---|---|---|
@@ -47,9 +47,11 @@ self-check (Gate 2).*
 | Methodological feasibility | {{scores.feasibility}} | {{score_anchors.feasibility}} |
 | Data availability | {{scores.data}} | {{score_anchors.data}} |
 | Novelty | {{scores.novelty}} | {{score_anchors.novelty}} |
-| **Total** | **{{scores.total}}/20** | 评分规则: ≥17 强烈建议 / ≥14 建议 / ≥10 暂缓 / <10 不建议; 任一维 ≤2 一票否决 |
+| Heterogeneity controllability | {{scores.heterogeneity}} | {{score_anchors.heterogeneity}} |
+| Bias & reproducibility | {{scores.reproducibility}} | {{score_anchors.reproducibility}} |
+| **Total** | **{{scores.total}}/{{scores.total_max}}** | 评分规则: ≥25 强烈建议 / ≥21 建议 / ≥15 暂缓 / <15 不建议; 任一维 ≤2 一票否决 |
 
-**Cross-check rules (R1–R6)**: {{cross_checks_summary}}
+**Cross-check rules (R1–R7)**: {{cross_checks_summary}}
 *List each rule that fired and what was re-examined.*
 
 ## 5. Dedup Search Report（去重检索报告）
