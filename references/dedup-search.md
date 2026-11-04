@@ -8,7 +8,7 @@
 > required). It returns real hit counts + top titles, so the novelty ranking (R7
 > in `topic-selection.md`) is grounded in actual literature — not templates.
 > Templates below are only a **fallback** when the network is unavailable, and for
-> the two layers with no clean public API (PROSPERO, non-English DBs).
+> the layers with no clean public API (non-English DBs).
 
 ## Purpose
 
@@ -19,14 +19,14 @@ assessment (and in Dedup re-review path).
 ## Three-layer dedup（三层去重）
 
 Layer order is deliberate — registered protocols first, then ongoing, then
-published. **Layers 1–2 run live in-skill** (default); Layer 3 + non-English are
+published. **Layers 1–3 run live in-skill** (default); non-English DBs are
 guided manual steps (no clean public API).
 
 | Layer | Database | How | What to check | Time window |
 |---|---|---|---|---|
 | 1 | **Cochrane Library** (CDSR) | **In-skill probe** (`literature_probe.py`, `layer="cochrane"`) — live, default | Cochrane Reviews / protocols on the same question | any (Cochrane has priority) |
 | 2 | **PubMed / MEDLINE** | **In-skill probe** (`literature_probe.py`, `layer="pubmed"`) — live, default | Published meta-analyses / systematic reviews on the same question | last 5 years (extend if the field is slow-moving) |
-| 3 | **PROSPERO** (NIHR register) | Manual / template (no clean public API) | Registered/recently completed systematic reviews on the same question | active + completed ≤24 months |
+| 3 | **PROSPERO** (NIHR register) | **In-skill probe** (`prospero_probe.py`) — live, default | Registered/recently completed systematic reviews on the same question | active + completed ≤24 months |
 | — | **Non-English DBs** (CNKI / 万方 / 维普 / SinoMed) | Manual / template (opt-in) | Chinese-herb / regional questions where English DBs under-cover | any |
 
 ### Run the in-skill probe（默认路径，真实结果）
@@ -37,7 +37,15 @@ python adapters/literature_probe.py --topic "PD-1 inhibitors NSCLC second line" 
 
 # Cochrane only:
 python adapters/literature_probe.py --topic "<P> <I> <C>" --layer cochrane
+
+# PROSPERO (registered protocols):
+python adapters/prospero_probe.py "PD-1 inhibitor NSCLC objective response rate"
 ```
+
+> **PICOS 收窄（2026-11-03）**：`dedup_probe(..., picos={...})` 与 `prospero_probe.probe(topic, picos={...})`
+> 可传入人工确认的 PICOS（`{"P","I","C","O","S"}`），用 **I/C 维度**收窄检索式（中文维度自动翻译）。
+> 工作台「✓ 确认 PICOS 并重新评估」即走此路径；CLI 暂未加 `--picos`，需要时用 Python 调用。
+> 设计取舍：只用 I（干预）和 C（对照）——P 通常已含在主题里、O 自由词噪声大、S 已由 SR/MA 出版类型过滤覆盖。
 
 Output (real, from Europe PMC):
 ```json
@@ -81,11 +89,10 @@ cd <ct-literature 技能目录> && python scripts/ct_literature.py \
 
 探针的 JSON 输出已自带 `ct_handoff` 块（含上述命令 + 原始 Europe PMC 查询串），可直接复制执行。
 
-## Fallback search-query templates (PROSPERO + non-English; or when probe unavailable)
+## Fallback search-query templates (non-English; or when probe unavailable)
 
-Use when the in-skill probe cannot run (network down) or for Layer 3 (PROSPERO) /
-non-English DBs that have no clean public API. Replace placeholders from the PICO
-block (`pico-guide.md`):
+Use when the in-skill probe cannot run (network down) or for non-English DBs that
+have no clean public API. Replace placeholders from the PICO block (`pico-guide.md`):
 
 ```
 # PubMed (E-utilities URL, opt-in only)
@@ -143,4 +150,4 @@ and what THIS review adds — reviewers require this verbatim.
 
 Run **Stage 4 only**: re-run dedup layers, re-judge near/exact duplicate,
 produce increment statement + verdict on whether re-submission is defensible.
-Output = short re-review report (not the full 11 sections).
+Output = short re-review report (not the full 3-part / 15-section report).

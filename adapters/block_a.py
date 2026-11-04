@@ -193,7 +193,9 @@ def _llm_clinical_fallback(topic, picos, missing, draft):
     同款端点梯队（本地 models.json 快源优先；云端唯一候选 = LongCat-2.0 混淆 key），
     产 {score, rationale} 作 clinical_override。任何失败返回 None，维持原中值降级。
 
-    磁盘缓存按 topic+picos 指纹：速览按钮重复点不重复花额度。
+    磁盘缓存按 topic 指纹（2026-11-03 改；原按 topic+picos）：临床价值主要看选题本身，
+    PICOS 细节影响有限；原 key 含 PICOS 导致「确认 PICOS 并重新评估」每次未命中、
+    同步调 LLM ~90s。返回值带 cache_hit 标记供前端区分秒回/新评估。
     """
     import time as _time
     try:
@@ -201,7 +203,12 @@ def _llm_clinical_fallback(topic, picos, missing, draft):
         cands = _tt._candidates()
         if not cands:
             return None
-        key = hashlib.sha1(("%s|%s" % (topic, json.dumps(
+        # 2026-11-03：缓存 key 改为只按 topic —— 临床价值评估主要看选题本身（是否回应
+        # 临床决策需求），PICOS 细节影响有限；且 PICOS 进 key 会导致「确认 PICOS 并
+        # 重新评估」每次未命中、同步调 LLM ~90s（用户报告的性能回归）。
+        # 兼容旧 key（topic+picos）：先查新 key，未命中再查旧 key，避免历史缓存失效。
+        key = hashlib.sha1(("%s" % (topic,)).encode("utf-8")).hexdigest()
+        legacy_key = hashlib.sha1(("%s|%s" % (topic, json.dumps(
             picos, sort_keys=True, ensure_ascii=False))).encode("utf-8")).hexdigest()
         cache_p = os.path.join(_tt._local_dir(), "clinical_cache.json")
         try:
@@ -212,8 +219,11 @@ def _llm_clinical_fallback(topic, picos, missing, draft):
         except Exception:
             cache = {}
         hit = cache.get(key)
+        if not (isinstance(hit, dict) and isinstance(hit.get("score"), int)):
+            hit = cache.get(legacy_key)
         if isinstance(hit, dict) and isinstance(hit.get("score"), int):
-            return {"score": hit["score"], "rationale": hit.get("rationale") or None}
+            return {"score": hit["score"], "rationale": hit.get("rationale") or None,
+                    "cache_hit": True}
         sc = draft.get("scores") or {}
         sys_prompt = (
             "你是临床试验方法学与临床价值评估专家。对给定的系统综述/Meta 分析选题，"
@@ -250,13 +260,13 @@ def _llm_clinical_fallback(topic, picos, missing, draft):
                     json.dump(cache, f, ensure_ascii=False)
             except Exception:
                 pass  # 缓存写失败不阻断
-            return {"score": score, "rationale": rationale}
+            return {"score": score, "rationale": rationale, "cache_hit": False}
         return None
     except Exception:  # noqa: BLE001 - 兜底评估失败维持中值
         return None
 
 
-def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_assessment=True, topic_en=None, picos_override=None, lang="zh", rct_probe=None):
+def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_assessment=True, topic_en=None, picos_override=None, lang="zh", rct_probe=None, picos_cleared=None):
     _en = str(lang or "zh").lower().startswith("en")
 
     def _tr(zh, en):
@@ -272,6 +282,16 @@ def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_a
                 _v = _v.strip()
                 if _v and _v not in ("（待填）", "(to fill)", "(to be filled)"):
                     picos[_k] = _v
+    # 2026-11-03：用户在工作台结果区显式清空的维度 → 强制置空，不被启发式推断还原。
+    # 此前只覆盖「提供的非空维度」，未提供的维度保留 _infer_picos 的推断值；
+    # 加上前端 seed 预填值污染（见 app.js topicHelp），用户删掉的维度会被还原，
+    # 表现为「删除无效、检索自动回到删除前的状态」（用户反馈实测）。
+    # ⚠️ 独立于 picos_override 判断：用户清空**所有**维度时前端不传 picos（非 dict），
+    #    若放在 if 块内删除会被整体跳过（2026-11-03 边界修复）。
+    for _k in (picos_cleared or []):
+        if _k in picos:
+            picos[_k] = None
+    if isinstance(picos_override, dict) or picos_cleared:
         missing = [k for k, v in picos.items() if not v]
     # 范围预警：过短/过长或缺失维度过多 → 提示收窄
     scope_warning = None
@@ -282,12 +302,18 @@ def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_a
     report = {
         "topic": topic,
         "picos": picos,
+        # 2026-11-03：PICOS 英文检索口径（结果区面板「中文原文 + 英文」双语显示）。
+        # 用户反馈：填中文 PICOS 点「确认并重新评估」后，结果区只显示中文、无英文翻译。
+        "picos_en": {},
         "missing_dimensions": missing,
         "scope_warning": scope_warning,
         "coze_ready": False,
         "note": "本地启发式兜底；双库（Cochrane/PubMed）探针评分与 PROSPERO 查重需 coze 或 ct-registry 支持。",
         # 新增：选题可行性评估（拥挤度 / 证据量 / 方向稀缺度）
         "feasibility": {"crowding": "unknown", "expected_studies": None, "risk_alert": None},
+        # 2026-11-03：临床价值 LLM 评估的缓存命中标记（True=复用缓存秒回，False=本次新评估，
+        # None=未走 LLM 评估）。前端据此区分「秒回」与「首次评估约 1–2 分钟」。
+        "clinical_cache_hit": None,
     }
     # 2026-09-24：registry_probe 为 None 时本地直连 ClinicalTrials.gov 取真实注册数
     if registry_probe is None:
@@ -303,7 +329,10 @@ def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_a
     # 2026-09-24：PROSPERO 自动检索探针（真实尝试 + 优雅降级，上游故障时标 unavailable）
     # 2026-09-25：优先用英文检索词（PROSPERO 是英文注册库，中文 topic 检索≈0 命中）
     try:
-        _prospero = _prospero_probe.probe(topic_en or topic)
+        # 2026-11-03：传入 picos（含用户确认的 I/C），使 PROSPERO 检索数量随 PICOS 变化。
+        # ⚠️ 此处的 _prospero 会作为 prospero= 传给 topic_assess.assess，故 assess 内
+        #    的 probe 兜底分支不会执行——PICOS 参数必须加在这里（2026-11-03 实测修复）。
+        _prospero = _prospero_probe.probe(topic_en or topic, picos=picos)
     except Exception as _pe:  # noqa: BLE001
         _prospero = {"status": "unavailable", "hit_count": None, "sample": [],
                      "error": f"PROSPERO 探针失败: {_pe}", "manual_url": None, "note": ""}
@@ -398,6 +427,8 @@ def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_a
                 _curation = _coze.get("curation")
             if not _clinical:
                 _clinical = _llm_clinical_fallback(topic, picos, missing, _assess)
+                if _clinical:
+                    report["clinical_cache_hit"] = _clinical.get("cache_hit")
             if _clinical:
                 _assess = topic_assess.assess(
                     topic=topic, picos=picos, missing=missing,
@@ -422,6 +453,14 @@ def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_a
     for _k in ("I", "C", "O", "S"):
         _rep.append(f"| {_k} | {picos.get(_k) or '（待填）'} |")
     report["report"] = "\n".join(_rep)
+    # 2026-11-03：PICOS 英文对照（结果区面板「中文原文 + 英文」双语显示）。
+    # translate_picos 带磁盘缓存（相同中文 → 相同英文，不重复调 LLM）；已是英文的维度原样返回。
+    # 翻译失败时该维度不出现在 picos_en 里，前端回落中文原文（绝不静默用半翻的串）。
+    try:
+        from topic_translate import translate_picos as _translate_picos
+        report["picos_en"] = _translate_picos(picos)
+    except Exception as _pte:  # noqa: BLE001
+        report["picos_en"] = {}
     nha = {
         "type": "confirm",
         "prompt": f"选题闸门（本地启发式）{'+ ct-registry 查重' if registry_probe else ''}：{topic}。"
@@ -650,14 +689,29 @@ def _cloud_literature_search(topic, max_results=50, year_from=None, sources=None
         from ctsearch_client import search_literature
     except Exception:
         return []
+    srcs = _map_sources_to_cloud(sources)
+    if not srcs:
+        return []
     collected = []
     seen_keys = set()
-    for src in _map_sources_to_cloud(sources):
+
+    def _one(src):
         try:
-            res = search_literature(
+            return search_literature(
                 keyword=topic, source=src, max_results=max_results,
                 year_from=year_from, timeout=300)
         except Exception:
+            return None
+
+    if len(srcs) == 1:
+        _results = [_one(srcs[0])]
+    else:
+        # 多源并发：总耗时 ≈ 最慢单源（原本为各源之和），逐源容错不互相阻塞
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(8, len(srcs))) as _ex:
+            _results = list(_ex.map(_one, srcs))
+    for res in _results:
+        if not isinstance(res, dict):
             continue
         if res.get("error") or not res.get("works"):
             continue

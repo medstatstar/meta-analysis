@@ -5,7 +5,7 @@ topic_assess.py — Deterministic local topic-selection assessment for the
 meta-analysis skill (no coze / no LLM required for the evidence-grounded dims).
 
 This is the missing local half of the "Full" topic-selection path
-(`scripts/generate_topic_report.py` renders an 11-section report from an
+(`scripts/generate_topic_report.py` renders a 3-part / 15-section report from an
 assessment JSON; previously that JSON's `scores` could ONLY be produced by
 coze/LLM, so the standalone local flow never emitted a real evaluation).
 
@@ -74,21 +74,35 @@ VERDICT_ZH = {
 
 def _extract_dedup_counts(dedup):
     """Pull real Cochrane / PubMed SR-MA hit counts from either the
-    literature_probe result shape (layers.*.hit_count) or a flat dict."""
+    literature_probe result shape (layers.*.hit_count) or a flat dict.
+
+    2026-11-03：**NCBI 优先，Europe PMC 兜底**。理由：Europe PMC 对英文长句做 OR
+    拆词检索（实测同主题 66608 命中 vs NCBI 2202，差 30 倍，抽样混入肾癌/卵巢癌等
+    不相关文献），且其 PUB_TYPE 部分来自自动抽取；PubMed 出版类型由 NLM 标引员
+    人工标注、检索式经 ATM 精确映射，权威性更高。评分口径必须与前端展示一致
+    （前端已标注「以 NCBI 为主口径」），否则同一面板里数字与分数各说各话。
+    """
     cochrane = pubmed = None
     if isinstance(dedup, dict):
         layers = dedup.get("layers") or {}
         if layers:
-            cochrane = (layers.get("cochrane") or {}).get("hit_count")
-            pm = layers.get("pubmed_meta") or {}
-            # 2026-10-30 双口径：评分语义（同类综述饱和度/降级代理）需要的是「真实
-            # SR/MA 数」，优先取严格 PUB_TYPE 口径（strict_hit_count）；宽松自由词数
-            # （hit_count，含提及字样的普通文献）仅在严格口径缺失时兜底，避免把
-            # 5956 这类宽松数灌进饱和阈值（≥20 判 saturated）造成过度悲观。
-            pubmed = (pm.get("strict_hit_count")
-                      if isinstance(pm, dict) else None)
+            # 主口径：NCBI（PubMed 官方）
+            nco = layers.get("ncbi_cochrane") or {}
+            npm = layers.get("ncbi_pubmed") or {}
+            cochrane = nco.get("hit_count")
+            # 严格口径（pt 过滤）优先，宽松自由词数兜底
+            pubmed = npm.get("strict_hit_count")
             if pubmed is None:
-                pubmed = pm.get("hit_count") if isinstance(pm, dict) else None
+                pubmed = npm.get("hit_count")
+            # 兜底：Europe PMC（NCBI 两层都拿不到数时）
+            if cochrane is None:
+                cochrane = (layers.get("cochrane") or {}).get("hit_count")
+            if pubmed is None:
+                pm = layers.get("pubmed_meta") or {}
+                pubmed = (pm.get("strict_hit_count")
+                          if isinstance(pm, dict) else None)
+                if pubmed is None:
+                    pubmed = pm.get("hit_count") if isinstance(pm, dict) else None
         else:
             cochrane = dedup.get("cochrane")
             pubmed = dedup.get("pubmed")
@@ -586,7 +600,7 @@ def assess(topic, picos=None, missing=None, dedup=None, registry=None, rct=None,
     else:
         try:
             import prospero_probe
-            _prospero = prospero_probe.probe(topic_en or topic)
+            _prospero = prospero_probe.probe(topic_en or topic, picos=picos)
         except Exception as _pe:  # noqa: BLE001
             _prospero = {"status": "unavailable", "hit_count": None, "sample": [],
                          "error": "probe import failed: %s" % _pe,

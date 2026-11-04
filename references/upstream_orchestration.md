@@ -32,7 +32,7 @@
 ① 方向判断 (meta-analysis 本技能)
    topic-selection.md → literature_probe.py (Cochrane/PubMed 探针)
    → 如需全面检索，委托 ct-literature（见 §2）
-   → generate_topic_report.py 出 5 阶段 11 节报告
+   → generate_topic_report.py 出 5 阶段 3 部分报告
         │  verdict: recommend / hold / not_recommended
         ▼
 ② 文献检索整理 (委托 ct-literature)
@@ -79,7 +79,7 @@
   > 用 `literature_probe.py --layer cochrane` 单独取。
   产出的 `lit_report.html` / `lit_report.xlsx` / `.merged.json` 作为选题报告的新颖性证据补充。
 
-- **边界**：PROSPERO 注册库、非英文数据库仍属「引导人工」步骤（ct-literature `--with-prospero` 为保留接口，无 token 时静默跳过，不声称可用）。
+- **边界**：PROSPERO 注册库由本技能内的 `adapters/prospero_probe.py` 实时检索（默认执行）；非英文数据库仍属「引导人工」步骤。
 
 ---
 

@@ -45,7 +45,7 @@ The **systematic-review workflow** (upstream gate) comes first; everything else 
 | Scenario | Try saying in chat |
 |:---|:---|
 | Topic feasibility check | "Judge my topic: efficacy of ×××" (real literature hit counts + 6-dim score verdict) |
-| Full topic report | "Produce the full topic-assessment report" (PICO → scoring → dedup → compliance pre-check → 11-section report) |
+| Full topic report | "Produce the full topic-assessment report" (PICO → scoring → dedup → compliance pre-check → 3-part / 15-section report) |
 | Literature retrieval | "Run a systematic search on this topic" (**workbench Literature Prep**: multi-source + dedup + report, delegated to ct-literature) |
 | Title/abstract screening (PRISMA) | "Screen the search results" (**workbench**: machine pre-screen + per-record human verdict, PRISMA counts produced automatically) |
 | PRISMA flow | "Help me generate a PRISMA flow diagram" |
@@ -291,7 +291,7 @@ Below are **16 real cases**, graded by difficulty (★ basic / ★★ advanced /
 **🖥️ Workbench:**
 
 > Open the **Topic Assessment** module → enter the research topic (Chinese is auto-translated to English and the query is shown) → click **Assess topic**. If the probe fails, the page shows "temporarily unreachable + reason + ↻ retry" instead of silently pretending success.
-> ⚠️ The workbench **Topic Assessment** only does a **feasibility quick look** (real hit-count probe + local PICOS scoring); the full assessment (structured PICO, PROSPERO/Cochrane dedup, AMSTAR-2 pre-check, 11-section decision report) requires the skill installed in **chat**.
+> ⚠️ The workbench **Topic Assessment** only does a **feasibility quick look** (real hit-count probe + local PICOS scoring); the full assessment (structured PICO, PROSPERO/Cochrane dedup, AMSTAR-2 pre-check, 3-part / 15-section decision report) requires the skill installed in **chat**.
 
 ### Case 7 · Network meta capability routing menu (frequentist vs Bayesian)
 

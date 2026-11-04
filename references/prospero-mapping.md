@@ -2,7 +2,7 @@
 
 > Grounding: PROSPERO (NIHR) registration form fields (crd.york.ac.uk/prospero,
 > standard registration page, 2026 revision). Map report sections → form
-> fields so the 11-section topic report feeds directly into registration.
+> fields so the 3-part / 15-section topic report feeds directly into registration.
 > ⚠️ Field wording may vary slightly by registry revision — verify against the
 > live form before submitting.
 
@@ -17,28 +17,28 @@ consistency errors.
 | PROSPERO form field (section) | Source in topic report | Notes |
 |---|---|---|
 | Title | Report title | Must state "systematic review" / "meta-analysis" |
-| Review question(s) | §2 PICO table (P + I + C + O) | Re-state as a single question sentence |
-| Searches (sources + dates) | §6 search strategy | List DBs, dates, grey-lit sources |
-| URL to search strategy | §6 (if archived) | Optional but recommended |
-| Condition / population | §2 P (Population) | Map to MeSH/controlled vocab |
-| Intervention(s) / exposure | §2 I (Intervention) | Enumerate agents; class → drug list |
-| Comparator(s) / control | §2 C (Comparator) | Name explicitly (placebo/SOC/active) |
-| Types of study to be included | §5 dedup + §7 compliance | RCT / observational; design filters |
-| Context | §1 background | Clinical setting, line of therapy |
-| Main outcome(s) | §8 outcomes + effect measures | List primary outcomes (pre-specify 1–2 primary) |
-| Additional outcome(s) | §8 outcomes (secondary) | Optional |
-| Data extraction | §9 sensitivity / §7 PRISMA #9 | Extraction form + pilot plan |
-| Risk of bias (quality) assessment | §7 AMSTAR-2 #5 | RoB 2 / ROBINS-I / QUADAS-2 / NOS |
-| Strategy for data synthesis | §9 subgroups + sensitivity | Heterogeneity threshold, model (FE/RE), NMA if applicable |
-| Analysis of subgroups / subsets | §9 subgroups | Pre-specified ≥3 |
-| Type and method of review | §3 meta type | Pairwise / NMA / IPD / DTA / single-group… |
-| Anticipated or actual start date | §11 next actions | Registration date |
+| Review question(s) | §11 PICO table (P + I + C + O) | Re-state as a single question sentence |
+| Searches (sources + dates) | §11 search strategy | List DBs, dates, grey-lit sources |
+| URL to search strategy | §11 (if archived) | Optional but recommended |
+| Condition / population | §11 P (Population) | Map to MeSH/controlled vocab |
+| Intervention(s) / exposure | §11 I (Intervention) | Enumerate agents; class → drug list |
+| Comparator(s) / control | §11 C (Comparator) | Name explicitly (placebo/SOC/active) |
+| Types of study to be included | §4 dedup + §13 compliance | RCT / observational; design filters |
+| Context | §11 background | Clinical setting, line of therapy |
+| Main outcome(s) | §12 outcomes + effect measures | List primary outcomes (pre-specify 1–2 primary) |
+| Additional outcome(s) | §12 outcomes (secondary) | Optional |
+| Data extraction | §12 sensitivity / §13 PRISMA #9 | Extraction form + pilot plan |
+| Risk of bias (quality) assessment | §13 AMSTAR-2 #5 | RoB 2 / ROBINS-I / QUADAS-2 / NOS |
+| Strategy for data synthesis | §12 subgroups + sensitivity | Heterogeneity threshold, model (FE/RE), NMA if applicable |
+| Analysis of subgroups / subsets | §12 subgroups | Pre-specified ≥3 |
+| Type and method of review | §11 meta type | Pairwise / NMA / IPD / DTA / single-group… |
+| Anticipated or actual start date | §14 next actions | Registration date |
 | Organisation (affiliation) | — | User provides |
 | Named contact | — | User provides |
 | Review team members | — | User provides |
 | Funding sources | — | User provides |
 | Conflicts of interest | — | User provides |
-| Protocol / previous registration | §5 dedup | Prior protocol link if updating |
+| Protocol / previous registration | §4 dedup | Prior protocol link if updating |
 
 ## Pre-submission checklist（注册前检查）
 
@@ -49,7 +49,7 @@ consistency errors.
 - [ ] Heterogeneity threshold + subgroup plan pre-set (#19/#9 guards)
 - [ ] RoB tool chosen and named (#10 guard)
 - [ ] Registration planned **before** data extraction (AMSTAR-2 critical #1)
-- [ ] Dedup/increment statement attached (§5) — avoids "duplicate" rejection
+- [ ] Dedup/increment statement attached (§4) — avoids "duplicate" rejection
 
 ## Output (JSON `prospero`)
 
@@ -57,6 +57,6 @@ consistency errors.
 "prospero": {
   "ready": true,
   "missing": ["affiliation", "named contact", "team members", "funding"],
-  "mapping_note": "All 11 report sections map to PROSPERO fields; 4 user-provided fields pending"
+  "mapping_note": "All report sections map to PROSPERO fields; 4 user-provided fields pending"
 }
 ```

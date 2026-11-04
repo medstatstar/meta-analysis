@@ -64,7 +64,7 @@ Goal: decide whether the topic is feasible & novel enough to run a review.
   via `references/topic-selection.md`.
 - Full (5 stages + gates): PICO → scoring + R1–R7 cross-checks → dedup probe
   (`adapters/literature_probe.py`, Cochrane CDSR + PubMed/MEDLINE) → PRISMA 2020 / AMSTAR-2
-  precheck → 11-section report via
+  precheck → 3-part / 15-section report via
   `python scripts/generate_topic_report.py input.json output.md|html`.
 - **Delegated comprehensive retrieval** (when the topic report needs a full evidence base):
   call **ct-literature** for cross-DB retrieval (see Stage 2 command) and fold its

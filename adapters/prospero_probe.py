@@ -7,6 +7,16 @@ prospero_probe.py — PROSPERO 国际系统评价前瞻性注册库 自动检索
 已注册/已发表系统评价方案」，作为去重与新颖性判断的第三类真实证据
 （另两类为 Europe PMC 的 Cochrane/PubMed SR-MA 命中、ClinicalTrials.gov 注册试验数）。
 
+## 执行层归一（P2，2026-11-03）
+
+检索**执行**层（HTTP / 重试 / 解析 / hitCount）复用 ct-literature 的
+`fetch_prospero`（公开检索路径 POST + 自造 token 头，由本模块反向移植过去并实测：
+PD-1 主题 1479 条）。本模块只保留**检索式构造**（`_candidate_terms` /
+`_clean_words` / PICOS 前置 / 中文翻译）与**判读**（探活 / 错误信封 / SPA 兜底 /
+降级口径）。ct-literature 不可用时回落本模块 `_search`（末位兜底，§20.19.7
+红线 2：不取消本地引擎）。新增返回字段 `engine`（`ct-literature` | `local`）
+供诊断归一是否生效。
+
 ## 接口变更史（2026-10-25 重新实测 + 2026-10-26 故障记录）
 
 2026-10-26 观察：站点首页（GET /prospero/）可访问（~1s，200），但检索 API
@@ -53,7 +63,9 @@ PROSPERO 恢复后（ES 重连）检索会自行恢复正常，无需再改代�
 """
 import base64
 import json
+import os
 import re
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -129,7 +141,16 @@ def _is_error_envelope(node):
     return None
 
 
-def _candidate_terms(topic):
+def _clean_words(text):
+    """把文本清洗成 PROSPERO 可用的英文检索词列表（去标点/停用词/纯数字/非英文）。"""
+    raw = re.sub(r"[^\w\s\-]+", " ", (text or "").lower())
+    words = [w for w in raw.split() if w and w not in _STOP and not w.isdigit()]
+    # PROSPERO 索引英文。文本里夹带的中文词会让整条 AND 恒 0 命中，进而触发降级、
+    # 给出虚高命中数（实测中英混排会严重失真）。故直接剔除。
+    return [w for w in words if re.fullmatch(r"[a-z0-9\-]+", w)]
+
+
+def _candidate_terms(topic, picos=None):
     """把主题拆成若干候选检索式，从精确到宽松（全部显式 AND）。
 
     空格分隔在 PROSPERO 里是短语精确匹配，长主题原样丢进去几乎必然 0 命中
@@ -138,22 +159,46 @@ def _candidate_terms(topic):
       ② 前 2 个实词 AND（放宽）
     不再继续降到单词 —— 单词（如 omega-3 单独 1881 命中）会把无关综述全拉进来，
     高估去重命中数比「查不到」更危险。
+
+    2026-11-03（用户要求「改 PICOS 后 PROSPERO 数量也要变」）：PICOS 的 I/C
+    候选**排在最前**（更精准，用户明确干预/对照后优先按它检），中文维度自动
+    翻译（复用 topic_translate，带缓存）；PICOS 候选 0 命中时自动退回主题候选。
     """
-    raw = re.sub(r"[^\w\s\-]+", " ", (topic or "").lower())
-    words = [w for w in raw.split() if w and w not in _STOP and not w.isdigit()]
-    # PROSPERO 索引英文。主题里夹带的中文词会让整条 AND 恒 0 命中，进而触发降级、
-    # 给出「前 2 词」的虚高命中数（实测中英混排 "DHA omega-3 补充对抑郁症的疗效"
-    # 会退化成 "dha AND omega 3" → 512 条，与真实 236 条严重不符）。故直接剔除。
-    words = [w for w in words if re.fullmatch(r"[a-z0-9\-]+", w)]
-    if not words:
-        return []
     cands = []
-    if len(words) >= 2:
-        cands.append(" AND ".join(words[:4]))
-        if len(words) > 2:
-            cands.append(" AND ".join(words[:2]))
-    else:
-        cands.append(words[0])
+    # ① PICOS I/C 候选（精准，优先）
+    if isinstance(picos, dict):
+        for dim in ("I", "C"):
+            v = str(picos.get(dim) or "").strip()
+            if not v:
+                continue
+            # ⚠️ 判断「含中文」而非「含英文」：像 "PD-1 抑制剂" 这种中英混排
+            # 会被 re.search(r"[A-Za-z]") 误判为英文而跳过翻译，导致中文部分
+            # 被 _clean_words 清掉、只剩 "pd-1"（2026-11-03 实测修复）。
+            try:
+                from topic_translate import translate_to_english, has_cjk
+            except Exception:  # noqa: BLE001 - 翻译模块不可用则原样参与
+                has_cjk = lambda _t: False  # noqa: E731
+            if has_cjk(v):
+                try:
+                    v = (translate_to_english(v) or "").strip()
+                except Exception:  # noqa: BLE001 - 翻译不可用则该维度不参与
+                    v = ""
+            if not v:
+                continue
+            words = _clean_words(v)
+            if len(words) >= 2:
+                cands.append(" AND ".join(words[:4]))
+            elif words:
+                cands.append(words[0])
+    # ② 主题候选（原有逻辑）
+    words = _clean_words(topic)
+    if words:
+        if len(words) >= 2:
+            cands.append(" AND ".join(words[:4]))
+            if len(words) > 2:
+                cands.append(" AND ".join(words[:2]))
+        else:
+            cands.append(words[0])
     seen, out = set(), []
     for c in cands:
         if c not in seen:
@@ -164,6 +209,10 @@ def _candidate_terms(topic):
 
 def _search(term, timeout=20, nperpage=5):
     """调用新版 POST /search，返回 (hit_count, sample, normalized_term)。
+
+    **末位兜底执行器**（P2 归一后）：主路径已改为 ct-literature 的
+    `fetch_prospero`，本函数仅在 ct-literature 不可用时（技能未安装 / 发布沙箱
+    未 bundled）被 `_prospero_local_search` 调用——不得删除（§20.19.7 红线 2）。
 
     排序（2026-10-25 实测）：服务端**忽略 `sort` 字段** —— `sort=yearfirstpublished`
     / `recordid` / `_score` / `id` 返回完全相同的记录顺序，只有 `sortorder`（asc/desc）
@@ -229,8 +278,121 @@ def _search(term, timeout=20, nperpage=5):
     return hits, sample[:want], (node.get("term") or term)
 
 
-def probe(topic, timeout=20, max_sample=5):
+def _prospero_local_search(term, timeout=20, nperpage=5):
+    """末位兜底执行器（P2 归一后）：本模块原 `_search` 逻辑。
+
+    仅在 ct-literature 的 fetch_prospero 不可用（技能未安装 / 发布沙箱未 bundled）
+    时被调用——不得删除（§20.19.7 红线 2：不取消本地引擎）。
+    """
+    try:
+        cnt, sample, norm = _search(term, timeout=timeout, nperpage=nperpage)
+        return cnt, sample, norm, None
+    except Exception as e:  # noqa: BLE001
+        return None, [], None, e
+
+
+# ── ct-literature 执行器归一（P2，2026-11-03）────────────────────────────────
+# PROSPERO 检索的「执行」层（HTTP / 重试 / 解析 / hitCount）复用 ct-literature 的
+# `fetch_prospero`（公开检索路径 POST + 自造 token 头，2026-11-03 由本模块反向移植
+# 过去并实测：PD-1 主题 1479 条）。本模块只保留**检索式构造**（`_candidate_terms` /
+# `_clean_words` / PICOS 前置 / 中文翻译）与**判读**（探活 / 错误信封 / SPA 兜底 /
+# 降级口径）。ct-literature 不可用时回落 `_prospero_local_search`（末位兜底）。
+
+_CT_LIT_PROSPERO = None
+_CT_LIT_PROSPERO_PROBED = False
+
+
+def _ensure_ct_lit_prospero():
+    """加载 ct-literature 的 `fetch_prospero` 执行器。
+
+    与 `literature_probe._ensure_ct_lit` 同构，但只取 prospero 一个模块——避免为了
+    一个模块去改动 P1 已验证的二元组返回契约。解析顺序也同源（同级目录 →
+    coze resolve_skill_dir → 载荷 bundled/）。
+    """
+    global _CT_LIT_PROSPERO, _CT_LIT_PROSPERO_PROBED
+    if _CT_LIT_PROSPERO_PROBED:
+        return _CT_LIT_PROSPERO
+    _CT_LIT_PROSPERO_PROBED = True
+    here = os.path.dirname(os.path.abspath(__file__))
+    cands = [os.path.join(os.path.dirname(here), "ct-literature")]
+    try:
+        import coze_client as _cc
+        cands.append(_cc.resolve_skill_dir("~/.workbuddy/skills/ct-literature"))
+    except Exception:
+        pass
+    try:
+        from literature_probe import _bundled_skill_dir as _bsd
+        from literature_probe import _drop_tmp_syspath as _drop_sp
+        _b = _bsd("ct-literature")
+        if _b:
+            cands.append(_b)
+    except Exception:
+        _drop_sp = None
+    _inserted = []
+    try:
+        for root in cands:
+            if not root or not os.path.isdir(os.path.join(root, "adapters")):
+                continue
+            _root_abs = os.path.abspath(root)
+            if _root_abs not in [os.path.abspath(p) for p in sys.path if p]:
+                sys.path.insert(0, root)
+                _inserted.append(root)
+            try:
+                from adapters import fetch_prospero as _fp
+            except Exception as e:  # noqa: BLE001
+                print("[WARN] ct-literature PROSPERO 执行器加载失败（%s）：%s" % (root, e))
+                continue
+            # 命名空间守护：meta 自己也有 adapters 包，若已被占用会拿到错的模块
+            if not os.path.abspath(getattr(_fp, "__file__", "")).startswith(_root_abs):
+                print("[WARN] ct-literature PROSPERO 执行器命名空间被占用，跳过归一（root=%s）" % root)
+                continue
+            if not hasattr(_fp, "fetch"):
+                continue
+            _CT_LIT_PROSPERO = _fp
+            print("[INFO] PROSPERO 检索执行层已归一到 ct-literature：%s" % _root_abs)
+            break
+    finally:
+        # 临时插入的兄弟技能根必须移除，否则 `workbench` 命名空间包会被污染
+        # （见 literature_probe._drop_tmp_syspath 的说明）
+        if _drop_sp is not None:
+            _drop_sp(_inserted)
+        else:
+            for _p in _inserted:
+                try:
+                    sys.path.remove(_p)
+                except ValueError:
+                    pass
+    return _CT_LIT_PROSPERO
+
+
+def _ct_prospero_search(fp, term, timeout=20, nperpage=5):
+    """经 ct-literature 执行器查 PROSPERO。返回 `(hit_count, sample, norm, err)`。
+
+    `norm` 取执行器返回的服务端规范化检索式（`payload["query"]`）——与本模块
+    末位兜底路径的 `node["term"]` 同源，保证 `query_used` 展示口径一致。
+    """
+    pool = min(max(int(nperpage), _SAMPLE_POOL), 50)
+    try:
+        payload = fp.fetch(None, run=True, max_results=pool, raw_query=term)
+    except Exception as e:  # noqa: BLE001
+        return None, [], None, e
+    if not payload:
+        return None, [], None, RuntimeError("no result")
+    sample = [{"id": w.get("id"), "title": w.get("title"), "year": w.get("year")}
+              for w in (payload.get("works") or [])]
+    # 服务端 sort 字段无效（见 _search 文档），本地按注册年份倒序截前 N
+    sample.sort(key=lambda x: (x.get("year") or 0), reverse=True)
+    return (payload.get("hit_count"), sample[:max(1, int(nperpage))],
+            payload.get("query") or term, None)
+
+
+def probe(topic, timeout=20, max_sample=5, picos=None):
     """自动检索 PROSPERO 是否已注册同类系统评价。
+
+    Args:
+        topic: 主题（英文优先；中文且无英文时降级）。
+        picos: 人工确认的 PICOS（可选）。I/C 维度参与检索式（中文自动翻译），
+                2026-11-03 用户需求「改 PICOS 后 PROSPERO 数量也要变」。
 
     Returns dict:
         status      : "available" | "unavailable"
@@ -239,6 +401,7 @@ def probe(topic, timeout=20, max_sample=5):
         error       : str | None   （上游原因，便于透明展示）
         source      : str | None   （"api" / "web" / None）
         query_used  : str | None   （实际生效的检索式，便于用户核对命中口径）
+        engine      : "ct-literature" | "local" | None（执行层归一诊断，P2）
         manual_url  : 一键手动核查深链
         note        : 说明
     """
@@ -249,6 +412,7 @@ def probe(topic, timeout=20, max_sample=5):
         "error": None,
         "source": None,
         "query_used": None,
+        "engine": None,
         "manual_url": manual_url(topic),
         "note": "",
     }
@@ -263,7 +427,7 @@ def probe(topic, timeout=20, max_sample=5):
                        "可点 manual_url 手动核查。")
         return out
 
-    cands = _candidate_terms(topic)
+    cands = _candidate_terms(topic, picos=picos)
     if not cands:
         out["error"] = "no english query"
         out["note"] = ("主题中提取不到英文检索词（PROSPERO 为英文注册库）；"
@@ -274,26 +438,34 @@ def probe(topic, timeout=20, max_sample=5):
     # 与「本机网络/代理限制」区分开，避免笼统报「上游接口异常」让用户误以为旧 bug 复发。
     _host_up = _reachable()
 
+    _ct = _ensure_ct_lit_prospero()
+    _engine = "ct-literature" if _ct is not None else "local"
+
     last_err = None
     zero_seen = False
     for term in cands:
-        try:
-            cnt, sample, norm = _search(term, timeout=timeout, nperpage=max_sample)
-        except Exception as e:  # noqa: BLE001 - 网络/解析失败不阻断 A1
-            last_err = e
+        if _ct is not None:
+            cnt, sample, norm, err = _ct_prospero_search(
+                _ct, term, timeout=timeout, nperpage=max_sample)
+        else:
+            cnt, sample, norm, err = _prospero_local_search(
+                term, timeout=timeout, nperpage=max_sample)
+        if err is not None:      # 网络/解析失败不阻断 A1
+            last_err = err
             continue
         out["query_used"] = norm
         if cnt is None:
             continue
         if cnt > 0:
             out.update(status="available", hit_count=cnt, sample=sample,
-                       source="api", error=None,
+                       source="api", error=None, engine=_engine,
                        note="PROSPERO 实时检索（%s）→ %d 条已注册方案。" % (norm, cnt))
             return out
         zero_seen = True   # 精确候选 0 命中，继续放宽
 
     if zero_seen:
-        out.update(status="available", hit_count=0, sample=[], source="api", error=None,
+        out.update(status="available", hit_count=0, sample=[], source="api",
+                   error=None, engine=_engine,
                    note=("PROSPERO 实时检索 0 条（已试检索式：%s）；"
                          "若主题较窄，建议用 manual_url 复核。" % " / ".join(cands)))
         return out

@@ -27,7 +27,10 @@
 ```
 adapters/
 ├── run_analysis.py        # 统一前端：唯一对外路径 = coze
-├── literature_probe.py    # ★ 选题去重自包含探针：Europe PMC REST（Cochrane+PubMed 层真实 hit_count），零依赖、不依赖其他技能
+├── literature_probe.py    # ★ 选题去重探针：检索式构造+判读留本地；执行层归一到 ct-literature（P1，2026-11-03），不可用时回落本模块执行器（R1 豁免）
+├── prospero_probe.py      # ★ PROSPERO 注册库探针：检索式构造+判读留本地；执行层归一到 ct-literature（P2，2026-11-03），不可用时回落 _search（R1 豁免）
+├── topic_landscape_probe.py # 选题证据地形 CLI 探针：epmc() 执行层归一到 ct-literature（P2），展示层契约不变；不可用时回落 _epmc_local
+├── registry_probe.py      # ★ ClinicalTrials.gov 注册库探针：检索式构造+判读留本地；执行层归一到 ct-registry search_ctgov（P3，2026-11-03），不可用时回落 _registry_local_execute（R1 豁免）
 ├── coze_client.py         # Coze /run 客户端（唯一路径）：信封打包 / 响应解析
 ├── coze_cases/            # 3 个冒烟案例（快速自测）
 ├── coze/          # ★ coze 项目本地镜像（与 coze 远端双向同步的唯一源，2026-08-19 统一放置）

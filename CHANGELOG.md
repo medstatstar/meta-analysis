@@ -4,6 +4,146 @@ All notable changes to the `meta-analysis` skill are recorded here. Format based
 
 ---
 
+## [2.30.0] — 2026-11-03 · P5：统一重复 HTTP 取数层（http_fetch）
+
+> 背景：P1–P4 归一后，`literature_probe` / `registry_probe` 各自保留了一份末位兜底用的 `_get_json`——三份实现**逐字符相同**（仅 UA / backoff / 重试码集合 / 错误消息不同），调用点 8 处。设计稿 §11.7 P5 要求「删除重复 HTTP 层」，但 §20.19.7 红线 2「不取消本地引擎」要求末位兜底保留——故本次落地为**统一实现**而非删除（用户拍板方案 A）。
+
+### Changed
+- **新增 `adapters/http_fetch.py`**：单一 `get_json(url, ua, timeout, max_retries, backoff, retry_codes, non_retryable, what)` 实现，参数化原三份拷贝的差异面。**纯 stdlib、不依赖 ct-literature**——末位兜底必须在 ct-literature 不可用时工作（红线 2），故不能复用 ct-literature 的 `http_utils`（那是归一**主路径**的实现，不是兜底的依赖）。
+- **三处改为薄包装**（函数名 / 签名 / 调用点 8 处均不变）：
+
+  | 模块 | 参数 |
+  |---|---|
+  | `literature_probe._get_json` | `ua=UA`、`backoff=2.0`、默认 retry（429 + 5xx）、`non_retryable="raise"` |
+  | `literature_probe._ncbi_get_json` | `ua=NCBI_UA`、`backoff=1.5`、`retry_codes=(429,500,502,503)`、`non_retryable="break"` |
+  | `registry_probe._get_json` | `ua=UA`、`backoff=2.0`、默认 retry、`non_retryable="raise"` |
+
+- **`ref_verify._get` / `_get2` 未纳入**：语义不同（区分 404 `not_found` 与网络不可达），不属于「重复实现」，保持原样。
+
+### 语义等价性（回归重点）
+- 429 尊重 `Retry-After`（无头则指数退避）；5xx / `retry_codes` 命中退避；其他 4xx 按 `non_retryable` 抛原异常（`raise`）或记为失败（`break`）；网络异常退避；耗尽抛 `RuntimeError`（消息含 `what`）。
+- **`retry_codes` 语义修正**（实施中发现并修正）：显式传入时**只有**列表内的码可重试（NCBI 的 504 不重试），`None` 时才回落「429 + 全部 5xx」——与原 `_ncbi_get_json` 逐项等价。若按「`retry_codes` 命中 **或** 5xx」实现，504 会被误重试（行为漂移）。
+
+### 验证
+- **真实网络等价性**：Europe PMC（hit **783963**）/ NCBI esearch（count **47230**）/ ClinicalTrials.gov 三处薄包装均正常返回；请求 URL / UA / timeout 与改造前一致。
+- **新增测试**：`adapters/tests/test_http_fetch.py` **13/13**（零网络，stub `urlopen`；覆盖 429 + Retry-After / 429 无头退避 / 5xx 重试 / 4xx 立即抛 / `break` 语义 / 网络异常重试 / 耗尽 `RuntimeError`（含 `what`）/ `retry_codes` 子集 / UA 透传 / 三处薄包装传参）。
+- **全量回归**：归一族引擎测试 **105 passed + 1 skipped**（8.65s，含 P1 17 + P2 18/11 + P3 19 + P4 28 + http_fetch 13）；`test_block_a/b/c` **67 passed**（124.22s）。
+
+---
+
+## [2.29.0] — 2026-11-03 · 引文核验执行层归一 P4：ct-literature verify_citations
+
+> 背景：P1–P3 归一检索执行层后，同批「meta × 检索族资源融合」继续推进 P4。`ref_verify.py` 与 ct-literature 的 `verify_citations.py` 是同一件事（CrossRef/PubMed 引文核验）的两套实现——各维护一套 HTTP 通道与解析是纯重复（ct-base §20.19 消除重复原则）。本次按方案 A「本地跨技能 + 反向移植」执行：先把 meta 独有的两个能力（撤稿检测、DOI/PMID 双侧交叉验证）反向移植到 ct-literature v1.7.3，再让本模块复用（设计稿 §10.1 / §11.8）。
+
+### Changed（执行层归一，对外契约不变）
+- **`ref_verify.py` 执行层归一**：新增 `_ensure_ct_lit_verify()` 加载器（与 P1–P3 同构，含 `__file__` 前缀命名空间守护）+ `_ct_lit_verify_references()` 执行函数 + `_project_lit_work()` 投影 + `_LIT_TO_META_STATUS` 映射表。核验**执行**层复用 ct-literature 的 `verify_works`（撤稿检测 + DOI/PMID 交叉验证 + 标题/作者一致性 + OpenAlex 通道）；新增返回字段 `engine`（`ct-literature` | `local`）/ `lit_status` / `citation_consistency` / `citation_title_ratio` / `input_index`。
+- **末位兜底保留**：`verify_reference_local` / `_verify_references_local` 完整保留并标注「末位兜底」——ct-literature 不可用或抛异常时自动回落（§20.19.7 红线 2：不取消本地引擎；发布沙箱未 bundled ct-literature）。
+- **`verify_reference` / `verify_references` 改为归一入口**：单条入口内部走批量归一，签名与返回 schema 不变（`delay` 保留但归一路径不生效——lit 的 `http_utils` 自带 per-host 限速）。
+
+### 投影层关键语义（C3 红线防误杀）
+- `unresolved` → `unverified_offline`（**不得**映射 `not_found`，否则断网时真实文献被误杀）；`not_found` / `suspicious` → `not_found`；`retracted` → `retracted`；`bot_blocked` → `ok`；`no_identifier` → `error`。
+- 归一路径显式开启 `check_retraction=True` + `cross_check=True`（lit 侧默认关闭的「first positive wins」性能行为对自身调用者不变）。
+- 采纳上游/人工 `is_retracted` 标注：无 DOI/PMID 时 API 无法判定，必须以此兜底，否则已知撤稿文献会绕过 C3 reference_verification 红线。归一与降级两条路径同逻辑。
+
+### 上游改动（ct-literature v1.7.3）
+- **撤稿检测**：CrossRef 四种标记形态（type / title 前缀 / relation / updated-by）+ PubMed `pubtype`；`status=retracted` 优先级最高（撤稿即使标题吻合也不得作为证据）。
+- **DOI+PMID 双侧交叉验证**：防「DOI 真、PMID 真、但不是同一篇」的拼接幻觉。
+- **`not_found` 状态**：404/410 与 `unresolved` 分开（只有 API 明确未收录才可判疑似虚构）。
+- **API 元数据回写**：`_emit` 新增 `verified_title` / `verified_first_author`，供本模块投影层采纳，避免归一后丢失本地引擎原有的 API 值。
+
+### Fixed（本地兜底既有缺陷，顺带修复）
+- **`_verify_references_local` 崩溃**：`authors` 为 `list[dict]`（OpenAlex/CrossRef 风格）时，`authors[0]`（dict）被直接传给 `verify_reference_local`，触发 `first_author.lower()` 的 `AttributeError`，**整个本地兜底不可用**（2026-11-03 真实网络回归时暴露）。修法：调用点取 `family` 字符串；`verify_reference_local` 内加类型防御（非 str 统一规范化）。
+
+### 验证
+- **真实网络回归**（归一 vs 降级对照）：
+
+  | 文献 | 归一（ct-literature） | 降级（local） |
+  |---|---|---|
+  | Wakefield Lancet 1998 撤稿文（DOI `10.1016/S0140-6736(97)11096-0` / PMID `9500320`） | `retracted`，`verified_first_author=Wakefield`，year=1998，journal=Lancet | `retracted`，`verified_first_author=wakefield`，year=1998，journal=The Lancet |
+  | PMID 42972584（传入标题不符） | `mismatch`（ratio=0.16） | `mismatch`（DOI 10.1186/s13073-026-01736-5，作者 lee） |
+  | 不存在 DOI `10.1000/nonexistent123456` | `not_found` | `not_found` |
+
+  两条路径判定一致；归一后 API 元数据（verified_title / verified_first_author / year / journal）完整，无功能退化。
+- **新增测试**：`adapters/tests/test_ref_verify_engine.py` **28/28**（零网络，stub 注入执行器；覆盖 lit→meta status 全枚举映射（含 `unresolved ≠ not_found`）/ 投影字段契约与容错 / 归一执行参数透传（check_retraction + cross_check）/ 撤稿 hint 采纳 / 去重与无标识下标唯一化 / 引擎选择与降级 / 本地兜底契约与 dict-authors 防御 / 命名空间守护）。
+- **全量回归**：`test_block_a` 18 + `test_block_b` 20 + `test_block_c` 29 + `test_ref_verify_engine` 28 = **95/95** 全绿（267.50s）；ct-literature `tests/` **130/130** 全绿。
+
+---
+
+## [2.28.0] — 2026-11-03 · 检索执行层归一 P3：ClinicalTrials.gov 注册库探针
+
+> 背景：P1/P2 归一 `literature_probe` / `prospero_probe` / `topic_landscape_probe` 后，同批「meta × 检索族资源融合」继续推进 P3。`registry_probe.py` 与 ct-registry 的 `search_ctgov.py` 是同一个源（ClinicalTrials.gov v2 REST）的两套实现——各维护一套 HTTP 通道是纯重复（ct-base §20.19「coze 后端合并判定框架」的消除重复原则）。
+
+### Changed（执行层归一，对外契约不变）
+- **`registry_probe.py` 执行层归一**：新增 `_ensure_ct_registry()` 加载器（与 P1/P2 同构，含 `__file__` 前缀命名空间守护）+ `_ct_registry_execute()` 执行函数 + `_project_ctgov_records()` 投影。检索**执行**层（HTTP / 重试 / 解析 / totalCount）复用 ct-registry 的 `search_ctgov.search()`；本模块只保留**检索式构造**（`_normalize_ctgov_term` 的停用词表与核心词 AND 归一化，2026-10-30 修复「整串短语精确匹配只命中 2 项」的假阴性）与**判读**（`status` / `note` / 拥挤度口径）。新增返回字段 `engine`（`ct-registry` | `local`）。
+- **结构化覆盖语义保留**：`condition` / `intervention` 非空时经 ct-registry 的 `cond` / `intr`（`query.cond` / `query.intr`）透传，与归一前 `probe()` 的参数语义一致，未与 `query.term` 通道混用。
+- **末位兜底保留**：`_get_json` / `_registry_local_execute` 全部保留并标注「末位兜底」——ct-registry 不可用时自动回落（§20.19.7 红线 2：不取消本地引擎；发布沙箱未 bundled ct-registry）。
+
+### 上游改动（ct-registry v0.14.3）
+- **429/5xx 退避重试反向移植**：`search_ctgov._fetch_page_urllib` / `_fetch_page_session` 新增 `timeout` / `max_retries` / `backoff` 参数（默认 30 / 3 / 2.0，与原行为一致）——429 尊重 `Retry-After` 头、5xx 与网络异常指数退避、非 429 的 4xx 不重试、重试耗尽抛 `RuntimeError`。`search()` / `search_fast()` 同步透传。**动机**：本模块原 `_get_json` 具备该能力，归一后不应静默丢失（「融合不丢弃有用功能」）。
+
+### 验证
+- **真实网络回归**（对照 P3 前基线）：
+  | 检索式 | 归一（ct-registry） | 降级（local） | 基线 |
+  |---|---|---|---|
+  | `sglt2 inhibitors chronic kidney disease` | total **183**，sample[0] NCT04931030 / COMPLETED | total **183**，同题录 | 183 |
+  | `pd-1 inhibitors advanced non-small cell lung cancer` | total **198**，sample[0] NCT05582031 / WITHDRAWN | total **198**，同题录 | 198 |
+  归一 vs 降级**逐项完全一致**（total / returned / 题录序列）。
+- **新增测试**：`adapters/tests/test_registry_probe_engine.py` **19/19**（零网络，stub 注入执行器；覆盖引擎选择与降级 / 归一失败自动回落 / 投影与字段抽取 / totalCount 缺失的 partial|error 分档 / 检索式构造保留 / 结构化覆盖走 cond+intr / 命名空间守护 / 真实加载）。归一相关的既有测试（P1 17 + P2 29 + topic_translate 15）合计 **79/79** 全绿。
+- **既有失败已修复**：`test_block_a.py` 6 项失败经 `git stash` 在干净树上复现确认属 HEAD v2.23.0 遗留；同批一并修复（仅测试层，产品行为不变），详见下方 `Fixed` 段。
+
+### Fixed（测试层既有失败修复，产品行为不变）
+- **`adapters/tests/test_block_a.py` 6 项既有失败全部修复**（HEAD v2.23.0 遗留，非 P3 引入；已用 `git stash` 在干净树上复现确认）。三处改动**全部在测试层**，未触碰任何产品代码：
+
+  | 项 | 用例 | 根因 | 修法 |
+  |---|---|---|---|
+  | 4 | `TestA4RedLineGate`（`human_decisions` KeyError） | A4 数据提取自 2026-09-17 起默认隐藏（`features.FEATURES["a4_extraction"] = False`），`run_block_a` 在 A3 收尾，闸逻辑根本不执行 → `done=True` | `setUp` mock `ba.features.a4_extraction_enabled = lambda: True`（`tearDown` 还原），把「闸逻辑」与「功能开关」解耦。**不改产品开关**——A4 隐藏是用户 2026-09-17 的明确裁定 |
+  | 2 | `TestA1TopicSelectionRegistry` | `rct_probe` 为 None 时 `block_a` 会真实联网查 Europe PMC（实测 4009 / 148816），`primary_total` 被 RCT 数占据，盖过待测的 registry 判读 | 显式传 `rct_probe=self._NO_RCT`（error 信封）隔离出 registry 分支 |
+  | 1 | `test_a2_ran_in_pipeline` | 断言停留在「A3 初筛并入 A2」的旧阶段模型 `[A1, A2, A4]` | 更新为 `[ba.A1, ba.A2, ba.A3, ba.A4]`（A3 于 2026-09-17 从 A4 拆出为 `pdf_download`） |
+
+- **结果**：`test_block_a.py` **18/18 passed**（81.18s；与 `test_block_b.py` 20/20 合计 **38 passed**）。
+- **`test_block_c.py` 超时已修（测试层 mock）**：`TestRedLineGates` / `TestStageMetadata` 超 90s 无输出，定位为**真实 LLM 调用慢**（单次 `run_block_c` **97.2s** 完成，`done=False gate=reference_verification final stage=C3.ref_verify`，非死锁；`block_c` 逐个尝试 `topic_translate._candidates()` 的 10 个候选端点 × `timeout=120`，最坏 20 分钟/次）。新增 `_NoNarrativeLLM` mixin 把 `topic_translate._candidates()` 置空，使 `run_block_c` 的叙述扩展块（`block_c.py:1484` `if _cands:`）整体跳过、C1 回退 scaffold（已含真实数据与引用）——**只混入这两个走 `run_block_c` 的类**，产品代码零改动。**不可全局 mock**：`TestC1Draft` 的「英文稿无 CJK」等断言需要真实扩写路径，全局屏蔽会让那些用例失去意义。
+  - **结果**：两个类 **7 passed in 0.36s**（原 8 次调用 × 97s ≈ 13 分钟）；`test_block_c.py` 全文件 **29 passed in 1.15s**。
+
+## [2.27.0] — 2026-11-03 · 检索执行层归一 P2：PROSPERO + 选题证据地形探针
+
+> 背景：P1 归一 `literature_probe.py` 后，同批「meta × ct-literature 资源融合」继续推进 P2。`prospero_probe.py` 与 ct-literature 的 `fetch_prospero.py` 是同一源的两套实现，但**后者不可用**——它是 2026-08-12 的未验证 stub（GET + 正式 token，无 token 直接 return None，代码自标 `Feature UNVERIFIED`），而 meta 侧的实现 2026-10 已实测可用。直接归一会把 1479 条命中变成不可用，违反「融合不丢弃有用功能」，故按**方案 A：反向移植后归一**执行。
+
+### Changed（执行层归一，对外契约不变）
+- **`prospero_probe.py` 执行层归一**：新增 `_ensure_ct_lit_prospero()` 加载器（与 P1 的 `_ensure_ct_lit` 同构，独立缓存，不动 P1 已验证的二元组契约）+ `_ct_prospero_search()` 执行函数。检索**执行**层（HTTP / 重试 / 解析 / hitCount）复用 ct-literature 的 `fetch_prospero`；本模块只保留**检索式构造**（`_candidate_terms` / `_clean_words` / PICOS 前置 / 中文翻译）与**判读**（探活 / 错误信封 / SPA 兜底 / 降级口径）。新增返回字段 `engine`（`ct-literature` | `local`）。
+- **`topic_landscape_probe.py` 内部实现替换**：`epmc()` 改用 ct-literature 的 `fetch_europepmc`（复用 P1 加载器，不新写）；新增 `_project_epmc_native()` 把 ct-literature 的 work schema 投影回 Europe PMC 原生形状（`journalInfo.journal.title` / `pubYear` / `abstractText`），展示层 `journal_of` / `show_hits` / `show_ids` 契约不变。
+- **末位兜底保留**：两个模块的本地执行器（`_search` / `_epmc_local`）全部保留并标注「末位兜底」——ct-literature 不可用时自动回落（§20.19.7 红线 2：不取消本地引擎；发布沙箱未 bundled ct-literature）。
+
+### 上游改动（ct-literature v1.7.2）
+- **PROSPERO 公开检索路径反向移植**：把本模块实测可用的 POST + 自造 `prospero-auth-token` 头实现移植进 ct-literature 的 `fetch_prospero.py`（新增 `_post_search` / `_auth_headers` / `_is_error_envelope` / `_map_post_hit`），并加 `raw_query` 旁路与 `hit_count` 返回字段；`http_utils` 新增 `post_text()`（统一执行器支持 POST，复用连接池 / 429 退避 / 5xx 重试 / 限速）。
+- **鉴权行为变更**：ct-literature 的 `fetch_prospero` 无 token 不再直接 return None，改走公开的 POST 路径（原 GET + token 保留为降级）。
+
+### 验证
+- **真实网络回归**（主题 `efficacy of PD-1 inhibitors in advanced non-small cell lung cancer`）：
+  - PROSPERO 无 PICOS：归一 `engine=ct-literature` hit **1479** / 降级 `engine=local` hit **1479**，题录序列（CRD420261290276 / CRD420261357961 …）**完全一致**；`query_used` 统一取服务端规范化检索式（`efficacy AND pd 1 AND inhibitors AND advanced`）。
+  - PROSPERO 带 PICOS（I=PD-1 inhibitors、C=chemotherapy）：归一与降级均 hit **2829**、`query_used=pd 1 AND inhibitors`，**完全一致**。
+  - 选题证据地形（ckd-sglt2i L1）：归一与降级均 hit **137**，题录年份/标题/期刊完全一致。
+- **新增测试**：`adapters/tests/test_prospero_probe_engine.py` **18/18**、`adapters/tests/test_topic_landscape_probe_engine.py` **11/11**（零网络，stub 注入执行器；覆盖引擎选择与降级 / 投影容错 / 检索式构造保留 / PICOS 前置 / 命名空间守护）。P1 的 17 项与 `test_topic_translate` 15 项同步全绿（合计 50/50）。
+
+## [2.26.0] — 2026-11-03 · 检索执行层归一到 ct-literature（meta × ct-literature 资源融合 P1）
+
+> 背景：`literature_probe.py`（选题去重探针 + C1 文献接地）此前自持一套 Europe PMC / NCBI HTTP 抓取实现，与 ct-literature 的 `adapters/fetch_europepmc.py` / `fetch_pubmed.py` 功能重复——违反 ct-base §20.19「coze 后端合并判定框架」的消除重复原则。本轮按用户拍板「两边的功能如果是互补的，就融合起来，不要丢弃有用的功能」+「Meta-analysis 的所有文献检索相关的功能，尽量依靠 Ct-literature 来完成，尽量不重复写相同功能的代码」执行归一。
+
+### Changed（执行层归一，对外契约不变）
+- **执行层归一**：新增 `_ensure_ct_lit()` 加载器（复用 `writing_advisor._ensure_ct_lit` / `block_a._ct_scripts_dir` 既有范式）——把 ct-literature 根目录插入 `sys.path` 后 import `adapters.fetch_europepmc` / `fetch_pubmed`，经 P0-C 新增的 `raw_query` / `strict_raw_query` 旁路接收本模块构造的检索式。带 `__file__` 前缀校验守护：`sys.modules['adapters']` 被 meta 自己的 `adapters` 包占用时**不顶替**，直接放弃归一（避免静默拿错包，历史踩过两次同类陷阱）。
+- **检索式构造留本地**（三条硬理由）：① 检索式是「选题 → 可判读结论」闭环的一部分，不可拆；② 语义不同——ct-literature 面向系统综述检索，meta 面向选题去重（连字符词加引号策略经 123 篇真值集验证）；③ 词表 / 停用词表是本地资产。`_epmc_term` / `_build_query` / `_build_strict_query` / `_ncbi_query` / `_ncbi_strict_query` / `_picos_en_terms` 全部保留。
+- **投影层**：新增 `_project_epmc_work` / `_project_pubmed_work` / `_rich_from_ct_work`，把 ct-literature 的 work schema（`fetch_europepmc._extract` 的 24 字段**超集**）无损映射回原契约——`journal` ← `publication`（唯一改名）、`authors` 拆 `{family, initials}`、`abstract` ← `abstract_snippet`、`journal_abbr` ← `journal_iso`、`is_open_access` ← `open_access_url`，保持 `block_c.py` 消费契约不变。
+- **新增输出字段 `engine`**（`ct-literature` | `local`）：供探针面板诊断归一是否生效。纯新增字段，不破坏既有契约（ct-base §20.11 规则 1：新字段一律 optional）。`total_count` 语义不变（取回数），真实命中数由 `hit_count` 承载。
+- **三层降级链**：ct-literature 执行器（主）→ meta 自有执行器（末位兜底，`_epmc_local_execute` / `_ncbi_probe_local`）。**不删除本地引擎**——依据 §20.19.7 红线 2「合并不取消本地引擎」、设计稿 §11.6 R4 / §8 R6；且发布沙箱未 bundled ct-literature，删除会让线上探针直接失效。
+
+### Known Behavior Change
+- **NCBI 面板题录顺序由「最新」变为「最相关」**：继承 ct-literature `fetch_pubmed._esearch` 的显式 `sort: "relevance"`（本地实现未传 `sort`，NCBI esearch 默认 = `date` 最新）。**hit_count / strict_hit_count 不变**；对去重探针而言相关度排序比时间排序更有意义。已实测确认（无 sort → 42xxxxxx 段最新文献；sort=relevance → 高相关综述）。二次运行的小差异是 NCBI 相关度并列项的正常波动。
+
+### 验证
+- **归一前后真实网络回归**（主题 `efficacy of PD-1 inhibitors in advanced non-small cell lung cancer`）：4 层 hit_count / strict_hit_count **逐项相同**（Europe PMC Cochrane 27 / PubMed 8138+1036；NCBI Cochrane 3 / PubMed 252+195）；4 层 `query` + `strict_query` **逐字符相同**；work 字段集**完全相同**（Europe PMC 10 键 / NCBI 6 键）；Europe PMC 题录标题序列**完全相同**；已发表 RCT 探针 294 相同。
+- **降级路径等价性**（强制 `_CT_LIT=None, _CT_LIT_PROBED=True`）：上述全部数字 + `search_evidence` primary 294 / synthesis 853 —— 与 ct-literature 路径逐项相同。
+- **端到端**：`dedup_probe` 5 年窗下 4 层 `engine` 全为 `ct-literature`；`search_evidence` 富记录 `ok=True`，authors 正确拆 `{family, initials}`、abstract 2266/2785 字符、journal 映射正确。
+- **新增测试**：`adapters/tests/test_literature_probe_engine.py` **17/17**（零网络，stub 注入引擎；覆盖检索式构造保留 / 投影容错 / 引擎选择与降级 / `adapters` 命名空间守护）。
+
 ## [1.0.1] — 2026-11-01 · 修复 ss_schema_ext 缺失导致线上服务不可用
 
 - **P0 修复**：`workbench/server.py` 裸 import `ss_schema_ext`（样本估算扩展字段层），但 `build_publish.py` 白名单漏列该文件 → 载荷缺文件 → 线上 `ModuleNotFoundError` → 服务起不来
@@ -11,6 +151,64 @@ All notable changes to the `meta-analysis` skill are recorded here. Format based
 - **同步**：从 `_publish_tmp` 干净副本重新构建发布，线上已恢复可用
 
 ## [1.0.0] — 2026-10-24 · 工作台应用初版发布
+
+## [2.25.0] — 2026-11-02 · 选题报告再精简：去导读、去冗余治理块、PROSPERO 改为真自动检索
+
+> 背景：3 部分 / 17 节版本仍存在三类问题——① Part 导读是「回答『能不能过』…」这类元叙述，读报告不是读说明书；② 治理块的 RAG 清单与分层验收信息重复且引入 ct-base §22.16/§22.17、CM0/CM4 等外部标记；③ 报告里 PROSPERO 写着「未自动检索（ct-literature 默认跳过）」，而实际上 `topic_assess.py` 早已默认调用 `prospero_probe.py` 实时检索，文案是手写样例遗留的假信息。
+
+### Changed（报告结构，评分口径不变）
+- **3 部分 / 17 节 → 3 部分 / 15 节**：
+  - **Part 1 能不能过**（§1 结论摘要 / §2 六维评分 / §3 交叉检查 / §4 查重与真实缺口证据 / §5 候选方向缺口全景）
+  - **Part 2 怎么改**（§6 重构动因 / §7 重构后的问题与结局 / §8 差异化设计与分析 / §9 预期评分影响 / §10 风险与注意事项）——**删除「缺口验证计划」独立节**，改为在 §9 末尾追加一句「建议按此重新检索缺口即可」
+  - **Part 3 依据与合规**（§11 原选题：研究问题与分析类型 / §12 原选题：方法学预案 / §13 原选题：合规预检 / §14 建议后续步骤 / §15 未覆盖项）——§11–§13 明确标注为**原选题（优化前）**，与 Part 2 的重构后方案区分
+- **删除 Part 导读**：`PART_INTROS` 及 `_part()` 的元叙述整行移除，Part 标题直接出现。
+- **治理块只保留「未覆盖项」**：删除 RAG 三列清单与「确定性层 vs LLM 层」分层验收；`gov22.py` 同步移除 `build_rag_checklist` / `build_layer_acceptance` 及对应渲染分支。
+- **清理外部符号**：报告不再出现 `ct-base §22.16` / `§22.17`、`CM0` / `CM4`、`processDefinitionVersion`、`P1·h` / `P2·a` 等外部体系标记，全文只使用本报告自身编号。
+
+### Fixed
+- **PROSPERO「未自动检索」是假信息**：`topic_assess.py` 已默认调用 `adapters/prospero_probe.py`（POST `/PROSPERO/api/search` + `prospero-auth-token` 头），实测 `PD-1 inhibitor monotherapy versus platinum chemotherapy advanced NSCLC objective response rate` → **132 条已注册方案**。样例输入与 `dedup-search.md` 的「Layer 3 Manual / no clean public API」描述同步更正为「In-skill probe — live, default」。
+- **`dedup-search.md` 契约陈旧**：Layer 3 从「Manual / template」改为 in-skill 实时探针，并补 `prospero_probe.py` 调用示例；`topic-selection.md` / `upstream_orchestration.md` 相关边界说明同步。
+- **样例输入合规注记自相矛盾**：`compliance.note` 写「主因新颖性否决与 PROSPERO 未覆盖」，而 PROSPERO 实际已覆盖；改为「主因新颖性否决（原题饱和）」，AMSTAR-2 #2 说明同步。
+
+### Workbench（选题评估页前端升级，2026-11-03 定稿）
+- **Part 1 全量确定性渲染**：雷达图 4 维 → **6 维**（新增「异质性可控」「偏倚可重复」，满分 /30）；六维评分面板新增每维「评分锚点理由」折叠块（读 `ta.score_anchors`）；结论卡「本地六维评估」总分标 /30；新增 `crossChecksHtml()` 渲染 R1–R7 交叉检查（🟢/🔴 + note）。后端 `r.topic_analysis` 本就含 `topic_assess` 六维输出，此前仅前端欠渲染，后端无需改动。
+- **Part 2 / §5 改为占位 + 引导完整版技能**：`reconstructionPanelHtml` 重命名为 `deepAnalysisPanelHtml`，合并 Part 2 重构路径（§6–⑩）与 §5 候选方向全景为「深度分析引导区」。二者均属 LLM 合成内容，工作台**不在页面内调用 Coze**——默认显示确定性骨架说明 + 「⚡ 安装完整版技能获取 AI 深度分析」CTA（`installFullSkill()` 闪提示），引导去完整版技能生成含 LLM 分析的 15 节报告；若后端返回 `reconstruction` / `candidate_landscape`（完整报告路径带回来）则直接渲染。
+- **陈旧文案清理**：信息面板「简化分析说明」改为说明本地确定性评估（六维 + R1–R7 + PROSPERO/Cochrane 真实查重，**不含候选缺口全景**——该块仅完整报告路径有，工作台 a1 流不产出 `candidate_landscape`）；PICOS 相关提示「四维评分」→「六维评分」（en 同步）。
+- **新增规范文档** `references/topic_report_dialog.md`：① 上下文对话输出规范（摘要以 Part 1 能不能过 + Part 2 怎么改为主，Part 3 不主动出现）；② 工作台选题评估页分区与对话框设定；③ LLM 边界（六维除临床外均确定性无 LLM；Part 2 重构与 §5 候选全景为 LLM 依赖，统一在页面占位 + 引导完整版技能）。SKILL.md §2.2 与 topic-selection.md 加指针。
+- **设计原则（2026-11-03 拍板）**：工作台只做确定性快检、快速指方向；所有依赖 LLM 的深入分析统一由页面 CTA 引导至完整版技能，**零页面内 Coze 依赖**。
+- **结论徽章加重（2026-11-03）**：`.verdict-badge` 此前**无任何 CSS 定义**，结论以裸文本呈现、不醒目。新增样式：加粗（`font-weight:800`）、放大（`--wb-fs-lg`）、语义色（`ok` 绿 / `warn` 琥珀 / `bad` 红）。修正评分面板与结论卡的 `vcls` 不一致——统一为「暂缓→琥珀、不建议/一票否决→**红**」，让「不建议」在页面上一眼可见。同步加重其他关键点：结论卡的摘要句、「本地六维评估：」标签与总分加粗；R1–R7 的「触发/通过」按语义红绿加粗；缺口 meter 的「判定：」标签加粗着色；策展建议「建议换题」由琥珀改红。
+- **口径说明 + 完整版技能安装入口（2026-11-03）**：①「可行性判定与建议」面板内新增**口径说明**——Web 版不连 LLM，结论由**否决项**驱动（任一维 ≤2 → 一票否决）、任一维**未验证**则整体标「未验证」不得外推；各维分数基于公开代理指标、非深度评估，临床价值取本地默认中值（3/5）需人工/LLM 确认。**明确「缺失信息不会自动满分」**（缺失维度→`unverified` 不参与总分，或 PICOS 缺 ≥3 降档），与 2026-11-02 P0 修复口径一致，避免提示语与实现相悖。②「怎么改 & 候选全景」面板改为明示**在 WorkBuddy（技能市场直接搜索即可）或同类 AI 智能体中安装 `meta-analysis` 技能**，并给出 **GitHub** 链接 `https://github.com/medstatstar/meta-analysis`（按用户要求**去掉 SkillHub 链接**）；移除原 `installFullSkill()` 闪提示按钮。③连带修正：`unverified` 裁决补入 `vmap`/`vcls`（琥珀），评分面板 `veto:dim` 后缀归一化。
+- **性能修复：「确认 PICOS 并重新评估」变慢（2026-11-03）**：用户报告首次速览 ~11s，之后每次「✓ 确认 PICOS 并重新评估」~90–100s。根因：`block_a._llm_clinical_fallback` 在请求路径里**同步**调大模型评估临床价值，磁盘缓存 key = `sha1(topic + "|" + picos)`——PICOS 进 key 导致每次确认 PICOS 后 key 变化、缓存必然未命中，遍历候选（每个 `timeout=35`）累计 ~90s。修复：① 缓存 key 改为**只按 topic**（`sha1(topic)`），PICOS 不再进 key——临床价值主要看选题本身，PICOS 细节影响有限；② 兼容旧 key（先查新 key，未命中再查旧 `topic+picos` key），历史缓存不失效；③ `_llm_clinical_fallback` 返回值新增 `cache_hit` 标记，`a1_topic_selection` 写入 `report["clinical_cache_hit"]`；④ 前端 `topicHelp` 日志区分「重新评估中…（临床价值若已评估过将秒回）」与「✓ 速览完成（临床价值复用缓存，秒回）」/「✓ 速览完成（临床价值已重新评估）」。**端到端验证**：同 topic 改 PICOS，第一次 76s（`cache_hit=False`）→ 第二次 **5.9s**（`cache_hit=True`），从 ~90s 降到 ~6s。
+- **六维评分对齐修复 + 结果变化标识（2026-11-03）**：① **对齐**：`.feas-kv .row .bar` 此前**无任何 CSS 定义**（进度条不显示），且 `.k` 无固定宽度、`.row` 用 `justify-content:space-between` → 分数随维度名长度漂移。修复：给六维评分容器加 `.score-kv` class，`.score-kv .row` 固定 `.k` 92px、`.v` 40px 右对齐、`.bar` 补进度条样式（`flex:1; height:6px`）。② **结果变化标识**（用户裁定：「PICOS 标不标示无所谓，要把**结果中的变化**标识出来」）：`topicHelp` 保存上次 `topic_analysis`（`PREV_ANALYSIS`），重新评估后对比出三类变化并高亮——**六维评分**（`SCORE_CHANGED`，变化的维度行加 `score-changed`：浅黄背景 `#fef3c7` + 深黄左边框 `#d97706` + 「旧→新」角标如 `2→5`）、**R1 状态**（`R1_CHANGED`，触发↔通过时整行加 `cross-check-changed`）、**A2 检索主题**（`QUERY_CHANGED`，Cochrane/PubMed 检索式变化时面板加 `query-changed`）。**已移除**原 PICOS 面板提示条与 `picos-changed` 行高亮（方向错误，用户不需要）。`renderTopicPage` 重置标识避免旧值残留。**修复两个实测 bug**：① 后端 `topic_analysis` 是**嵌套结构**——外层放 `picos`/`missing_dimensions`/`clinical_cache_hit`，内层 `topic_analysis.topic_analysis` 才是 `scores`/`cross_checks`；前端原取外层导致 `scores` 恒为 undefined、六维永远「没变化」（`SCORE_CHANGED` 恒空），改为取内层；② `.query-changed` 单类选择器（0,1,0）被 754 行 `.panel` 的 `background`/`border-left` 覆盖，改用 `.panel.query-changed`（0,2,0）。**端到端验证**：简短主题（启发式缺 I/C/O/S 四维）→ 填全 PICOS 重评，方法可行性 2/5→5/5、异质性可控 2/5→5/5 两行高亮显示「2→5」，R1 由「触发」变「通过」并高亮；改主题关键词（PD-1→PD-L1）重评，检索式面板高亮，`bg=rgb(254,243,199)`、`border-left=rgb(217,119,6)`。
+- **排版回归修复：检索结果面板被六维评分样式污染（2026-11-03）**：上一条①的对齐修复把 `.k` 92px / `.v` 40px 直接写在**通用** `.feas-kv .row` 上，而 `.feas-kv` 是**三个面板共用**的 class（检索结果去重探针 / PICOS 面板 / 六维评分）→ 检索结果面板的数值列被压成 40px、长标签换行（用户反馈「原先两端对齐不换行是对的」）。修复：① 通用 `.feas-kv .row` 恢复原始 `justify-content:space-between`（两端对齐、长标签不换行）；② 六维评分容器加 `.score-kv`，固定列宽样式移到 `.score-kv .row`；③ 变化标识选择器同步改为 `.score-kv .row.score-changed`。**验证**：检索结果面板 `.v` 单行 24px（`space-between`，数值右对齐），六维评分 `.k` 92px / `.v` 40px / `.bar` 进度条显示正常。
+- **PICOS 参与检索式（2026-11-03，用户拍板）**：用户问「改 PICOS 会不会改变检索出的文献数量」并要求让 PICOS 参与检索。此前检索式只由**主题 + 英文检索词**生成，PICOS 不参与 → 改 PICOS 后 Cochrane/PubMed 命中数不变。**实现**：`literature_probe._picos_en_terms(picos)` 提取 I/C 维度（中文自动翻译，复用 `topic_translate` 带磁盘缓存；翻译失败或缺失则跳过该维度），以 `AND (I) AND (C)` 收窄检索式；`probe` / `dedup_probe` 新增 `picos` 参数；宽松口径与**严格口径**（PUB_TYPE 过滤）保持一致，均按 PICOS 收窄；`dedup_probe` 返回 `picos_applied` / `picos_terms` 供前端提示。**前端**：检索结果面板新增一行「🔎 检索式已按 PICOS 收窄（I/C 维度）：(PD-1 inhibitors) (chemotherapy）」。**设计取舍**：只用 I（干预）和 C（对照）——P 通常已含在主题里、O 自由词检索噪声大、S 已由 SR/MA 出版类型过滤覆盖。**验证**（同主题 PD-1 治疗晚期 NSCLC）：无 PICOS → Cochrane 110 / PubMed 宽松 15341 / 严格 1455；填 PICOS（I=PD-1 抑制剂、C=化疗）→ **89 / 12450 / 1227**，三个数字均变化；`QUERY_CHANGED` 随之触发（检索式面板高亮）。
+- **PROSPERO 也随 PICOS 变化（2026-11-03）**：用户追问「修改 I 以后 PROSPERO 检索数量没有变化？」——上一条只改了 Cochrane/PubMed，PROSPERO 仍只按主题检索。**实现**：`prospero_probe._candidate_terms(topic, picos=None)` 把 PICOS 的 I/C 候选**前置**（精准候选在前、topic 候选兜底），中文维度经 `has_cjk()` 判断后自动翻译；`probe(topic, picos=None)` 透传；`topic_assess.assess` 与 `block_a.a1_topic_selection` 均传入 `picos`。**修复两个实测 bug**：① 原中文判断用 `re.search(r"[A-Za-z]", v)`——`"PD-1 抑制剂"` 因含 "PD" 被误判为英文而跳过翻译，中文又被 `_clean_words` 清掉 → 只生成 `"pd-1"` 单词候选；改用 `has_cjk(v)`。② `block_a.py:322` 提前算好 `_prospero` 并通过 `prospero=` 传给 `assess`，导致 `assess` 内 `probe(..., picos=picos)` 兜底分支**永不执行**（`prospero` 已有 status）→ PICOS 参数必须加在 `block_a` 调用处。**验证**：无 PICOS → 272 项（`pd 1 AND inhibitor AND advanced AND nsclc`）；填 PICOS（I=PD-1 抑制剂、C=化疗）→ **2827 项**（`pd 1 AND inhibitors`）；UI 实测命中数由「命中 272 项」变「命中 2827 项」。
+- **PICOS 结果区英文对照（2026-11-03）**：用户反馈「修改了 PICOS 之后点「✓ 确认 PICOS 并重新评估」，没有输出英文对照翻译」。根因：结果区 PICOS 面板的输入框显示后端返回的原始 `picos`（启发式推断的中文或用户填的中文），**没有英文翻译**——只有走过「翻译确认」面板的用户才能看到中英文对照（`LAST_PICOS_ZH`），直接填主题+英文题名的用户看到的是纯中文。**实现**：① 后端 `block_a.a1_topic_selection` 返回新增 `picos_en`（`translate_picos(picos)`，带磁盘缓存，已是英文的维度原样返回，翻译失败的维度不出现）；② 前端结果区输入框改为**优先显示 `picos_en`**（英文检索口径），中文原文小字优先用 `LAST_PICOS_ZH`、为空时用 `picos` 的中文值；③ `topicHelp` 回写 `LAST_PICOS` 时优先存 `picos_en`（英文），并用含中文的 `picos` 值更新 `LAST_PICOS_ZH`（用户改英文输入框时 `picos` 是英文 → 不覆盖，中文对照保持）。**验证**：填中文 I="PD-1 抑制剂"、C="化疗" → 结果区显示 `PD-1 抑制剂 / PD-1 inhibitors`、`化疗 / Chemotherapy`；改英文 I="PD-1 inhibitor monotherapy" 后确认 → 中文对照 `PD-1 抑制剂` 保持、输入框更新为新英文。
+- **NCBI 并列对照源（2026-11-03）**：Europe PMC 持续 503（实测 `www.ebi.ac.uk` 返回 HTTP 503，非偶发），选题速览的 Cochrane/PubMed 层整层不可用。**调研结论**：ct-literature **没有**独立的 Cochrane/PubMed 备用站点——它的检索出口是 Europe PMC（本地直连）+ Coze 服务端（`ct-search.coze.site`，实测 49.6s 且返回 0 条，不可靠）；Cochrane 与 PubMed 两技能都是**通过 Europe PMC 检索**的（Cochrane 用 `JOURNAL:` 过滤）。**用户拍板「双源并列」**。**实现**：实测 **NCBI E-utilities**（PubMed 官方 API）可用且更快（PubMed 1.4s / 系统评价 pt 过滤 1.8s / Cochrane 期刊过滤 2.9s），一个接口同时覆盖两层——`literature_probe.py` 新增 `NCBI_BASE`、`_ncbi_get_json`（429/5xx 退避重试）、`_ncbi_query`（`[jour]`/`[pt]`/`[dp]` 语法）、`_ncbi_strict_query`、`_ncbi_probe`（esearch 取命中数 + esummary 取标题，无 key 限流 3 req/s 故层间 sleep 0.4s）；`dedup_probe` 的 `layers` 新增 `ncbi_cochrane` / `ncbi_pubmed`（中文未翻译时同样拦下），`summary` 追加 NCBI 对照数；前端结果区在 Cochrane 行与严格口径行下各加一行「└ 备用源 NCBI · …」（PubMed 行展示 pt 严格口径，宽松数放 tooltip）。**效果**：Europe PMC 故障时仍能看到 PubMed / Cochrane 的真实命中数；正常时两源并列，口径差异由用户自行判断。**验证**：API 返回 Europe PMC `80 / 11352(宽松) / 1107(严格)` + NCBI `3 / 153(宽松) / 126(严格)`；UI 两行 NCBI 正常渲染（`└ 备用源 NCBI · Cochrane 期刊过滤` 3 篇、`└ 备用源 NCBI · 系统评价/Meta（pt 过滤）` 126）。
+- **日志文案修正：去掉「秒回」（2026-11-03）**：用户指出「✓ 速览完成（临床价值复用缓存，秒回）」的说法不合适——临床价值命中缓存只是跳过 LLM 评估，**检索探针（Europe PMC/PROSPERO/NCBI）仍需真实耗时**，称「秒回」会误导。已删除 `topicHelp` 两处「秒回」表述：`▶ 选题可行性速览：重新评估中…`（原带「临床价值若已评估过将秒回」）、`✓ 速览完成（临床价值复用缓存）`（原带「秒回」）；英文同步去掉 `(clinical value reused from cache if previously assessed)`。
+- **PICOS 删除被还原修复（2026-11-03）**：用户反馈「picos 项目删除无效，检索是会自动还原为删除前的状态」——清空结果区某维输入框、点「✓ 确认 PICOS 并重新评估」后，该维中文原文小字仍在，检索结果也不变。**根因（两层）**：① **前端**：`renderTopicHelp` 把 `topicFormHtml()`（含 `picosSeedHtml` 的 5 个 `data-scope="seed"` 输入框，预填 `LAST_PICOS`）与结果区拼接；`topicHelp` 的 `_seed` 从 `#center .picos-in[data-scope="seed"]` 读到开始页预填值，`_merged = Object.assign({}, _seed, picos)` 把用户刚删掉的维度**又合并回来**（开始页预填值与结果区输入框本就同源，都是 `LAST_PICOS`）。② **后端**：`picos_override` 只覆盖**提供的非空维度**，未提供的维度保留 `_infer_picos` 的推断值。**实现**：① 前端 `confirmPicos` / `reassess` / `retryWithEn` / 翻译确认面板统一收集「**原本有值、现在被清空**」的维度 → `picos_cleared`；② `topicHelp(forceTopic, picos, cleared)`：只要走了结果区人工确认（`picos` 有值或 `cleared` 非空），就**以结果区为准、不再合并开始页预填值**；`cleared` 的维度从 `_merged` 移除并 `delete LAST_PICOS_ZH[k]`（否则 `.picos-zh` 中文小字残留）；③ `server.py` `TopicHelpReq` 新增 `picos_cleared: Optional[List[str]]` 并透传；④ `block_a.a1_topic_selection` 新增 `picos_cleared=None`，在 `picos_override` 覆盖后把对应维度强制置 `None`，重算 `missing`（**独立于 `picos_override` 判断**——用户清空所有维度时前端不传 `picos`，若放在 `if isinstance(picos_override, dict)` 块内删除会被整体跳过）。**验证**：API 直测 `picos={P,C}, picos_cleared=["I"]` → `picos.I=null`、`missing=[I,O,S]`、PROSPERO 由 2827 → **22257**；边界（`picos_cleared=[I,C]` 不带 `picos`）→ I/C 均 `null`、PROSPERO 1479；UI 实测（Playwright）清空 I → 确认 → I 输入框为空、I 行**无中文小字**、请求体 `picos_cleared=["I"]` 且不含 I、PROSPERO **2827 → 22257**、检索式提示「已按 PICOS 收窄（I/C 维度）：(Chemotherapy)」。
+- **探针告警文案与按钮名修正（2026-11-03）**：用户指出提示里「点『↻ 重试选题速览』可重查」的**按钮名不对**——页面上该按钮实际叫「↻ 重新评估」（`reassess()`），全文从未出现「重试选题速览」。**顺带修正告警语义**：双源并列后，Europe PMC 失败但 NCBI 备用源仍能取到命中数时，原提示仍报「检索探针未返回结果」会让用户误以为整层全挂、且不知道 NCBI 那两行已有数。改为**按可用性分档**：① 仅 Europe PMC 挂 → 「⚠ Europe PMC 暂不可用（…），已改用 NCBI 备用源给出 Cochrane / PubMed 命中数；如需 Europe PMC 口径，可点『↻ 重新评估』重查」；② 两源都挂 → 「⚠ 检索探针未返回结果（…）。Europe PMC 与 NCBI 均暂不可达，点『↻ 重新评估』可重查…」。判定用 `ncbiOk = nco.hit_count != null || npm.hit_count != null || npm.strict_hit_count != null`。**验证**（Playwright route mock `/api/topic_help` 三场景）：A「Europe PMC 挂 / NCBI 通」→ 出现「已改用 NCBI 备用源」、**不**出现「均暂不可达」；B「两源都挂」→ 出现「均暂不可达」且引用按钮名与实际「↻ 重新评估」一致；C「全部正常」→ 无任何探针告警（回归通过）；三场景全文均无「重试选题速览」。
+- **检索口径修复：Europe PMC 拆词过召回 + 改以 NCBI 为主口径（2026-11-03，用户拍板方案 C）**：用户问「Cochrane / PubMed 严格在两个源上数量相差很大，究竟哪个为准」。**实测诊断**：Europe PMC 对英文长句做 **OR 拆词**检索，且把**连字符当词边界**——同主题 `efficacy of PD-1 inhibitors in advanced non-small cell lung cancer` 纯主题召回 Europe PMC **66608** vs NCBI **2202**（差 30 倍）；单测 `non-small` = 6194427（被拆成 `non` OR `small`）、`PD-1` = 783744（拆成 `PD` OR `1`）。抽样 Europe PMC 的 61 篇 Cochrane 命中里混入肾癌、卵巢癌、霍奇金淋巴瘤、黑色素瘤、电子烟戒烟等完全不相关文献；NCBI 的 2 篇均精准（NSCLC 免疫治疗 Cochrane 综述）。**结论：以 NCBI（PubMed 官方）为准**——出版类型由 NLM 标引员人工标注、检索式经 ATM 精确映射；Europe PMC 的 PUB_TYPE 部分来自自动抽取，且实测 `SRC:MED` 过滤后 1276→1271（医学领域独有覆盖极小）。**修复**：① `literature_probe._epmc_term()`——主题与 PICOS 检索词统一做「去括号/标点 → 去停用词 → **去连字符** → AND 连接」，`_build_query`、严格口径（`PUB_TYPE` 分支）、`to_search_query`（RCT 层）三处统一走它；实测同主题召回 66608 → **531**（NCBI 同口径字面 AND = 524，几乎一致）。② NCBI 侧**不做**此转换（PubMed ATM 已精确映射，抽样均为相关文献）。③ **评分口径同步切换**：`topic_assess._extract_dedup_counts()` 改为 **NCBI 优先、Europe PMC 兜底**，与前端展示一致，避免「数字与分数各说各话」。④ **前端标注主次**：面板顶部加说明「命中数以其 NCBI（PubMed 官方）行为准…Europe PMC 为对照源」，各行标签改为「Cochrane 系统评价（Europe PMC · 对照）」「└ 主口径 NCBI · …」「└ Europe PMC 严格口径：…」，移除「备用源」字样。⑤ `summary` 改为 NCBI 在前（`NCBI PubMed (primary): Cochrane 3 / PubMed SR-MA 126 (loose 153); Europe PMC (cross-check): …`）。**实测效果**（PD-1 vs 化疗晚期 NSCLC，带 PICOS）：Europe PMC `80 / 11352 / 1107` → **`8 / 98 / 14`**；NCBI 保持 `3 / 153 / 126`（主口径）。**验证**：API 直测 + UI 实测（行标签、说明、无「备用源」旧文案四项 PASS）+ 单元测试 `_extract_dedup_counts` 的 NCBI 优先与 Europe PMC 兜底 + 既有回归（NCBI 两行渲染、无「秒回」）全通过。**已知限制**：Europe PMC 去连字符后偏保守（严格 14 vs NCBI 126），后续可考虑对含连字符词同时匹配 `("PD-1" OR "PD1")` 两种形式。⚠️ **本条的去连字符方案已于同日被真值覆盖率验证废弃（123 篇真值命中 0 篇），改「连字符词加引号」，见下一条。**
+- **检索口径二次修复：废弃「去连字符」，改「连字符词加引号」（2026-11-03，覆盖率验证驱动）**：上一条的「去连字符」方案经**真值覆盖率验证**发现是**失败的**——以 NCBI 严格命中而 Europe PMC 漏掉的 **123 篇真值文献**为基准，去连字符方案（严格 14 篇）**覆盖 0 篇**，反被 10 篇边缘文献（肝癌、鼻咽癌、文献计量学、protocol）占据；而 NCBI 独有的 123 篇几乎全是高度相关的 NSCLC PD-1 SR/MA。**根因更正**：Europe PMC 并非 OR 拆词，而是把连字符词当 **AND 拆词**——实测 `PD-1` = 783748 = `PD AND 1`（完全相等）、`non-small` = 6194457 = `non AND small`、`systematic review` = 1894132 = `systematic AND review`；即索引存 `PD` + `1` 两个词而非 `PD1`，故 `PD1` 匹配不到 `PD-1`。另实测 **Europe PMC 收录率 123/123 = 100%**，差异 100% 来自检索式。**新方案**：`_epmc_term()` 改为「去停用词 + **含连字符的词加引号** + AND」，利用 Europe PMC 短语约束（`non-small` 6194457 → `"non-small"` 311379，降 20 倍；`"PD-1"` 196550 vs 原样 783748）；`_build_query` 的宽松自由词同步加引号（`("systematic review" OR "meta-analysis")`）；严格口径 `PUB_TYPE` 已是引号无需改；NCBI 侧保持长句（ATM 精确映射）。**效果**：Europe PMC 严格 `14 → 755`、**覆盖 `0 → 84/123`**（前 20 篇几乎全为 NSCLC PD-1 SR/MA，且命中 NCBI 交集全部 3 篇）；宽松 `98 → 5921`（结构性差异：Europe PMC 无 ATM、自由词 AND 拆词，引号仅能收窄 5%，已在前端说明）；Cochrane `8 → 27`。**验证**：`_verify_p1.py` 16 项 PASS（`_epmc_term` 单元行为 8 项 + 端到端数字 + 覆盖率回归 2 项）；UI 实测 8 项 PASS（含新说明、无「去连字符」旧文案、EPMC 严格 > 100）；`test_topic_translate.py` 15 passed（顺手修复 mock 未接受 `picos` 的既有问题）。**已知限制**：Europe PMC 宽松口径（5921）与 NCBI（153）差异 39 倍，为数据库机制差异（无 ATM + AND 拆词），无法通过检索式消除，只作对照；Cochrane 层加 `SRC:MED` 可从 27 降至 19（NCBI 为 3），留待后续。
+
+## [2.24.0] — 2026-11-02 · 选题报告收敛为「能不能过 + 怎么改」两核心
+
+> 背景：上一版把报告从 11 节扁平结构收拢为 6 部分 / 22 节，但小节仍然多而杂——结局、亚组、风险、合规在正文与治理块各写一遍，读者要翻过 §7–§13 才看到唯一重要的重构路径。
+
+### Changed（报告结构，评分口径不变）
+- **6 部分 / 22 节 → 3 部分 / 17 节**，按读者真正关心的两个问题组织：
+  - **Part 1 能不能过：裁决与评分**（§1 结论摘要 / §2 六维评分 / §3 交叉检查 / §4 查重与真实缺口证据 / §5 候选方向缺口全景）
+  - **Part 2 怎么改：重构路径**（§6 重构动因 / §7 重构后的问题与结局 / §8 差异化设计与分析 / §9 预期评分影响 / §10 缺口验证计划 / §11 风险与注意事项；无重构需求时仅渲染 §6「无需重构」）
+  - **Part 3 依据与合规**（§12 研究问题与分析类型 / §13 方法学预案 / §14 合规预检 / §15 建议后续步骤 / §16 未覆盖项与 RAG / §17 分层验收）+ 附录 A
+- **新增 §1 结论摘要**：把「裁决 + 原因 + 缺口证据 + 出路」压成 4 行放在报告最前，读者不必翻到 §4 才知道为什么。
+- **去重合并**：原 §1 背景 / §2 PICO / §3 分析类型 / §9 检索策略 合并进 §12；原 §7 查重表与 §8 缺口证据合并成 §4；原 §10 结局 / §11 亚组 / §12 风险合并成 §13；治理块由 §20–§22 三节压成 §16–§17 两节。
+- **治理块改号**：`gov22.py` 的 §21/§22 → §16/§17，RAG 清单与分层验收内部的章节引用同步改号（§4→§2 / §7→§4 / §13→§14 / §5→§3 / §20→§15）。
+- `references/topic-report-template.md` 按新结构重写；README / SKILL / topic-selection / dedup-search / prospero-mapping / upstream_orchestration / systematic_review_fullflow 同步改号。
+
+### Fixed
+- **`reconstruction.score_impact` 陈旧数字**：样例输入仍写「总评从 13 → 15+」（四维时代的数字），六维下应为「19 → 21+」，与 §2 的 19/30 自相矛盾。
+- **样例输入缺 `verdict` 字段**：`topic_input.json` / `topic_input_6dim.json` 未带 `verdict`，报告头部只能显示「由评分现场推导」；现按同一口径补上 `verdict` / `verdict_raw` / `verdict_note`。
+- **风险条目自引用**：`risks[0].mitigation` 写「按 §12 重构」——§12 是风险节自身。改为「按 Part 2（§6–§11）重构路径」。
 
 ## [2.23.0] — 2026-11-02 · 选题评估扩为六维（对齐 ct-literature）
 

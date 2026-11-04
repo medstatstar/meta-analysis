@@ -41,15 +41,30 @@ def _ensure_ct_lit():
     global _CT_HTTP, _CT_VERIFY
     if _CT_HTTP is not None or _CT_VERIFY is not None:
         return _CT_HTTP, _CT_VERIFY
+    _inserted = []
     try:
         ct_root = os.path.join(os.path.dirname(os.path.dirname(_HERE)), "ct-literature")
-        if os.path.isdir(ct_root) and ct_root not in sys.path:
+        _root_abs = os.path.abspath(ct_root)
+        if os.path.isdir(ct_root) and _root_abs not in [os.path.abspath(p) for p in sys.path if p]:
             sys.path.insert(0, ct_root)
+            _inserted.append(ct_root)
         from adapters import http_utils as _h  # noqa: F401
         from adapters import verify_citations as _v  # noqa: F401
         _CT_HTTP, _CT_VERIFY = _h, _v
     except Exception:
         _CT_HTTP, _CT_VERIFY = None, None
+    finally:
+        # 临时插入的兄弟技能根必须移除，否则 `workbench` 命名空间包会被污染
+        # （见 literature_probe._drop_tmp_syspath 的说明）
+        try:
+            from literature_probe import _drop_tmp_syspath as _drop_sp
+            _drop_sp(_inserted)
+        except Exception:  # noqa: BLE001 - 兜底：内联移除，绝不因清理失败影响主流程
+            for _p in _inserted:
+                try:
+                    sys.path.remove(_p)
+                except ValueError:
+                    pass
     return _CT_HTTP, _CT_VERIFY
 
 # ── 领域模板（懒加载，文件缺失不影响主流程） ──────────────────────────────────
@@ -522,13 +537,69 @@ def _verify_refs_structural(references):
     return out
 
 
-def _verify_refs_online(references):
-    """[P2b] 真实在线核验（verify_citations.verify_one）。
+def _coze_verify_refs(references):
+    """Coze ``citation_verify`` 批量核验（#59，2026-11-04）。
 
-    ct-literature 不可用时抛 NotImplementedError → 调用方降级结构层。返回 dict 列表，
-    形状与 _verify_refs_structural 对齐（doi/status/via/note），并增补 verified/consistency/title_ratio。
-    status 词汇：verified / bot_blocked / mismatch / unresolved / no_identifier / suspicious。
+    返回与 ``_verify_refs_online`` 同形的 dict 列表；Coze 不可用 / 结果条数不齐
+    → 返回 None，由调用方降级到本地 ``verify_citations.verify_one``。
+    ``META_CITATION_COZE=0`` 可一键回退（可逆开关）。
     """
+    if os.environ.get("META_CITATION_COZE", "1") == "0":
+        return None
+    works = []
+    for r in (references or []):
+        works.append({"doi": str(r.get("doi") or "").strip()}
+                     if isinstance(r, dict) else {})
+    if not works:
+        return None
+    try:
+        from ctsearch_client import coze_run
+        pl = coze_run("citation_verify", {
+            "works": json.dumps(works, ensure_ascii=False),
+            "verify_max_workers": 4,
+        }, timeout=90)
+    except Exception as e:  # noqa: BLE001 - Coze 不可用 → 静默降级
+        print("[WARN] Coze 引文核验不可用，降级本地：%s" % e)
+        return None
+    if not isinstance(pl, dict) or not isinstance(pl.get("results"), list):
+        return None
+    results = pl["results"]
+    if len(results) != len(works):
+        return None
+    out = []
+    for i, res in enumerate(results):
+        if not isinstance(res, dict):
+            return None
+        if res.get("index") is not None and res.get("index") != i:
+            return None
+        out.append({
+            "doi": works[i].get("doi") or "",
+            "status": res.get("citation_verify_status") or "unresolved",
+            "via": "online",
+            "note": res.get("citation_verify_note") or "",
+            "verified": res.get("citation_verified"),
+            "consistency": res.get("citation_consistency"),
+            "title_ratio": res.get("citation_title_ratio"),
+            "engine": "coze",
+        })
+    return out
+
+
+def _verify_refs_online(references):
+    """[P2b] 真实在线核验（#59：Coze citation_verify 优先，本地 verify_one 兜底）。
+
+    Coze 可用时走批量节点；不可用 / 结果不齐 → 回落本地 ct-literature
+    verify_citations.verify_one 逐条核验；ct-literature 也不可用时抛
+    NotImplementedError → 调用方降级结构层。返回 dict 列表，形状与
+    _verify_refs_structural 对齐（doi/status/via/note），并增补
+    verified/consistency/title_ratio；Coze 路径额外带 engine="coze"。
+    status 词汇：verified / bot_blocked / mismatch / unresolved /
+    no_identifier / suspicious。
+    """
+    # ① Coze citation_verify 批量（#59 S6）；不可用则落到 ② 本地逐条
+    _coze = _coze_verify_refs(references)
+    if _coze is not None:
+        return _coze
     _, _verify = _ensure_ct_lit()
     if _verify is None:
         raise NotImplementedError("ct-literature 不可用，无法在线核验")

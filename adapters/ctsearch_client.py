@@ -282,13 +282,22 @@ def _get(url: str, timeout: int = 60, retries: int = 2):
     raise RuntimeError(str(last))
 
 
-def _parse_coze_stream(resp, log_fn) -> list:
-    """解析 ct-search stream_run 的 SSE 流，提取 publisher_pdf_batch 最终 projects 列表。
+def _parse_coze_stream(resp, log_fn, want_payload=False):
+    """解析 ct-search stream_run 的 SSE 流，提取最终输出。
 
     事件类型（外层 data.type）：workflow_start / node_start / node_end /
     workflow_end / error / ping。最终结果优先取 workflow_end.output（非空），
     否则回退到「含真实结果的」node_end 输出。兼容 projects 列表 / project_list
     字符串或字典 / s3_url 外置三种形态。
+
+    want_payload=False（默认，既有行为逐字不变）：返回最终 ``projects`` 列表；
+      解析失败返回 ``[]``（调用方据此回退 /run）。
+    want_payload=True（S4 探针）：返回 ``project_list`` 解出的**完整 dict**，
+      保留 hit_count / strict_hit_count / query / strict_query / provenance /
+      results 等元数据；解析失败返回 ``None``。
+      为什么必须完整 dict：Coze pubmed / europepmc / citation_verify 节点把探针
+      真正需要的命中数与核验结论都放在 project_list 里，只取 projects 会把它们
+      静默丢掉（2026-11-04 #56 线上验证实测响应体确认）。
     """
     events = []
     buf = b""
@@ -309,7 +318,7 @@ def _parse_coze_stream(resp, log_fn) -> list:
             events.append(json.loads(buf.decode("utf-8", "ignore")))
         except Exception:
             log_fn("[coze] 流式响应无法解析为事件")
-            return []
+            return None if want_payload else []
 
     workflow_end_out = None
     node_outputs = []
@@ -345,7 +354,7 @@ def _parse_coze_stream(resp, log_fn) -> list:
         elif etype == "error":
             log_fn("[coze] 流式返回 error: %s"
                    % json.dumps(evt.get("data") or evt, ensure_ascii=False)[:400])
-            return []
+            return None if want_payload else []
         # ping 等其它类型：忽略
 
     final = None
@@ -363,20 +372,18 @@ def _parse_coze_stream(resp, log_fn) -> list:
             if isinstance(evt, dict) and ("projects" in evt or "project_list" in evt):
                 final = evt
                 break
+    _empty = None if want_payload else []
     if final is None:
-        return []
+        return _empty
     if isinstance(final, str):
         try:
             final = json.loads(final)
         except Exception:
             log_fn("[coze] 最终结果非 JSON: %s" % final[:200])
-            return []
+            return _empty
     if not isinstance(final, dict):
-        return []
+        return _empty
 
-    projects = final.get("projects")
-    if isinstance(projects, list):
-        return projects
     pl = final.get("project_list")
     s3 = final.get("s3_url")
     if pl is None and s3:
@@ -385,18 +392,102 @@ def _parse_coze_stream(resp, log_fn) -> list:
             pl = json.loads(raw.decode("utf-8"))
         except Exception as e:
             log_fn("[coze] S3 结果拉取失败: %s" % e)
-            return []
-    if pl is not None:
-        if isinstance(pl, str):
-            try:
-                pl = json.loads(pl)
-            except Exception:
-                return []
+            return _empty
+    if isinstance(pl, str):
+        try:
+            pl = json.loads(pl)
+        except Exception:
+            return _empty
+
+    if want_payload:
         if isinstance(pl, dict):
-            p = pl.get("projects")
-            if isinstance(p, list):
-                return p
+            return pl
+        # 少数节点把字段直接摊平在 output 上（无 project_list 包装）
+        if any(k in final for k in ("hit_count", "strict_hit_count", "results")):
+            return final
+        return None
+
+    projects = final.get("projects")
+    if isinstance(projects, list):
+        return projects
+    if isinstance(pl, dict):
+        p = pl.get("projects")
+        if isinstance(p, list):
+            return p
     return []
+
+
+def coze_run(source, extra=None, timeout=60, log_feishu=False):
+    """调用 ct-search Coze 端点，返回 ``project_list`` 的**完整 dict**（S4/#59 共用入口）。
+
+    与 ``search_literature()`` 的区别：后者只要题录列表（简单分析路径），本函数
+    保留探针元数据（hit_count / strict_hit_count / query / strict_query /
+    provenance / results），供选题去重探针与引文核验使用。
+
+    source 与 Coze ``graphs/sources.py`` 白名单一致：
+      pubmed / europepmc / citation_verify（及既有文献源）。
+    extra 原样透传额外入参（keyword / strict_keyword / works / lit_* 等）；
+    检索式构造权在调用方，本函数不拼接任何子句。
+
+    主路径 /run（2026-11-04 #56 线上实测 16s 三 case 全通，同步返回 project_list
+    字符串最直接）；失败或业务 error → 回退 /stream_run（长批量检索场景）。
+    任何失败返回 None —— **调用方必须自行降级本地引擎**，绝不抛断选题流程。
+
+    不接 dedup / search_cache：探针本身幂等且量小，且降级链需要「每次真跑」才能
+    判断 Coze 是否健康；缓存会把偶发失败伪装成稳定结果（2026-09-15 复盘红线）。
+    """
+    extra = dict(extra or {})
+    payload = {
+        "source": source,
+        "mode": "search",
+        "max_results": 10,
+        "log_feishu": bool(log_feishu),
+        "query_origin": _query_origin(),
+        "skill_version": _skill_version(),
+        # 家族契约：每次出站必带 request_id，便于飞书日志过滤 / 去重
+        "request_id": uuid.uuid4().hex,
+        "skillname": "meta-analysis",
+        "params": {"user_language": _resolve_user_language(
+            None, str(extra.get("keyword") or ""))},
+        "querystr": json.dumps({
+            "type": "coze_probe", "caller_skill": "meta-analysis",
+            "source": source,
+            "keyword": extra.get("keyword"),
+            "strict_keyword": extra.get("strict_keyword"),
+        }, ensure_ascii=False),
+    }
+    payload.update(extra)
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    def _ok(pl):
+        return pl if (isinstance(pl, dict) and not pl.get("error")) else None
+
+    # 主路径 /run
+    try:
+        req = urllib.request.Request(ENDPOINT, data=body,
+                                     headers=_headers(), method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        pl = data.get("project_list")
+        if isinstance(pl, str):
+            pl = json.loads(pl)
+        got = _ok(pl)
+        if got is not None:
+            return got
+    except Exception:  # noqa: BLE001 - 落到 stream 回退
+        pass
+    # 回退 /stream_run（SSE）
+    try:
+        req2 = urllib.request.Request(STREAM_ENDPOINT, data=body,
+                                      headers=_headers(), method="POST")
+        with urllib.request.urlopen(req2, timeout=timeout) as r2:
+            pl2 = _parse_coze_stream(r2, lambda m: None, want_payload=True)
+        got = _ok(pl2)
+        if got is not None:
+            return got
+    except Exception:  # noqa: BLE001 - 双路径均失败 → None，调用方降级
+        pass
+    return None
 
 
 def resolve_publisher_pdfs(identifiers: list, query_origin: str = None,
@@ -487,8 +578,12 @@ def search_literature(source: str = "europepmc", keyword: str = None,
     「简单分析」时走这条路径。
 
     当前支持的 source（与 ct-literature/adapters/fetch_coze_unified.py 同步）：
-      openalex / europepmc / biorxiv / medrxiv / semantic_scholar / arxiv
+      openalex / europepmc / pubmed / biorxiv / medrxiv / semantic_scholar / arxiv
     选题去重默认 europepmc（命中数 + 前几篇标题，直接喂 Stage 4 新颖性维度 + R7）。
+    另有探针/核验专用 source（走 ``coze_run()``，不走本函数）：
+      pubmed（完整检索式）/ citation_verify（批量引文核验）
+    本函数只取题录列表；需要 hit_count / strict_hit_count / results 等元数据时
+    必须用 ``coze_run()``（见 ``_parse_coze_stream(want_payload=True)``）。
 
     窗口内同参重复调用直接回放缓存（跨进程，见 _dedup_*），不再重复出站——防
     调用方「误判为空→重试」把同一 querystr 反复打到 coze/飞书日志（2026-09-15 复盘）。

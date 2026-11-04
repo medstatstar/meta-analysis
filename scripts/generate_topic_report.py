@@ -4,7 +4,12 @@
 generate_topic_report.py — Meta-analysis topic-selection report generator.
 
 Reads a topic-assessment JSON (schema: references/topic-selection.md "Output
-contract") and renders an 11-section Markdown or HTML report.
+contract") and renders a 3-part / 15-section (+ Appendix A) Markdown or HTML
+report. The report is organised around the two questions the reader actually
+asks, everything else being condensed supporting material:
+  Part 1 能不能过 — verdict + six-dimension scores + cross-checks + dedup/gap
+  Part 2 怎么改   — reconstruction pathway (§6–§10)
+  Part 3 依据与合规 — original-topic question/methods/compliance + actions + gaps
 
 Usage:
     python generate_topic_report.py input.json output.md
@@ -143,17 +148,30 @@ def _pico_table(pico):
     return table
 
 
+def _dim_cell(s, key):
+    """六维评分表单元格：缺键=不适用（—），键在但值 None=探针未验证。
+
+    2026-11-02：原先一律用 `s.get(key, "—")`，把「该维度不适用」（旧四维输入
+    没有 heterogeneity/reproducibility）与「探针故障导致未评分」混为一谈，读者
+    无法分辨。现区分两者。
+    """
+    if key not in s:
+        return "—"
+    v = s.get(key)
+    return "未验证" if v is None else v
+
+
 def _score_table(scores, anchors):
     """Render the six-dimension score table (0–5 per dim, total 0–30)."""
     s = scores or {}
     a = anchors or {}
     rows = [
-        ["Clinical value 临床价值", s.get("clinical", "—"), a.get("clinical", "")],
-        ["Methodological feasibility 方法学可行性", s.get("feasibility", "—"), a.get("feasibility", "")],
-        ["Data availability 数据可得性", s.get("data", "—"), a.get("data", "")],
-        ["Novelty 新颖性", s.get("novelty", "—"), a.get("novelty", "")],
-        ["Heterogeneity controllability 异质性可控性", s.get("heterogeneity", "—"), a.get("heterogeneity", "")],
-        ["Bias & reproducibility 偏倚与可重复性", s.get("reproducibility", "—"), a.get("reproducibility", "")],
+        ["Clinical value 临床价值", _dim_cell(s, "clinical"), a.get("clinical", "")],
+        ["Methodological feasibility 方法学可行性", _dim_cell(s, "feasibility"), a.get("feasibility", "")],
+        ["Data availability 数据可得性", _dim_cell(s, "data"), a.get("data", "")],
+        ["Novelty 新颖性", _dim_cell(s, "novelty"), a.get("novelty", "")],
+        ["Heterogeneity controllability 异质性可控性", _dim_cell(s, "heterogeneity"), a.get("heterogeneity", "")],
+        ["Bias & reproducibility 偏倚与可重复性", _dim_cell(s, "reproducibility"), a.get("reproducibility", "")],
     ]
     total = s.get("total", "—")
     total_max = s.get("total_max")
@@ -178,17 +196,23 @@ def _rule_span(checks):
     return rules[0] if len(rules) == 1 else "%s–%s" % (rules[0], rules[-1])
 
 
-def _cross_check_summary(checks):
-    """Summarize cross-check results (span derived from the actual rule list)."""
+def _cross_checks_body(checks):
+    """Render cross-check rules as a per-rule status list (§5).
+
+    2026-11-02 结构梳理：原先只输出一行摘要（如「R1–R7 全部通过」），
+    区间内每条的触发状态与重审说明被压平，读者无法逐条核验。现逐条列出。
+    """
     span = _rule_span(checks)
     if not checks:
         return ("未记录 (Full 模式必须运行 %s) / Not recorded (Full mode must run %s)"
                 % (span, span))
-    fired = [c for c in checks if c.get("triggered")]
-    if not fired:
-        return "%s 全部通过 (无规则触发) / All passed (no rule triggered)" % span
-    parts = [f"{c.get('rule')} 触发 → {c.get('note', '已重审')}" for c in fired]
-    return "; ".join(parts)
+    lines = ["**规则区间 Rule span**: %s" % span, ""]
+    for c in checks:
+        fired = "🔴 触发 Fired" if c.get("triggered") else "🟢 通过 Passed"
+        lines.append("- **%s** %s: %s" % (c.get("rule", "—"), fired, c.get("note", "")))
+    n_fired = len([c for c in checks if c.get("triggered")])
+    lines += ["", "**小结 Summary**: %d/%d 条触发。" % (n_fired, len(checks))]
+    return "\n".join(lines)
 
 
 def _compliance_sections(comp):
@@ -339,43 +363,174 @@ def _candidate_landscape_table(cands):
 # Renderers
 # ---------------------------------------------------------------------------
 
-def _reconstruction_section(rec):
-    """Render the optional Novelty Reconstruction Pathway section (§12).
-
-    Accepts a dict with keys: why, primary_outcome, secondary_outcome,
-    subgroups, analysis, score_impact, validation, caveats. All optional;
-    only non-empty keys are rendered. Values may be str or list of str.
-    """
-    if not rec:
-        return ""
+def _labeled_groups(groups):
+    """Render [(label, value), ...] as '**label**\\n\\nbody' blocks (§7/§8)."""
     out = []
-
-    def _block(label, val, note=None):
+    for label, val in groups:
         if not val:
-            return
+            continue
         body = _fmt_bullets(val) if isinstance(val, list) else str(val)
-        line = f"**{label}**\n\n{body}"
-        if note:
-            line += f"\n\n> {note}"
-        out.append(line)
-
-    _block("为什么必须重构 / Why reconstruct", rec.get("why"))
-    _block("重构后的主要结局 / Reconstructed primary outcomes", rec.get("primary_outcome"),
-           "连续变量（MD/SMD）取代复合硬终点（HR）作为主要结局；复合硬终点降为次要/验证性结局。")
-    _block("次要结局 / Secondary outcomes", rec.get("secondary_outcome"))
-    _block("预设亚组（增量核心）/ Pre-specified subgroups (core increment)", rec.get("subgroups"))
-    _block("分析要点 / Analysis considerations", rec.get("analysis"))
-    _block("评分影响预估 / Expected score impact", rec.get("score_impact"))
-    _block("缺口验证步骤 / Gap validation steps", rec.get("validation"),
-           "重构方向在候选全景中标记为 unverified，须以独立探针（含 --cochrane）验证后方可定稿方案。")
-    _block("风险与注意事项 / Caveats", rec.get("caveats"))
-    if not out:
-        return ""
+        out.append(f"**{label}**\n\n{body}")
     return "\n\n".join(out)
 
 
-def _sec(num, title, body):
-    return f"\n---\n\n## {num}. {title}\n\n{body}"
+def _reconstruction_subsections(rec):
+    """Render the Reconstruction Pathway as five numbered subsections (§6–§10).
+
+    2026-11-02 结构再梳理：报告核心收敛为「能不能过 + 怎么改」，重构路径成为
+    Part 2，编号 §6–§10。字段渲染方式不变：primary/secondary outcome 合并
+    为一节、subgroups/analysis 合并为一节。
+    2026-11-02 精简：原「缺口验证计划」独立成节意义不大，改为在 §9 末尾追加
+    一句复探针建议；`validation` 字段不再单独渲染。
+
+    Accepts a dict with keys: why, primary_outcome, secondary_outcome,
+    subgroups, analysis, score_impact, caveats. All optional; only non-empty
+    keys are rendered. Values may be str or list of str.
+    """
+    if not rec:
+        return []
+    out = []
+
+    def _emit(num, title, val, note=None):
+        if not val:
+            return
+        body = _fmt_bullets(val) if isinstance(val, list) else str(val)
+        if note:
+            body += f"\n\n> {note}"
+        out.append(_sub(num, title, body))
+
+    _emit(6, "Why Reconstruct（重构动因）", rec.get("why"))
+    _emit(7, "Reconstructed Question & Outcomes（重构后的研究问题与结局）",
+          _labeled_groups([
+              ("主要结局 Primary outcomes", rec.get("primary_outcome")),
+              ("次要结局 Secondary outcomes", rec.get("secondary_outcome")),
+          ]),
+          "连续变量（MD/SMD）取代复合硬终点（HR）作为主要结局；复合硬终点降为次要/验证性结局。")
+    _emit(8, "Differentiation Design & Analysis（差异化设计与分析策略）",
+          _labeled_groups([
+              ("预设亚组（增量核心）Pre-specified subgroups (core increment)", rec.get("subgroups")),
+              ("分析要点 Analysis considerations", rec.get("analysis")),
+          ]))
+    _emit(9, "Expected Score Impact（预期评分影响）", rec.get("score_impact"),
+          "建议按此重新检索缺口即可。")
+    _emit(10, "Caveats & Risks（风险与注意事项）", rec.get("caveats"))
+    return out
+
+
+def _part(num, title):
+    """Render a Part header (h2)."""
+    return f"\n---\n\n## Part {num} · {title}"
+
+
+def _sub(num, title, body):
+    """Render a numbered subsection (h3)."""
+    return f"\n\n### {num}. {title}\n\n{body}"
+
+
+def _meta_type_body(d):
+    """§3 分析类型与依据（含选型决策树）。"""
+    return (f"**Type 类型**: {d.get('meta_type', '—')}\n\n"
+            f"{d.get('meta_type_rationale', '')}"
+            "\n\n**选型决策树 Decision tree**: pairwise（2 臂，OR/RR/MD）→ "
+            "NMA（≥3 臂，排序与间接比较）→ IPD-MA（需个体数据，时间-to-事件分层）。"
+            "R2 守卫：≥3 干预臂不得选 pairwise。")
+
+
+def _outcomes_body(d):
+    """§13 主要结局与效应量（含 R5 映射守卫）。"""
+    items = d.get("outcomes")
+    body = _fmt_bullets(items) if items else "—"
+    return (body +
+            "\n\n**结局 ↔ 效应量映射（R5 守卫）**: 二分类 → OR/RR；时间-to-事件 → HR；"
+            "连续变量 → MD/SMD；缓解持续时间 → MD 或 HR。主要结局须预先指定，"
+            "复合硬终点降为次要/验证性结局。")
+
+
+def _subgroups_body(d):
+    """§13 预设亚组与敏感性（含异质性阈值预设）。"""
+    return (f"Subgroups 亚组: {_fmt_list(d.get('subgroups'))}\n\n"
+            f"Sensitivity 敏感性分析: {_fmt_list(d.get('sensitivity'))}"
+            "\n\n**异质性阈值预设**: I²>50% 或 Cochran Q p<0.10 → 触发亚组分析/元回归；"
+            "预设亚组 ≥3 个（trap #4），每个亚组须带临床理由。")
+
+
+def _verdict_summary_body(d, verdict, total, total_max):
+    """§1 结论摘要：一句话说清「能不能过」、为什么、以及出路。
+
+    2026-11-02 结构再梳理：报告开头原先只有 header 里一行 verdict，读者要翻到
+    §4 才知道为什么。现把「裁决 + 原因 + 缺口证据 + 出路」压成 4 行放在最前。
+    """
+    s = d.get("scores") or {}
+    lines = [f"**裁决 Verdict**: **{verdict_label(verdict)}** — 总分 **{total}/{total_max}**"]
+    note = d.get("verdict_note")
+    if not note and isinstance(verdict, str) and verdict.startswith("veto:"):
+        dim = verdict.split(":", 1)[1]
+        note = f"「{VETO_DIM_ZH.get(dim, dim)}」仅 {s.get(dim, '—')}/5，触发一票否决"
+    if note:
+        lines.append(f"**原因 Reason**: {note}")
+    gap = d.get("gap") or {}
+    if gap.get("summary"):
+        lines.append(f"**缺口证据 Gap evidence**: {gap['summary']}")
+    if d.get("reconstruction"):
+        lines.append("**出路 Path forward**: 按 Part 2（§6–§10）重构路径调整；首选方向见 §5。")
+    else:
+        lines.append("**出路 Path forward**: 按 §14 建议后续步骤推进。")
+    return "\n".join(lines)
+
+
+def _dedup_gap_body(dedup, gap):
+    """§4 查重与真实缺口证据（dedup 表 + 缺口探针 + 增量声明）。
+
+    2026-11-02 结构再梳理：原 §7 查重表与 §8 缺口证据是两节，内容相邻且互相引用
+    （查重表说「已饱和信号」、缺口证据说「已饱和」），现合并为一节。
+    """
+    lines = [
+        _md_table(["Layer 层级", "Result 结果"], [
+            ["PROSPERO", dedup.get("prospero", "")],
+            ["Cochrane", dedup.get("cochrane", "")],
+            ["PubMed (5y 近5年)", dedup.get("pubmed", "")],
+            ["Non-English 非英文库", dedup.get("non_english", "")],
+        ]),
+        f"\n\nNear-duplicate 近重复: **{dedup.get('near_duplicate', '')}**",
+        f"\n\n**Increment 增量**: {dedup.get('increment', '')}",
+        "\n\n" + _gap_evidence_body(gap),
+    ]
+    return "".join(lines)
+
+
+def _question_body(d):
+    """§12 研究问题与分析类型（背景 + PICO + 分析类型 + 检索策略）。
+
+    2026-11-02 结构再梳理：原 §1 背景 / §2 PICO / §3 分析类型 / §9 检索策略
+    分散在三个 Part，现合并为一节，作为「依据」支撑 Part 1 的裁决。
+    """
+    return (f"{d.get('background', '')}\n\n"
+            f"{_pico_table(d.get('pico'))}\n\n"
+            f"{_meta_type_body(d)}\n\n"
+            f"**检索策略 Search strategy**: {d.get('search_strategy', '')}\n\n"
+            f"**预期纳入研究 Expected studies**: {d.get('expected_studies', '')}")
+
+
+def _methods_body(d):
+    """§13 方法学预案（结局 + 亚组/敏感性 + 风险）。
+
+    2026-11-02 结构再梳理：原 §10 结局 / §11 亚组 / §12 风险三节合并；其中
+    结局与亚组在 Part 2 的重构路径里还会再出现一次（重构后的版本），此处只写原题。
+    """
+    return (f"**主要结局与效应量 Outcomes & effect measures**:\n\n{_outcomes_body(d)}\n\n"
+            f"**预设亚组与敏感性 Subgroups & sensitivity**:\n\n{_subgroups_body(d)}\n\n"
+            f"**潜在风险与对策 Risks & mitigations**:\n\n{_fmt_bullets(d.get('risks'))}")
+
+
+def _compliance_body(d):
+    """§14 PRISMA 2020 / AMSTAR-2 合规预检。"""
+    comp = d.get("compliance") or {}
+    prisma_rows, amstar_rows = _compliance_sections(comp)
+    return ("**PRISMA 2020 key items 关键条目**:\n\n"
+            "| Item 条目 | Status 状态 | Note 说明 |\n|---|---|---|\n" + prisma_rows +
+            "\n**AMSTAR-2 critical domains 关键领域**:\n\n"
+            "| Domain 领域 | Status 状态 | Note 说明 |\n|---|---|---|\n" + amstar_rows +
+            f"\n**Overall compliance risk 总体合规风险**: {risk_label(comp)} — {comp.get('note', '')}")
 
 
 def _derive_verdict(scores):
@@ -427,11 +582,18 @@ def _resolve_verdict(d):
 
 
 def build_markdown(d):
-    """Build the full 11-section Markdown report."""
-    pico = _pico_table(d.get("pico"))
+    """Build the full report: 3 parts / 15 sections (+ Appendix A).
+
+    2026-11-02 结构再梳理：报告核心收敛为两点 ——
+      ① 能不能过：裁决 + 六维评分 + 交叉检查 + 查重/缺口证据 + 候选方向
+         （Part 1 §1–§5）
+      ② 怎么改：重构路径（Part 2 §6–§10，无重构需求时仅渲染 §6 说明）
+      ③ 依据与合规：原选题的研究问题 / 方法学 / 合规 + 行动 + 未覆盖项
+         （Part 3 §11–§15）
+    原 6 部分 / 22 节中重复的内容（结局、亚组、风险、合规在正文与治理块各写
+    一遍）已合并；治理块只保留「未覆盖项」。
+    """
     scores = _score_table(d.get("scores"), d.get("score_anchors"))
-    cc = _cross_check_summary(d.get("cross_checks"))
-    prisma_rows, amstar_rows = _compliance_sections(d.get("compliance"))
     comp = d.get("compliance") or {}
     dedup = d.get("dedup") or {}
     pros = d.get("prospero") or {}
@@ -445,51 +607,55 @@ def build_markdown(d):
                                "heterogeneity", "reproducibility")
                    if isinstance(_sc0.get(k), int)])
         _total_max = 5 * _n0 if _n0 else 30
-    _verdict_note = (" — 由六维评分现场推导（输入未提供 verdict 字段）"
+    _verdict_note = (" — 由评分现场推导（输入未提供 verdict 字段）"
                      if _verdict_src == "derived" else "")
 
-    sections = [
+    parts = [
         f"# {d.get('title', 'Untitled')}\n\n"
         f"**Slug**: `{d.get('slug', '')}` | **Date**: {d.get('date', '')} | "
         f"**Path**: {d.get('path', '')}\n\n"
         f"**Verdict 结论**: **{verdict_label(_verdict)}** "
         f"(total 总分 {_total}/{_total_max}){_verdict_note}",
-        _sec(1, "Background & Rationale（背景与立题依据）", d.get("background", "")),
-        _sec(2, "PICO/PECO Decomposition（研究问题解构）", pico),
-        _sec(3, "Meta Type & Rationale（分析类型与依据）",
-             f"**Type 类型**: {d.get('meta_type', '—')}\n\n{d.get('meta_type_rationale', '')}"),
-        _sec(4, "Six-Dimension Assessment（六维评估）",
-             f"{scores}\n\nRADAR_CHART_PLACEHOLDER\n\n"
-             f"**Cross-check rules 交叉检查规则 ({_rule_span(d.get('cross_checks'))})**: {cc}\n\n"
-             f"### 候选方向缺口全景 / Candidate Landscape\n\n{_candidate_landscape_table(d.get('candidate_landscape'))}\n\n"
-             f"GAPBAR_CHART_PLACEHOLDER"),
-        _sec(5, "Dedup Search Report（查重检索报告）",
-             _md_table(["Layer 层级", "Result 结果"], [
-                 ["PROSPERO", dedup.get("prospero", "")],
-                 ["Cochrane", dedup.get("cochrane", "")],
-                 ["PubMed (5y 近5年)", dedup.get("pubmed", "")],
-                 ["Non-English 非英文库", dedup.get("non_english", "")],
-             ]) + f"\n\nNear-duplicate 近重复: **{dedup.get('near_duplicate', '')}**\n\n"
-                  f"**Increment 增量**: {dedup.get('increment', '')}"),
-        _sec(6, "Search Strategy & Expected Yield（检索策略与预期产出）",
-             f"{d.get('search_strategy', '')}\n\nExpected studies 预期纳入研究: {d.get('expected_studies', '')}"),
-        _sec(7, "PRISMA 2020 / AMSTAR-2 Pre-check（合规预检）",
-             "**PRISMA 2020 key items 关键条目**:\n\n| Item 条目 | Status 状态 | Note 说明 |\n|---|---|---|\n" + prisma_rows +
-             "\n**AMSTAR-2 critical domains 关键领域**:\n\n| Domain 领域 | Status 状态 | Note 说明 |\n|---|---|---|\n" + amstar_rows +
-             f"\n**Overall compliance risk 总体合规风险**: {risk_label(comp)} — {comp.get('note', '')}"),
-        _sec(8, "Primary Outcomes & Effect Measures（主要结局与效应量）", _fmt_bullets(d.get("outcomes"))),
-        _sec(9, "Pre-specified Subgroups & Sensitivity（预设亚组与敏感性分析）",
-             f"Subgroups 亚组: {_fmt_list(d.get('subgroups'))}\n\nSensitivity 敏感性分析: {_fmt_list(d.get('sensitivity'))}"),
-        _sec(10, "Potential Risks & Mitigations（潜在风险与对策）", _fmt_bullets(d.get("risks"))),
-        _sec(11, "Recommended Next Actions（建议的后续步骤）", _fmt_bullets(d.get("next_actions"))),
     ]
 
-    # §12 Novelty Reconstruction Pathway (optional, rendered only when provided)
-    rec_body = _reconstruction_section(d.get("reconstruction"))
-    if rec_body:
-        sections.append(_sec(12, "Novelty Reconstruction Pathway（新颖性重构路径）", rec_body))
+    # ---- Part 1 · 能不能过 ----
+    parts.append(_part(1, "能不能过：裁决与评分（Verdict & Scores）"))
+    parts.append(_sub(1, "结论摘要（Executive Summary）",
+                      _verdict_summary_body(d, _verdict, _total, _total_max)))
+    parts.append(_sub(2, "六维评分（Six-Dimension Scores）",
+                      f"{scores}\n\nRADAR_CHART_PLACEHOLDER"))
+    parts.append(_sub(3, "交叉检查（Cross-Check Rules R1–R7）",
+                      _cross_checks_body(d.get("cross_checks"))))
+    parts.append(_sub(4, "查重与真实缺口证据（Dedup & Real-Gap Evidence）",
+                      _dedup_gap_body(dedup, d.get("gap"))))
+    parts.append(_sub(5, "候选方向缺口全景（Candidate Landscape）",
+                      f"{_candidate_landscape_table(d.get('candidate_landscape'))}\n\n"
+                      "候选方向按真实缺口（窄/宽 PubMed 比）升序排列，R7 守卫排序合规；"
+                      "比率 <1 显示为 1/N，≥1 显示为 Nx。\n\n"
+                      "GAPBAR_CHART_PLACEHOLDER"))
 
-    # §22 governance (RAG checklist + stratified acceptance)
+    # ---- Part 2 · 怎么改 ----
+    rec_subs = _reconstruction_subsections(d.get("reconstruction"))
+    parts.append(_part(2, "怎么改：重构路径（Reconstruction Pathway）"))
+    if rec_subs:
+        parts.extend(rec_subs)
+    else:
+        parts.append(_sub(6, "无需重构（No Reconstruction Needed）",
+                          "当前选题未触发新颖性否决，无需重构路径；"
+                          "可直接按 §14 建议后续步骤推进。"))
+
+    # ---- Part 3 · 依据与合规（§11–§13 均针对「原选题」，即优化前的状态）----
+    parts.append(_part(3, "依据与合规（Evidence & Compliance）"))
+    parts.append(_sub(11, "原选题：研究问题与分析类型（Research Question & Meta Type）",
+                      _question_body(d)))
+    parts.append(_sub(12, "原选题：方法学预案（Methodological Plan）",
+                      _methods_body(d)))
+    parts.append(_sub(13, "原选题：合规预检（PRISMA 2020 / AMSTAR-2 Pre-check）",
+                      _compliance_body(d)))
+    parts.append(_sub(14, "建议后续步骤（Recommended Next Actions）",
+                      _fmt_bullets(d.get("next_actions"))))
+
+    # §15 governance (explicit uncovered items)
     # Default to zh (primary user); explicit lang in meta or score_anchors
     if _GOV22_AVAILABLE:
         meta_lang = d.get("meta", {}).get("lang")
@@ -501,16 +667,16 @@ def build_markdown(d):
             lang = "zh"  # default zh for missing / auto
         gov = build_gov22(d, lang=lang)
         gov_md = render_gov22_md(gov, lang=lang)
-        sections.append(gov_md)
+        parts.append(gov_md)
 
-    # PROSPERO mapping appendix (conditional)
+    # Appendix A: PROSPERO mapping (conditional)
     if pros.get("ready") or pros.get("mapping_note"):
         missing = _fmt_list(pros.get("missing")) or "none"
-        sections.append(_sec("A", "PROSPERO Registration Mapping（PROSPERO 注册对照）",
-                             f"Ready 就绪: {pros.get('ready', '—')} | Missing 缺失: {missing}\n\n"
-                             f"{pros.get('mapping_note', '')}"))
+        parts.append(_sub("A", "PROSPERO Registration Mapping（PROSPERO 注册对照）",
+                          f"Ready 就绪: {pros.get('ready', '—')} | Missing 缺失: {missing}\n\n"
+                          f"{pros.get('mapping_note', '')}"))
 
-    body = "\n".join(sections)
+    body = "\n".join(parts)
     body += ("\n\n---\n\n*Generated by meta-analysis skill — topic selection module. "
              "Sources: PRISMA 2020 (BMJ 2021;372:n71), AMSTAR-2 (BMJ 2017;358:j4008), "
              "Cochrane Handbook v6.x.*")
@@ -544,24 +710,21 @@ def _ratio_str(r):
     return "1/%d" % max(1, round(1.0 / r))
 
 
-def _gap_section(gap):
-    """Render the live real-gap evidence block for the Quick card.
+def _gap_evidence_body(gap):
+    """真实缺口证据（实时探针）正文，供 Full 报告 §8 与 Quick 卡复用。
 
     Grounded in `literature_probe.py` output (Cochrane hit_count / PubMed
     hit_count). The 'broad' topic comparison yields the narrow/broad ratio
     (e.g. 1/10 → 'real gap'). Degrades to 'unverified' when probe unavailable.
     """
     if not gap:
-        return ("\n**真实缺口证据（实时探针）**: 未提供 — Full 评估将运行实时去重探针 "
-                "(Cochrane / PubMed) 补充。")
+        return ("未提供 — Full 评估将运行实时去重探针 (Cochrane / PubMed) 补充。")
     if gap.get("verdict") == "unverified" or gap.get("probe_used") is False:
-        return ("\n**真实缺口证据（实时探针）**: ⚠️ 探针不可用（网络受限），缺口未验证；"
-                "Full 评估将重跑去重检索。")
+        return ("⚠️ 探针不可用（网络受限），缺口未验证；Full 评估将重跑去重检索。")
     narrow = gap.get("narrow", {}) or {}
     broad = gap.get("broad", {}) or {}
     ratio = gap.get("ratio_narrow_over_broad")
-    lines = ["\n## 真实缺口证据（实时探针） / Real-Gap Evidence (Live Probe)",
-             "- **Cochrane (CDSR)**: %s" % narrow.get("cochrane", "—"),
+    lines = ["- **Cochrane (CDSR)**: %s" % narrow.get("cochrane", "—"),
              "- **PubMed SR/MA（近 5 年 / last 5y）**: %s" % narrow.get("pubmed", "—")]
     if broad:
         bt = broad.get("topic", "宽泛方向")
@@ -577,6 +740,12 @@ def _gap_section(gap):
     if gap.get("summary"):
         lines.append("  - %s" % gap["summary"])
     return "\n".join(lines)
+
+
+def _gap_section(gap):
+    """Render the live real-gap evidence block for the Quick card."""
+    return ("\n## 真实缺口证据（实时探针） / Real-Gap Evidence (Live Probe)\n"
+            + _gap_evidence_body(gap))
 
 
 def build_quick_card(d):
@@ -643,6 +812,11 @@ def md_to_html(md):
       ③ 行内反引号渲染为 `<code>`（原实现把反引号原样吐出）；
       ④ 表格 header 用显式状态标志（原实现靠 `"<table>" in out[-1]` 字符串包含判断，
          单元格内容含 `<table>` 就会误判）。
+    2026-11-02 结构梳理：新增 h4 支持（#### → <h4>），供可选的子块标题使用；
+    须先于 h3/h2/h1 判定，避免前缀误配。
+    2026-11-02 修 blockquote 永不可达缺陷：结构标记须用未转义的 raw 行判断
+    （`>` 经 html.escape 变成 `&gt;`，原实现先转义再判 `> `，引用块全部退化为
+    `<p>&gt; …</p>`）；§7/§10 的重构提示依赖此修复。
     占位符仍以 `<p>RADAR_CHART_PLACEHOLDER</p>` 形式输出，保持与 build_html 的替换契约不变。
     """
     out = []
@@ -666,6 +840,9 @@ def md_to_html(md):
     for raw in md.splitlines():
         s = _html_escape(raw).rstrip()
         line = s.strip()
+        # 未转行的原始行，用于 `>` 这类会被 html.escape 改写的结构标记
+        # （`>` → `&gt;`，若只看转义后的 line 会永远匹配不到引用块）。
+        raw_line = raw.strip()
 
         if line.startswith("|"):
             _close_list()
@@ -688,7 +865,10 @@ def md_to_html(md):
         if not line:
             _close_list()
             continue
-        if line.startswith("### "):
+        if line.startswith("#### "):
+            _close_list()
+            out.append(f"<h4>{_inline_md(line[5:])}</h4>")
+        elif line.startswith("### "):
             _close_list()
             out.append(f"<h3>{_inline_md(line[4:])}</h3>")
         elif line.startswith("## "):
@@ -697,9 +877,9 @@ def md_to_html(md):
         elif line.startswith("# "):
             _close_list()
             out.append(f"<h1>{_inline_md(line[2:])}</h1>")
-        elif line.startswith("> "):
+        elif raw_line.startswith("> "):
             _close_list()
-            out.append(f"<blockquote>{_inline_md(line[2:])}</blockquote>")
+            out.append(f"<blockquote>{_inline_md(_html_escape(raw_line[2:]).strip())}</blockquote>")
         elif line.startswith("- ") or line.startswith("* "):
             if not in_list:
                 out.append("<ul>")
@@ -737,6 +917,7 @@ body {{ font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
 h1 {{ font-size: 1.5rem; border-bottom: 2px solid #4a7; padding-bottom: .4rem; }}
 h2 {{ font-size: 1.15rem; margin-top: 1.8rem; color: #164; }}
 h3 {{ font-size: 1.02rem; margin-top: 1.4rem; color: #2a7; }}
+h4 {{ font-size: .98rem; margin-top: 1.1rem; color: #456; }}
 table {{ border-collapse: collapse; width: 100%; margin: .6rem 0; }}
 th, td {{ border: 1px solid #ccc; padding: .35rem .55rem; font-size: .9rem; text-align: left; }}
 th {{ background: #eef7f2; }}
@@ -758,7 +939,8 @@ svg {{ display: block; margin: .8rem auto; }}
 # ---------------------------------------------------------------------------
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Topic-selection report generator (11 sections).")
+    ap = argparse.ArgumentParser(
+        description="Topic-selection report generator (3 parts / 15 sections + Appendix A).")
     ap.add_argument("input", help="input JSON file")
     ap.add_argument("output", help="output file (.md/.html) or '-' for stdout")
     ap.add_argument("--format", choices=["md", "html", "auto"], default="auto",

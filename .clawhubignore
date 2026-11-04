@@ -151,3 +151,13 @@ browser_tests.py
 ctqa.config.json
 # 检索缓存（运行时生成，不进发布包）
 adapters/.search_cache/
+
+# ── ct-update 周检自动补齐（2026-11-03） ──
+gap*.json
+topic_input.json
+topic_report.html
+
+# ── ct-update 周检自动补齐（2026-11-03） ──
+/gap.json
+/probe_*.json
+/probe_*.py

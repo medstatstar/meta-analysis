@@ -80,7 +80,7 @@ python scripts/topic_gate.py --topic "<topic>"
 | User signal | Path | Output |
 |---|---|---|
 | "5 分钟告诉我能不能做" / "quick feasibility" | **Quick Assessment** | 1-page decision card: rough 6-dim scores + verdict + **live real-gap evidence** (Cochrane/PubMed probe + broad-direction ratio) + top risks (≤30 min) |
-| "给我一份选题报告" / "PROSPERO 预审计" | **Full Assessment** | 5-stage workflow → 11-section report (`generate_topic_report.py`) |
+| "给我一份选题报告" / "PROSPERO 预审计" | **Full Assessment** | 5-stage workflow → 3-part / 15-section report (`generate_topic_report.py`) |
 | "被拒为重复了" | **Dedup re-review** | Increment re-review report (subset of Full: Stage 4 only + verdict) |
 
 > Quick Assessment must NOT give a final go/no-go — it is a screen.
@@ -189,13 +189,16 @@ See `dedup-search.md` and `compliance-precheck.md`.
 - **Absolute fallback** (ct-search unreachable) → run the in-skill Europe PMC probe `adapters/literature_probe.py` (`dedup_probe`) for the **Cochrane (CDSR)** and **PubMed/MEDLINE** layers — live, no other skill required.
 
 All three paths return real `hit_count` + top titles that directly feed the novelty
-dimension and the R7 ranking. PROSPERO and non-English DBs remain guided manual
-steps (no clean public API). Templates are only a fallback when the network is
-unavailable.
+dimension and the R7 ranking. PROSPERO is probed live in-skill
+(`adapters/prospero_probe.py`, registered-protocol layer); non-English DBs remain
+guided manual steps (no clean public API). Templates are only a fallback when the
+network is unavailable.
 - **Gate 4**: dedup evidence (live `hit_count` from the chosen probe) + compliance risk 🟢/🟡/🔴 recorded → Stage 5. If `any_error` (network down), mark dedup **"unverified"** and state so in the report.
 
 ### Stage 5 — Topic report generation
 Mode A (recommended): `python scripts/generate_topic_report.py input.json output.md|html`.
+> **对话输出与工作台账设定**（agent 摘要怎么写、工作台选题评估页怎么渲染）→ `topic_report_dialog.md`。
+> 摘要骨架恒为 Part 1（能不能过）+ Part 2（怎么改），Part 3 不主动出现。
 Mode B: fill `references/topic-report-template.md` by hand.
 If PROSPERO registration intended → include `prospero-mapping.md`.
 
@@ -244,21 +247,21 @@ Verdict mapping: `strongly_recommend | recommend | hold | not_recommended`
 (+ `veto:<dimension>` suffix when a veto fired — the report header names the
 firing dimension, e.g. `一票否决 (veto:novelty · 新颖性维度触发)`).
 
-### `candidate_landscape` field (optional → §4 Candidate Landscape 表 + 缺口条形图)
+### `candidate_landscape` field (optional → §5 Candidate Landscape 表 + 缺口条形图)
 
 **键名必须逐字为 `candidate_landscape`**（不是 `candidates`、`gap_candidates`）。
-`generate_topic_report.py` 只读这一个键：拼错时 §4 的「候选方向缺口全景」段落与条形图
+`generate_topic_report.py` 只读这一个键：拼错时 §5 的「候选方向缺口全景」段落与条形图
 会**静默渲染为空**，且脚本照常 `OK wrote …` 不报错 —— 2026-10-30 实测踩坑。
 `verdict` 取值 `real_gap | saturated | caution` 决定条形图配色与阈值判定（见上文
 「真实缺口判定阈值」）；`ratio` 为 `narrow_pubmed / broad_pubmed` 的浮点值，
 渲染时 <1 显示为 `1/N`、≥1 显示为 `Nx`。探测数据必须来自 `literature_probe.py`
 的 `strict_hit_count`，不得手填估计值。
 
-### `reconstruction` field (optional → §12 Novelty Reconstruction Pathway)
+### `reconstruction` field (optional → Part 2 / §6–§10 Reconstruction Pathway)
 
 **When verdict is `veto:*` or `hold` due to saturation (R7 fired), you MUST
-populate this field.** The report generator renders it as a dedicated
-section §12 "Novelty Reconstruction Pathway（新颖性重构路径）" — the
+populate this field.** The report generator renders it as Part 2
+"怎么改：重构路径（Reconstruction Pathway）" (§6–§10) — the
 reconstruction plan must not stay buried inside `next_actions`. All keys
 optional; values are str or list[str]:
 
@@ -270,11 +273,8 @@ optional; values are str or list[str]:
 - `analysis` — pooling/statistical considerations (definition harmonization,
   transformations, publication-linked searches, GRADE rules)
 - `score_impact` — expected per-dimension score change + new verdict, with
-  the precondition stated (e.g. "probe must confirm real_gap first")
-- `validation` — numbered steps to verify the gap (independent probe incl.
-  `literature_probe.py --layer cochrane` → manual triage of hits → PROSPERO
-  check → decision / fallback plan), since the pivoted direction is
-  `unverified` until probed
+  the precondition stated (e.g. "probe must confirm real_gap first"); the report
+  appends a one-line "re-probe the gap with this query" note to this section
 - `caveats` — methodological risks of the pivot and the fallback direction
 
 ## Traps to avoid (13, distilled from reference skill + Cochrane guidance)

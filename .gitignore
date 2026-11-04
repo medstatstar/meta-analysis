@@ -169,3 +169,8 @@ adapters/.search_cache/
 /probe_*.json
 /probe_*.py
 /gap.json
+
+# ── ct-update 周检自动补齐（2026-11-03） ──
+gap*.json
+topic_input.json
+topic_report.html

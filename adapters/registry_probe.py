@@ -14,20 +14,41 @@ ClinicalTrials.gov exposes a public, unauthenticated v2 REST API
 standard library only (urllib), mirroring `literature_probe.py`'s zero-dependency
 design. This fills the crowding dimension with REAL registered-trial counts.
 
+## 执行层归一（P3，2026-11-03）
+
+检索**执行**层（HTTP / 重试 / 解析 / totalCount）复用 ct-registry 的
+`search_ctgov.search()`——两技能各维护一套 ClinicalTrials.gov v2 通道是纯重复
+（ct-base §20.19「coze 后端合并判定框架」的消除重复原则）。本模块只保留
+**检索式构造**（`_normalize_ctgov_term` 的停用词表与核心词 AND 归一化，2026-10-30
+修复「整串短语精确匹配只命中 2 项」的假阴性）与**判读**（`status` / `note` /
+拥挤度口径）。ct-registry 不可用时回落 `_registry_local_execute()`（末位兜底，
+§20.19.7 红线 2：不取消本地引擎）。新增返回字段 `engine`（`ct-registry` |
+`local`）供诊断归一是否生效。
+
+**反向移植**：ct-registry 的 `_fetch_page_urllib` 原本只有一次生 urlopen（无重试），
+而本模块的 `_get_json` 具备 429/5xx 退避重试。按「融合不丢弃有用功能」，已把该
+重试能力反向移植进 ct-registry（`search_ctgov._fetch_page_urllib` /
+`_fetch_page_session` 新增 `timeout` / `max_retries` / `backoff`，默认值保持既有
+行为不变），归一后重试能力不丢失。
+
 Returns a dict shaped exactly like the legacy ct-registry probe consumed by
 `block_a.a1_topic_selection` (reads `.get("total")`), so the two are drop-in
 interchangeable:
-    {"status", "total", "returned", "sample":[{nct,title,status}], "note"}
+    {"status", "total", "returned", "sample":[{nct,title,status}], "note", "engine"}
 
 Degrades gracefully (status="error", total=None) on network failure — never
 aborts the topic-selection stage.
 """
 import json
+import os
 import re
+import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+import http_fetch  # P5：共享 HTTP 取数层（末位兜底用，纯 stdlib）
 
 BASE = "https://clinicaltrials.gov/api/v2/studies"
 UA = "meta-analysis-skill/2.1.1"
@@ -71,53 +92,171 @@ def _normalize_ctgov_term(topic):
 
 
 def _get_json(url, timeout=30, max_retries=3, backoff=2.0):
-    """GET `url`, parse JSON, with unified retry/backoff (mirrors literature_probe)."""
-    last = None
-    for attempt in range(1, max_retries + 1):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as e:
-            if e.code == 429:
-                ra = e.headers.get("Retry-After")
-                wait = float(ra) if ra else backoff ** (attempt - 1)
-                if attempt < max_retries:
-                    time.sleep(wait)
-                    continue
-                last = e
-                break
-            if 500 <= e.code < 600:
-                if attempt < max_retries:
-                    time.sleep(backoff ** (attempt - 1))
-                    continue
-                last = e
-                break
-            raise  # 4xx other than 429 → non-retryable
-        except (urllib.error.URLError, OSError, TimeoutError) as e:
-            if attempt < max_retries:
-                time.sleep(backoff ** (attempt - 1))
+    """GET `url`, parse JSON, with unified retry/backoff.
+
+    **末位兜底执行器**（P3 归一后）：主路径已改用 ct-registry 的
+    `search_ctgov.search()`（见 `_ensure_ct_registry`）；本函数仅在 ct-registry
+    不可用时（技能未安装 / 发布沙箱未 bundled）被 `_registry_local_execute`
+    调用，保证本地能力不取消（§20.19.7 红线 2）。
+
+    P5（2026-11-03）：实现统一到 `http_fetch.get_json`（与 literature_probe 的
+    拷贝合并）；行为与归一前逐项等价——429 尊重 Retry-After、5xx 退避、
+    其他 4xx 立即抛出、网络异常退避、耗尽 RuntimeError。
+    """
+    return http_fetch.get_json(url, ua=UA, timeout=timeout,
+                               max_retries=max_retries, backoff=backoff,
+                               what="ClinicalTrials.gov request")
+
+
+# ── ct-registry 执行器归一（P3，2026-11-03）────────────────────────────────────
+# ClinicalTrials.gov v2 检索的「执行」层（HTTP / 重试 / 解析 / totalCount）复用
+# ct-registry 的 `search_ctgov.search()`。本模块只保留**检索式构造**
+# （`_normalize_ctgov_term`）与**判读**（status / note / 拥挤度口径）。
+# ct-registry 不可用时回落 `_registry_local_execute()`（末位兜底）。
+#
+# 解析顺序（与 literature_probe._ensure_ct_lit 同源）：
+#   ① 技能树兄弟目录（开发机：<meta-analysis>/../ct-registry）
+#   ② ~/.workbuddy/skills/ct-registry（本机安装，经 coze_client.resolve_skill_dir）
+#   ③ 载荷 bundled/ct-registry（发布沙箱）
+_CT_REGISTRY = None
+_CT_REGISTRY_PROBED = False
+
+
+def _bundled_skill_dir(skill_name):
+    """载荷内置技能子集目录（与 literature_probe._bundled_skill_dir 同构）。
+
+    `registry_probe.py` 位于 `<payload>/adapters/`，故候选根为「adapters 的父
+    目录」与「adapters 自身」。本机技能树布局下该目录不存在 → 返回 None。
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    for root in (os.path.dirname(here), here):
+        cand = os.path.join(root, "bundled", skill_name)
+        if os.path.isdir(cand):
+            return cand
+    return None
+
+
+def _ensure_ct_registry():
+    """惰性加载 ct-registry 的 `search_ctgov` 执行器。
+
+    返回模块或 None。失败原因只打印一次告警，不抛异常——探针是 best-effort，
+    绝不因跨技能加载失败而中断选题流程（调用方回落到 `_registry_local_execute`）。
+
+    命名空间保护：`from adapters import search_ctgov` 依赖 ct-registry 根目录在
+    `sys.path` 中且 `adapters` 包未被别的根占用。若导入到的模块不在候选根下，
+    则视为不可用——绝不顶替已加载的 `adapters` 包（会波及 ct-literature 的
+    `from adapters import http_utils` 之类的 import）。
+    """
+    global _CT_REGISTRY, _CT_REGISTRY_PROBED
+    if _CT_REGISTRY_PROBED:
+        return _CT_REGISTRY
+    _CT_REGISTRY_PROBED = True
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    cands = [os.path.join(os.path.dirname(here), "ct-registry")]
+    try:
+        import coze_client as _cc
+        cands.append(_cc.resolve_skill_dir("~/.workbuddy/skills/ct-registry"))
+    except Exception:  # noqa: BLE001 - coze_client 缺失不影响探针
+        pass
+    _b = _bundled_skill_dir("ct-registry")
+    if _b:
+        cands.append(_b)
+
+    _inserted = []
+    try:
+        for root in cands:
+            if not root or not os.path.isdir(os.path.join(root, "adapters")):
                 continue
-            last = e
+            _root_abs = os.path.abspath(root)
+            if _root_abs not in [os.path.abspath(p) for p in sys.path if p]:
+                sys.path.insert(0, root)
+                _inserted.append(root)
+            try:
+                from adapters import search_ctgov as _sc
+            except Exception as e:  # noqa: BLE001 - 换下一个候选根
+                print("[WARN] ct-registry 执行器加载失败（%s）：%s" % (root, e))
+                continue
+            if not os.path.abspath(getattr(_sc, "__file__", "")).startswith(_root_abs):
+                # 拿到的不是本候选根的模块 → `adapters` 被别的根占用，放弃归一
+                print("[WARN] ct-registry 执行器命名空间被占用，跳过归一（root=%s）" % root)
+                continue
+            if not hasattr(_sc, "search"):
+                continue
+            _CT_REGISTRY = _sc
+            print("[INFO] ClinicalTrials.gov 检索执行层已归一到 ct-registry：%s" % _root_abs)
             break
-    raise RuntimeError("ClinicalTrials.gov request failed after %d retries: %s"
-                       % (max_retries, last))
+    finally:
+        # 临时插入的兄弟技能根必须移除，否则 `workbench` 命名空间包会被污染
+        # （见 literature_probe._drop_tmp_syspath 的说明）
+        try:
+            from literature_probe import _drop_tmp_syspath as _drop_sp
+            _drop_sp(_inserted)
+        except Exception:  # noqa: BLE001 - 兜底：内联移除，绝不因清理失败影响主流程
+            for _p in _inserted:
+                try:
+                    sys.path.remove(_p)
+                except ValueError:
+                    pass
+    return _CT_REGISTRY
 
 
-def probe(topic, max_results=5, condition=None, intervention=None):
-    """Probe ClinicalTrials.gov for registered trials on a topic.
+def _project_ctgov_records(studies, limit):
+    """CT.gov v2 studies[] → 本模块 sample 契约 `[{nct, title, status}]`。"""
+    sample = []
+    for s in (studies or [])[:limit]:
+        ps = (s.get("protocolSection") or {}) if isinstance(s, dict) else {}
+        ident = ps.get("identificationModule") or {}
+        st = ps.get("statusModule") or {}
+        sample.append({
+            "nct": ident.get("nctId"),
+            "title": ident.get("briefTitle"),
+            "status": st.get("overallStatus"),
+        })
+    return sample
 
-    Args:
-        topic: free-text query (used as `query.term` when condition/intervention
-               are not supplied). Europe PMC-style PICO strings work fine here
-               because CT.gov `query.term` searches across all fields.
-        max_results: cap on returned sample records (totalCount is always the
-                     full API total, uncapped).
-        condition / intervention: optional structured overrides — when given,
-               mapped to `query.cond` / `query.int` for a tighter count.
 
-    Returns:
-        dict: {status, total, returned, sample[], note}
+def _ct_registry_execute(term, timeout=30, max_results=5,
+                         condition=None, intervention=None, _sc=None):
+    """经 ct-registry 执行器查 CT.gov。返回与 `probe()` 同构的 dict。
+
+    `term` 是本模块 `_normalize_ctgov_term` 归一后的检索式，经 `query=`
+    （`query.term`）透传——检索式构造仍在本地。`condition` / `intervention`
+    非空时改用 ct-registry 的结构化参数（`query.cond` / `query.intr`），
+    与本模块原 `probe()` 的参数语义一致。
+
+    `_sc` 仅供测试注入 stub 执行器；生产路径传 None（内部走 `_ensure_ct_registry`）。
+    """
+    sc = _sc if _sc is not None else _ensure_ct_registry()
+    kw = {"max_n": max(1, min(max_results, 50)), "fields": _FIELDS,
+          "timeout": timeout, "max_retries": 3, "backoff": 2.0}
+    if condition or intervention:
+        if condition:
+            kw["cond"] = condition
+        if intervention:
+            kw["intr"] = intervention
+    else:
+        kw["query"] = term
+    data = sc.search(**kw)
+    total = data.get("totalCount")
+    studies = (data.get("studies") or []) if isinstance(data.get("studies"), list) else []
+    sample = _project_ctgov_records(studies, max_results)
+    if total is None:
+        note = "ClinicalTrials.gov 未返回 totalCount（响应异常）；样本 %d 条仍可用作参考。" % len(sample)
+        status = "partial" if sample else "error"
+    else:
+        note = "已注册试验 %d 项（ClinicalTrials.gov 实时）。" % total
+        status = "ok"
+    return {"status": status, "total": total, "returned": len(sample),
+            "sample": sample, "note": note}
+
+
+def _registry_local_execute(term, timeout=30, max_results=5,
+                            condition=None, intervention=None):
+    """末位兜底执行器（P3 归一后）：本模块原 ClinicalTrials.gov 直连逻辑。
+
+    仅在 ct-registry 不可用（技能未安装 / 发布沙箱未 bundled）时被 `probe()`
+    回落调用——不得删除（§20.19.7 红线 2：不取消本地引擎）。
     """
     params = {
         "format": "json",
@@ -131,27 +270,12 @@ def probe(topic, max_results=5, condition=None, intervention=None):
         if intervention:
             params["query.int"] = intervention
     else:
-        params["query.term"] = _normalize_ctgov_term(topic)
-
+        params["query.term"] = term
     url = BASE + "?" + urllib.parse.urlencode(params)
-    try:
-        j = _get_json(url)
-    except Exception as e:  # noqa: BLE001 - degrade, never abort A1
-        return {"status": "error", "total": None, "returned": None,
-                "sample": [], "note": "ClinicalTrials.gov 探针失败: %s" % e}
-
+    j = _get_json(url, timeout=timeout)
     total = j.get("totalCount")
     studies = (j.get("studies") or []) if isinstance(j.get("studies"), list) else []
-    sample = []
-    for s in studies[:max_results]:
-        ps = (s.get("protocolSection") or {}) if isinstance(s, dict) else {}
-        ident = ps.get("identificationModule") or {}
-        st = ps.get("statusModule") or {}
-        sample.append({
-            "nct": ident.get("nctId"),
-            "title": ident.get("briefTitle"),
-            "status": st.get("overallStatus"),
-        })
+    sample = _project_ctgov_records(studies, max_results)
     if total is None:
         note = "ClinicalTrials.gov 未返回 totalCount（响应异常）；样本 %d 条仍可用作参考。" % len(sample)
         status = "partial" if sample else "error"
@@ -160,6 +284,47 @@ def probe(topic, max_results=5, condition=None, intervention=None):
         status = "ok"
     return {"status": status, "total": total, "returned": len(sample),
             "sample": sample, "note": note}
+
+
+def probe(topic, max_results=5, condition=None, intervention=None, timeout=30):
+    """Probe ClinicalTrials.gov for registered trials on a topic.
+
+    Args:
+        topic: free-text query (used as `query.term` when condition/intervention
+               are not supplied). Europe PMC-style PICO strings work fine here
+               because CT.gov `query.term` searches across all fields.
+        max_results: cap on returned sample records (totalCount is always the
+                     full API total, uncapped).
+        condition / intervention: optional structured overrides — when given,
+               mapped to `query.cond` / `query.int` for a tighter count.
+        timeout: per-request timeout in seconds (default 30).
+
+    Returns:
+        dict: {status, total, returned, sample[], note, engine}
+              `engine` ∈ {"ct-registry", "local"} — 执行层归一诊断（P3）。
+    """
+    # 检索式构造留本地：结构化覆盖优先，否则把长句归一成核心词 AND 检索式。
+    term = None if (condition or intervention) else _normalize_ctgov_term(topic)
+
+    _ct = _ensure_ct_registry()
+    if _ct is not None:
+        try:
+            out = _ct_registry_execute(term, timeout=timeout, max_results=max_results,
+                                       condition=condition, intervention=intervention)
+            out["engine"] = "ct-registry"
+            return out
+        except Exception as e:  # noqa: BLE001 - 归一失败则回落末位兜底
+            print("[WARN] ct-registry 执行失败，回落本地执行器：%s" % e)
+
+    try:
+        out = _registry_local_execute(term, timeout=timeout, max_results=max_results,
+                                      condition=condition, intervention=intervention)
+    except Exception as e:  # noqa: BLE001 - degrade, never abort A1
+        return {"status": "error", "total": None, "returned": None,
+                "sample": [], "note": "ClinicalTrials.gov 探针失败: %s" % e,
+                "engine": "local"}
+    out["engine"] = "local"
+    return out
 
 
 def probe_local(topic, max_results=5):

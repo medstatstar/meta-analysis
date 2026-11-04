@@ -36,8 +36,44 @@ EPMC = 'https://www.ebi.ac.uk/europepmc/webservices/rest/search'
 UA = {'User-Agent': 'WorkBuddy-meta-analysis/1.0 (topic landscape probe)'}
 
 
-def epmc(query: str, page_size: int = 25, result_type: str = 'core'):
-    """查询 Europe PMC，返回 (hitCount, results)。"""
+def _ensure_ct_epmc():
+    """复用 literature_probe 的 ct-literature 加载器（P1 已建，含命名空间守护）。
+
+    不新写一份加载器——P1 的 `_ensure_ct_lit()` 已带 `__file__` 前缀校验与
+    bundled/ 回落，直接取 `<fetch_europepmc, fetch_pubmed>` 二元组的第 0 项。
+    """
+    try:
+        from literature_probe import _ensure_ct_lit
+        pair = _ensure_ct_lit()
+        return pair[0] if pair else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _project_epmc_native(w):
+    """ct-literature 的 work schema -> Europe PMC 原生 result 形状。
+
+    本模块展示层（`journal_of` / `show_hits` / `show_ids`）读的是 Europe PMC 原生
+    字段（`journalInfo.journal.title` / `pubYear` / `abstractText`），归一后需投影
+    回该形状，避免改动 CLI 展示契约。
+    """
+    return {
+        "pmid": w.get("pmid"),
+        "doi": w.get("doi"),
+        "title": w.get("title"),
+        "pubYear": w.get("year"),
+        "abstractText": w.get("abstract_snippet") or "",
+        "journalInfo": {"journal": {"title": w.get("publication")
+                                    or w.get("journal_iso") or ""}},
+    }
+
+
+def _epmc_local(query: str, page_size: int, result_type: str):
+    """末位兜底执行器（P2 归一后）：本模块原 Europe PMC 直连逻辑。
+
+    仅在 ct-literature 不可用（技能未安装 / 发布沙箱未 bundled）时被 `epmc()`
+    回落调用——不得删除（§20.19.7 红线 2：不取消本地引擎）。
+    """
     url = EPMC + '?' + urllib.parse.urlencode({
         'query': query, 'format': 'json',
         'pageSize': page_size, 'resultType': result_type,
@@ -46,6 +82,25 @@ def epmc(query: str, page_size: int = 25, result_type: str = 'core'):
     with urllib.request.urlopen(req, timeout=90) as fh:
         r = json.load(fh)
     return r.get('hitCount'), r.get('resultList', {}).get('result', [])
+
+
+def epmc(query: str, page_size: int = 25, result_type: str = 'core'):
+    """查询 Europe PMC，返回 (hitCount, results)。
+
+    P2 归一（2026-11-03）：执行层复用 ct-literature 的 `fetch_europepmc`
+    （经 `raw_query` 传入本模块构造的检索式，跳过其内部子句拼接）；不可用时
+    回落 `_epmc_local`（末位兜底）。检索式构造（`PRESETS` / 候选词）仍在本地。
+    """
+    _ct = _ensure_ct_epmc()
+    if _ct is not None:
+        try:
+            payload = _ct.fetch(None, run=True, max_results=page_size, raw_query=query)
+            if payload:
+                works = [_project_epmc_native(w) for w in (payload.get("works") or [])]
+                return payload.get("hit_count"), works
+        except Exception as e:  # noqa: BLE001
+            print("[WARN] ct-literature Europe PMC 执行失败，回落本地执行器：%s" % e)
+    return _epmc_local(query, page_size, result_type)
 
 
 def journal_of(x: dict) -> str:
