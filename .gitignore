@@ -174,3 +174,11 @@ adapters/.search_cache/
 gap*.json
 topic_input.json
 topic_report.html
+
+# ── 发布前核查 P1-1 补齐（2026-11-11）：备份 / 临时产物不得入发布包 ──
+# git add -A 曾会把 adapters/llm_loader.py.bak_g1_20261105 这类备份带进干净包；
+# 无斜杠的 probe_* 规则补齐 F20（原 /probe_* 为根锚定，spec_lint 按相对路径集合匹配不到）。
+*.bak_*
+probe_*.json
+probe_*.py
+.pytest_cache_acl_broken/

@@ -121,7 +121,7 @@
 | 内容 | 确定性 | 说明 |
 |---|---|---|
 | 六维评分（临床除外）、裁决、R1–R7、去重/缺口（当前方向）、合规预检、未覆盖项 | ✅ 无 LLM | `topic_assess` + 探针 |
-| 临床价值维度 | ⚙️ 后台大模型（非 Coze） | 本地默认中值并标 `needs_human`；`_llm_clinical_fallback` 走 topic_translate 端点梯队（本地 models.json 快源优先，云端 LongCat-2.0）覆盖，失败回退中值。**缓存 key 只按 topic**（2026-11-03 性能修复）：PICOS 微调复用缓存秒回，不再每次确认 PICOS 都重调 LLM（原 key 含 PICOS 导致 ~90s 阻塞）；返回 `cache_hit` 供前端区分秒回/新评估 |
+| 临床价值维度 | ⚙️ 后台大模型（非 Coze） | 本地默认中值并标 `needs_human`；`_llm_clinical_fallback` 走 topic_translate 端点梯队（本地 models.json 快源优先，云端模型由 configtbl 动态指定、快照 LongCat-2.5）覆盖，失败回退中值。**缓存 key 只按 topic**（2026-11-03 性能修复）：PICOS 微调复用缓存秒回，不再每次确认 PICOS 都重调 LLM（原 key 含 PICOS 导致 ~90s 阻塞）；返回 `cache_hit` 供前端区分秒回/新评估 |
 | **Part 2 重构路径（§6–⑩）** | ❌ 必 Coze | `topic_assess` 不产出；由完整版技能的 LLM 合成。**工作台只在 D 区给占位 + 引导安装完整版技能，不在页面内生成** |
 | 选题策展建议（curation） | ❌ 必 Coze | 现状已接（a1 的 Coze 临床判断已含 curation） |
 | 候选方向缺口全景（§5 / `candidate_landscape`） | ❌ 必 Coze | 完整 `topic_assessment` 契约产出（大模型提候选方向 + 窄/宽对比比）；a1 流不返回，**与 Part 2 合并进 D 区占位 + 引导** |

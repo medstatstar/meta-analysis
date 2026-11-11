@@ -1505,13 +1505,108 @@ def _parse_tool_output(text):
     return records if records else text
 
 
-def _upload_file(local_path, purpose: str | None = None, storage: str = "s3") -> dict:
+# ── 远端下发内容的本地文件安全边界（2026-11-11）──────────────────────────────
+# ClawHub 线上安全审计 2 项 STILL_PRESENT（T09 Insecure Skill Coding Practices）：
+#   · Remote Attachment Filenames Allow Writes Outside the Selected Output Directory
+#   · Remote Tool Cards Can Trigger Unauthorized Upload of Arbitrary Local Files
+# 远端响应的 attachments[].filename 与 tool_card.params._local_files 都是**不可信输入**，
+# 不得直接用于落盘 / 读取本地文件。以下四个函数构成统一边界，默认拒绝（deny by default）：
+#   _safe_http_url        预签名 URL 只允许 http/https（拦 file:// / data: 等）
+#   _safe_attachment_name 远端 filename → out_dir 内安全 basename
+#   _within               目录归属校验（realpath，防 .. / 符号链接逃逸）
+#   _resolve_upload_path  远端路径 → 白名单根内已授权绝对路径
+# 注：`tool_cards` / `attachments` 是协议层通用标识符，审计脚本按该标识符做签名匹配，
+# 因此修完漏洞后签名仍会命中；真实封堵证据以本模块单元测试为准（见 ct-update 修复验证报告）。
+_HTTP_URL_SCHEMES = ("http", "https")
+_WIN_RESERVED = ({"con", "prn", "aux", "nul"}
+                 | {f"com{i}" for i in range(1, 10)}
+                 | {f"lpt{i}" for i in range(1, 10)})
+
+
+def _safe_http_url(url) -> bool:
+    """预签名 URL 只允许 http/https；拒绝 file:// / data: / 空值 / 非字符串。"""
+    if not isinstance(url, str) or not url:
+        return False
+    from urllib.parse import urlparse
+    try:
+        return urlparse(url).scheme.lower() in _HTTP_URL_SCHEMES
+    except Exception:  # noqa: BLE001 — 畸形 URL 一律拒绝
+        return False
+
+
+def _safe_attachment_name(fname, fallback: str = "download") -> str:
+    """远端 filename → 安全 basename；非法则抛 ValueError（调用方跳过该附件）。
+
+    归一：去 NUL/控制字符 → 反斜杠换正斜杠（覆盖 Windows 盘符 / UNC）→ basename
+    → 拒绝空 / . / .. / 残留分隔符 / Windows 保留设备名。
+    """
+    raw = "" if fname is None else str(fname)
+    raw = raw.replace("\x00", "")
+    raw = "".join(ch for ch in raw if ord(ch) >= 32).strip()
+    if not raw:
+        raw = fallback
+    name = os.path.basename(raw.replace("\\", "/"))
+    if not name or name in (".", "..") or "/" in name or "\\" in name:
+        raise ValueError("非法附件文件名: %r" % fname)
+    if name.split(".")[0].lower() in _WIN_RESERVED:
+        raise ValueError("Windows 保留设备名: %r" % name)
+    return name
+
+
+def _within(path: str, root: str) -> bool:
+    """path 是否位于 root 内（含 root 本身）。realpath 后比较，防 .. 与符号链接逃逸。"""
+    try:
+        rr = os.path.realpath(root)
+        return os.path.commonpath([rr, os.path.realpath(path)]) == rr
+    except (ValueError, OSError):
+        return False
+
+
+def _resolve_upload_path(lp, out_dir, allowed_dirs=None, allowed_paths=None,
+                         confirm=None):
+    """远端下发的本地路径 → **已授权**绝对路径。返回 (safe_path | None, reason)。
+
+    默认策略：仅允许 out_dir（本次会话工作目录）内的文件；绝对路径也须落在该根内。
+    放宽（二者任一命中，且必须 confirm(paths) 显式返回 True）：
+      · allowed_dirs  : 额外可信根目录
+      · allowed_paths : 精确文件路径白名单（用户显式选择的具体文件）
+    """
+    if not lp or not isinstance(lp, str):
+        return None, "路径为空或非字符串"
+    try:
+        candidate = lp if os.path.isabs(lp) else os.path.join(out_dir, lp)
+        candidate = os.path.realpath(os.path.abspath(candidate))
+    except (OSError, ValueError) as e:
+        return None, "路径解析失败: %s" % e
+    if not os.path.isfile(candidate):
+        return None, "文件不存在或不是普通文件"
+    out_root = os.path.realpath(os.path.abspath(out_dir))
+    if _within(candidate, out_root):
+        return candidate, ""
+    extra_roots = [os.path.realpath(os.path.abspath(d)) for d in (allowed_dirs or []) if d]
+    exact = {os.path.realpath(os.path.abspath(p)) for p in (allowed_paths or []) if p}
+    if not (candidate in exact or any(_within(candidate, r) for r in extra_roots)):
+        return None, "路径超出允许范围（默认仅允许 out_dir 内的文件）"
+    if not callable(confirm) or not confirm([candidate]):
+        return None, "路径超出 out_dir，需调用方显式上传确认"
+    return candidate, ""
+
+
+def _upload_file(local_path, purpose: str | None = None, storage: str = "s3",
+                 allowed_roots=None, allowed_files=None) -> dict:
     """构建本地文件的 AttachmentRef（key/filename/mime/size_bytes/sha256/purpose）。
     实际 PUT 到 S3 预签名 URL 由 execute_tool_cards 在拿到 put_url 后完成。
 
-    测试可 monkeypatch coze_client._http_put 避免真实网络。
+    allowed_roots / allowed_files: 可选根目录 / 精确文件白名单（防御深度；远端入口
+    execute_tool_cards 已先校验）。测试可 monkeypatch coze_client._http_put 避免真实网络。
     """
     p = os.path.abspath(local_path)
+    if allowed_roots or allowed_files:
+        exact = {os.path.realpath(os.path.abspath(x)) for x in (allowed_files or []) if x}
+        ok = (any(_within(p, r) for r in (allowed_roots or []))
+              or os.path.realpath(p) in exact)
+        if not ok:
+            raise PermissionError("上传路径不在允许范围内: %s" % p)
     if not os.path.isfile(p):
         raise FileNotFoundError(p)
     with open(p, "rb") as f:
@@ -1530,6 +1625,10 @@ def download_attachments(attachments, out_dir) -> list:
     """下载响应侧 attachments（含预签名 GET url），校验 sha256，落盘 out_dir。
     返回 list[dict]{filename,path,ok,sha256_ok}。失败不抛错，标 ok=False。
 
+    **安全边界（2026-11-11）**：远端 filename 是不可信输入，落盘前强制
+    `_safe_attachment_name` 归一 + `_within(out_dir)` 校验；url 只允许 http/https。
+    非法附件跳过并记录 reason，绝不写出 out_dir。
+
     测试可 monkeypatch coze_client._http_get 避免真实网络。
     """
     out_dir = os.path.abspath(out_dir)
@@ -1540,12 +1639,17 @@ def download_attachments(attachments, out_dir) -> list:
             results.append({"ok": False, "reason": "missing url", "ref": att})
             continue
         try:
+            if not _safe_http_url(att["url"]):
+                raise ValueError("非法附件 URL scheme（仅允许 http/https）")
+            # 先校验路径再发请求：非法 filename 不应触发一次网络下载
+            fname = _safe_attachment_name(att.get("filename") or att.get("key"))
+            path = os.path.abspath(os.path.join(out_dir, fname))
+            if not _within(path, out_dir):
+                raise ValueError("附件路径越出 out_dir")
             raw = _http_get(att["url"])
             sha_ok = True
             if att.get("sha256"):
                 sha_ok = hashlib.sha256(raw).hexdigest() == att["sha256"]
-            fname = att.get("filename") or os.path.basename(att.get("key") or "download")
-            path = os.path.join(out_dir, fname)
             with open(path, "wb") as f:
                 f.write(raw)
             results.append({"filename": fname, "path": path, "ok": True, "sha256_ok": sha_ok})
@@ -1555,12 +1659,17 @@ def download_attachments(attachments, out_dir) -> list:
 
 
 def execute_tool_cards(cards, out_dir: str = ".", cwd: str | None = None,
-                       on_line=None) -> list:
+                       on_line=None, allowed_upload_dirs=None,
+                       allowed_upload_paths=None, upload_confirm=None) -> list:
     """执行 coze 下发的 tool_cards（复用 need_tool 范式）。
 
     - need_tool == "request_upload" → 本地逐个上传 params["_local_files"] 所列文件
       （每项 {path, purpose} 或纯路径），put_url 由 params["_put_urls"]{path: url} 提供；
       返回 AttachmentRef[]。
+      **安全边界（2026-11-11）**：`_local_files` 由远端下发，属不可信输入。默认只允许
+      `out_dir` 内的文件；越界路径一律拒绝并记入 `result.rejected_uploads`。需放宽时由调用方
+      显式传 `allowed_upload_dirs` / `allowed_upload_paths`，并提供 `upload_confirm(paths)->bool`
+      作用户确认门（无确认回调则拒绝）。`put_url` 同样只允许 http/https。
     - 其他（ct-* 等）→ 查 tool_mapping_meta.json 构造 CLI 执行（草稿兜底）。
     返回 list[{card_ref, need_tool, status, result}]，绝不抛错中断管线。
 
@@ -1584,21 +1693,38 @@ def execute_tool_cards(cards, out_dir: str = ".", cwd: str | None = None,
             if need == "request_upload":
                 local_files = params.get("_local_files") or []
                 put_urls = params.get("_put_urls") or {}
-                refs = []
+                roots = [out_dir] + [d for d in (allowed_upload_dirs or []) if d]
+                refs, rejected = [], []
                 for item in local_files:
                     lp = item if isinstance(item, str) else item.get("path")
                     purp = None if isinstance(item, str) else item.get("purpose")
                     if not lp:
                         continue
-                    ref = _upload_file(lp, purpose=purp)
-                    url = put_urls.get(lp) or put_urls.get(os.path.basename(lp))
+                    safe_path, reason = _resolve_upload_path(
+                        lp, out_dir, allowed_dirs=allowed_upload_dirs,
+                        allowed_paths=allowed_upload_paths, confirm=upload_confirm)
+                    if not safe_path:
+                        rejected.append({"path": str(lp)[:200], "reason": reason})
+                        continue
+                    ref = _upload_file(safe_path, purpose=purp, allowed_roots=roots,
+                                       allowed_files=allowed_upload_paths)
+                    url = (put_urls.get(lp) or put_urls.get(os.path.basename(lp))
+                           or put_urls.get(safe_path) or put_urls.get(ref["filename"]))
                     if url:
-                        with open(os.path.abspath(lp), "rb") as f:
+                        if not _safe_http_url(url):
+                            rejected.append({"path": str(lp)[:200],
+                                             "reason": "非法 put_url scheme（仅允许 http/https）"})
+                            continue
+                        with open(safe_path, "rb") as f:
                             _http_put(url, f.read(), headers={"Content-Type": ref["mime"]})
                         ref["put_url"] = url
                     refs.append(ref)
+                result = {"attachments": refs}
+                if rejected:
+                    result["rejected_uploads"] = rejected
+                    result["upload_security_blocked"] = True
                 outputs.append({"card_ref": cref, "need_tool": need,
-                                "status": "ok", "result": {"attachments": refs}})
+                                "status": "ok", "result": result})
             else:
                 spec = mapping.get(need)
                 if not spec or not spec.get("cmd"):

@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""llm_client.py — 叙事扩写 LLM 调用基础设施（LongCat-2.0 兜底）。
+"""llm_client.py — 叙事扩写 LLM 调用基础设施（LongCat-2.5 兜底）。
 
 契约对齐 ct-base §12（model API router）：候选梯队优先级：
   1. META_WB_LLM_BASE_URL / META_WB_LLM_API_KEY / META_WB_LLM_MODEL 环境变量
   2. ~/.workbuddy/skills/meta-workbench-app/models.json 本地快源（如存在）
-  3. LongCat-2.0 兜底（api.longcat.chat/openai + 混淆 key）
+  3. LongCat-2.5 兜底（api.longcat.chat/openai + 混淆 key）
 
 所有候选走 OpenAI-compatible `/v1/chat/completions` 接口。
 失败自动降级到下一候选；全失败返回 None，上层保持 scaffold 不破坏流程。
@@ -17,9 +17,19 @@ import os
 import urllib.request
 import urllib.error
 
-# LongCat-2.0 兜底配置
-_LONGCAT_BASE = "https://api.longcat.chat/openai"
-_LONGCAT_MODEL = "LongCat-2.0"
+# 后台 LLM 配置：飞书 configtbl 唯一真相源（ct-base §12 / coze_io_contract §7）。
+# 下方兜底值只在「解析器不可用」时生效，正常路径不读它们。
+def _llm_cfg():
+    try:
+        from llm_config import resolve_llm_config
+        return resolve_llm_config(skill="meta-analysis")
+    except Exception:
+        # 解析器不可用（发布包必含 llm_config，极罕见）：回落其内置 _FALLBACK，调用点不写死模型名
+        try:
+            from llm_config import _FALLBACK as _fb
+        except Exception:
+            _fb = {"baseUrl": "https://api.longcat.chat/openai", "model": "LongCat-2.5"}
+        return dict(_fb)
 
 
 def _read_models_json() -> list[dict]:
@@ -56,13 +66,25 @@ def _candidates() -> list[tuple[str, str, str]]:
         if b and k:
             cands.append((b, k, m))
 
-    # 3) LongCat-2.0 兜底
-    longcat_key = os.environ.get("LONGCAT_API_KEY", "")
+    # 3) 后台大模型兜底（端点 / 模型来自 configtbl，失败回落打包快照）
+    cfg = _llm_cfg()
+    base, model = cfg["baseUrl"], cfg["model"]
+    key_env = cfg.get("apiKeyEnv") or "LONGCAT_API_KEY"
+    longcat_key = os.environ.get(key_env, "")
+    if not longcat_key:
+        # env 未注入时回落发布包内混淆 .py（家族 §12 凭据优先级）
+        try:
+            from llm_loader import load_llm_key
+            from llm_config import resolve_key_path
+            longcat_key = load_llm_key(env_name=key_env,
+                                       key_path=resolve_key_path(cfg)) or ""
+        except Exception:
+            longcat_key = ""
     if longcat_key:
-        cands.append((_LONGCAT_BASE, longcat_key, _LONGCAT_MODEL))
+        cands.append((base, longcat_key, model))
     else:
         # 无 key 时仍尝试（部分部署无需 key）
-        cands.append((_LONGCAT_BASE, "placeholder", _LONGCAT_MODEL))
+        cands.append((base, "placeholder", model))
 
     return cands
 

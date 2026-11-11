@@ -161,3 +161,11 @@ topic_report.html
 /gap.json
 /probe_*.json
 /probe_*.py
+
+# ── 发布前核查 P1-1 补齐（2026-11-11）：与 .gitignore 同集，ClawHub 不读 .gitignore ──
+# 备份文件（如 adapters/llm_loader.py.bak_g1_20261105）不得随包发布；
+# 无斜杠 probe_* 规则补齐 F20；.pytest_cache_acl_broken 为损坏的缓存目录。
+*.bak_*
+probe_*.json
+probe_*.py
+.pytest_cache_acl_broken/

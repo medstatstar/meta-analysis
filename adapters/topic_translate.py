@@ -37,17 +37,42 @@ import urllib.request
 # 三者均能给出完全一致的高质量英文检索式；deepseek-v4-flash 最快（~1.3s）。
 # 注意：部分模型是 reasoning 模型，max_tokens 太小会把预算耗在思考上导致
 # content 为空 —— 故 _MAX_TOKENS 必须留足（见下）。
-# ⚠️ 发布为应用时（云端 sandbox 无 models.json）改走 ct-base §12 的 LongCat-2.0 兜底
+# ⚠️ 发布为应用时（云端 sandbox 无 models.json）改走 ct-base §12 的 LongCat-2.5 兜底
 #    （见 _longcat_candidate），家族统一收敛到该模型 + 共享混淆 key。
-_CANDIDATE_IDS = ("deepseek-v4-flash", "qwen3.8-max", "LongCat-2.0")
+def _candidate_ids():
+    """本地 models.json 快源候选：家族模型 id 从动态配置取，升级后不会漏匹配。"""
+    try:
+        from llm_config import resolve_llm_config
+        m = resolve_llm_config(skill="meta-analysis")["model"]
+    except Exception:
+        # 解析器不可用（发布包必含 llm_config，极罕见）：回落其内置 _FALLBACK，调用点不写死模型名
+        try:
+            from llm_config import _FALLBACK as _fb
+        except Exception:
+            _fb = {"model": "LongCat-2.5"}
+        m = _fb["model"]
+    return ("deepseek-v4-flash", "qwen3.8-max", m)
 _MAX_TOKENS = 512          # 不是 80：reasoning 模型会先吃掉预算，80 会返回空串
 _TIMEOUT = 25
 _MAX_INPUT = 600           # 超长主题不翻（保护 token / 属异常输入）
 
-# ct-base §12：发布后应用后台大模型统一 LongCat-2.0 的固定端点（OpenAI 兼容）。
+# ct-base §12：发布后应用后台大模型统一端点（OpenAI 兼容）；模型名不写死，真源见 llm_config._FALLBACK。
 # apiKeyEnv / apiKeyFile 契约见 ct-base/workbench/workbench.config.schema.json backend.llm。
-_LC_BASE = "https://api.longcat.chat/openai"
-_LC_MODEL = "LongCat-2.0"
+_LC_BASE = "https://api.longcat.chat/openai"   # 仅解析器不可用时的最后防线
+
+
+def _lc_cfg():
+    """后台 LLM 配置：configtbl 唯一真相源，失败回落打包快照（ct-base §12）。"""
+    try:
+        from llm_config import resolve_llm_config
+        return resolve_llm_config(skill="meta-analysis")
+    except Exception:
+        # 解析器不可用（发布包必含 llm_config，极罕见）：回落其内置 _FALLBACK，调用点不写死模型名
+        try:
+            from llm_config import _FALLBACK as _fb
+        except Exception:
+            _fb = {"baseUrl": _LC_BASE, "model": "LongCat-2.5"}
+        return dict(_fb)
 _LC_KEY_ENV = "LONGCAT_API_KEY"
 # config/llm_key.py 相对本文件（adapters/topic_translate.py）的位置。
 _LC_KEY_FILE = os.path.join(
@@ -56,21 +81,27 @@ _LC_MEM = {"tried": False, "value": ""}   # 进程内缓存解码结果（含失
 
 
 def _longcat_candidate():
-    """返回 LongCat-2.0 的 (base, key, model) 或 None。
+    """返回 LongCat-2.5 的 (base, key, model) 或 None。
 
     key 经 ct-base load_llm_key()：环境变量 LONGCAT_API_KEY 优先（生产注入），
     否则读混淆 config/llm_key.py（随载荷走）。解码一次即缓存，失败不反复重试。
     """
     if _LC_MEM["tried"]:
-        return (_LC_BASE.rstrip("/") + "/chat/completions", _LC_MEM["value"], _LC_MODEL) \
+        c = _lc_cfg()
+        return (c["baseUrl"].rstrip("/") + "/chat/completions", _LC_MEM["value"], c["model"]) \
             if _LC_MEM["value"] else None
     _LC_MEM["tried"] = True
     try:
         from llm_loader import load_llm_key      # 与 topic_translate 同目录（adapters/）
-        _LC_MEM["value"] = load_llm_key(env_name=_LC_KEY_ENV, key_path=_LC_KEY_FILE) or ""
+        from llm_config import resolve_key_path
+        c = _lc_cfg()
+        _LC_MEM["value"] = load_llm_key(
+            env_name=c.get("apiKeyEnv") or _LC_KEY_ENV,
+            key_path=resolve_key_path(c) or _LC_KEY_FILE) or ""
     except Exception:  # noqa: BLE001 - 无 key → 不产出该候选，交由其它候选/降级
         _LC_MEM["value"] = ""
-    return (_LC_BASE.rstrip("/") + "/chat/completions", _LC_MEM["value"], _LC_MODEL) \
+    c = _lc_cfg()
+    return (c["baseUrl"].rstrip("/") + "/chat/completions", _LC_MEM["value"], c["model"]) \
         if _LC_MEM["value"] else None
 
 _SYS = ("You are a medical librarian. Translate the given Chinese research topic "
@@ -168,14 +199,14 @@ def _candidates():
         ep = _endpoint_of(m)
         if ep:
             by_id[m.get("id") or m.get("name")] = ep
-    for mid in _CANDIDATE_IDS:
+    for mid in _candidate_ids():
         if mid in by_id:
             out.append(by_id.pop(mid))
     for mid, ep in by_id.items():
         out.append(ep)
-    # 3) ct-base §12：LongCat-2.0 兜底候选 —— 排在最后，本地（models.json 命中更快源）
+    # 3) ct-base §12：LongCat-2.5 兜底候选 —— 排在最后，本地（models.json 命中更快源）
     #    行为不变；但发布为应用后 sandbox 无 models.json，models.json 那两路都空，
-    #    只剩这一个 → 后台翻译自动收敛到 LongCat-2.0（家族统一约定）。
+    #    只剩这一个 → 后台翻译自动收敛到 LongCat-2.5（家族统一约定）。
     _lc = _longcat_candidate()
     if _lc:
         out.append(_lc)

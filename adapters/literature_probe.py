@@ -57,6 +57,9 @@ import urllib.parse
 import urllib.request
 
 import http_fetch  # P5：共享 HTTP 取数层（末位兜底用，纯 stdlib）
+import copy          # 缓存命中时深拷贝，避免回传对象被调用方 mutate 污染缓存
+import threading     # 缓存表锁
+from concurrent.futures import ThreadPoolExecutor  # 2026-11-06 止血②：子探针并发
 
 BASE = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
 UA = "meta-analysis-skill/2.1.1"
@@ -320,7 +323,7 @@ def _has_cjk(text):
     return bool(re.search(r"[\u3400-\u9fff\uf900-\ufaff\uff00-\uffef\u3040-\u30ff]", text))
 
 
-def _get_json(url, timeout=30, max_retries=3, backoff=2.0):
+def _get_json(url, timeout=8, max_retries=1, backoff=1.0):
     """GET `url`, parse JSON, with unified retry/backoff.
 
     **末位兜底执行器**（P1 归一后）：主路径已改用 ct-literature 的
@@ -529,7 +532,7 @@ NCBI_BASE = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 NCBI_UA = "meta-analysis-skill/2.1.1"
 
 
-def _ncbi_get_json(url, timeout=30, max_retries=3, backoff=1.5):
+def _ncbi_get_json(url, timeout=10, max_retries=1, backoff=1.0):
     """GET NCBI E-utilities JSON（带重试）。
 
     **末位兜底执行器**（P1 归一后）：主路径已改用 ct-literature 的
@@ -875,6 +878,47 @@ def _epmc_local_execute(q, strict_q, max_results):
     return hit_count, strict_hit, collected[:max_results], None, strict_error
 
 
+# ── 探针结果缓存（2026-11-06 选题速览 504 止血③）─────────────────────────────
+# 按「已解析英文检索词 + 年份 + PICOS + max_results」命中，避免「重新评估」重复打外网。
+# 缓存的是 dedup_probe / rct_probe 的**网络结果**（真实命中数 + 前几篇题录），
+# 本地启发式 a1_topic_selection 不在缓存内 —— 每次仍本地重算，保证评分随 PICOS 变化。
+_PROBE_CACHE = {}
+_PROBE_CACHE_TTL = 6 * 3600          # 6 小时
+_PROBE_CACHE_LOCK = threading.Lock()
+
+
+def _probe_cache_get(key):
+    with _PROBE_CACHE_LOCK:
+        v = _PROBE_CACHE.get(key)
+        if v is None:
+            return None
+        if v[0] > time.time():
+            return v[1]
+        _PROBE_CACHE.pop(key, None)
+    return None
+
+
+def _probe_cache_put(key, value, ttl=_PROBE_CACHE_TTL):
+    with _PROBE_CACHE_LOCK:
+        _PROBE_CACHE[key] = (time.time() + ttl, value)
+        # 简单裁剪：超 200 项时清掉已过期项，避免常驻内存膨胀
+        if len(_PROBE_CACHE) > 200:
+            _now = time.time()
+            for _k in [k for k, (e, _) in _PROBE_CACHE.items() if e <= _now]:
+                _PROBE_CACHE.pop(_k, None)
+
+
+def _dedup_cache_key(topic_en, year_from, year_to, max_results,
+                     cochrane_window_years, picos):
+    _picos = frozenset((k, str(v)) for k, v in (picos or {}).items() if v)
+    return ("dedup", (topic_en or "").strip().lower(), year_from, year_to,
+            max_results, cochrane_window_years, _picos)
+
+
+def _rct_cache_key(q_topic, year_from, year_to, max_results):
+    return ("rct", (q_topic or "").strip().lower(), year_from, year_to, max_results)
+
+
 def dedup_probe(topic, year_from=None, year_to=None, max_results=8,
                 cochrane_window_years=0, topic_en=None, picos=None):
     """Run the self-contained two-layer dedup probe (Cochrane + PubMed SR/MA).
@@ -974,22 +1018,42 @@ def dedup_probe(topic, year_from=None, year_to=None, max_results=8,
             },
         }
 
-    cochrane = probe(topic, layer="cochrane", year_from=c_year_from,
+    # 2026-11-06 止血③：按「已解析英文 + 年份 + PICOS」命中缓存，重新评估不再打外网
+    _ck = _dedup_cache_key(topic_en, year_from, year_to, max_results,
+                           cochrane_window_years, picos)
+    _cached = _probe_cache_get(_ck)
+    if _cached is not None:
+        return copy.deepcopy(_cached)
+
+    # 2026-11-06 止血②：四个子探针并发而非串行，墙钟缩到一批的最慢者而非累加。
+    # NCBI 两路合并到一个线程内串行（无 key 限流 3 req/s），再与 Europe PMC 两路并发。
+    def _run_cochrane():
+        return probe(topic, layer="cochrane", year_from=c_year_from,
                      year_to=year_to, max_results=max_results, topic_en=topic_en,
                      picos=picos)
-    pubmed = probe(topic, layer="pubmed", review_type="systematic-review",
-                   year_from=year_from, year_to=year_to, max_results=max_results,
-                   topic_en=topic_en, picos=picos)
+    def _run_pubmed():
+        return probe(topic, layer="pubmed", review_type="systematic-review",
+                     year_from=year_from, year_to=year_to, max_results=max_results,
+                     topic_en=topic_en, picos=picos)
+    def _run_ncbi_pair():
+        # NCBI 两路串行（无 key 限流 3 req/s），但整体与 Europe PMC 两路并发
+        _nc = _ncbi_probe(topic, "cochrane", c_year_from, year_to,
+                          max_results, topic_en, picos)
+        time.sleep(0.4)   # NCBI 无 key 限流 3 req/s
+        _np = _ncbi_probe(topic, "pubmed", year_from, year_to,
+                          max_results, topic_en, picos)
+        return _nc, _np
 
-    # 2026-11-03：NCBI E-utilities 并列对照源（用户拍板「双源并列」）。
-    # Europe PMC 持续 503 时，结果区仍能给出 PubMed / Cochrane 的真实命中数；
-    # 正常时两源并列展示，用户可自行判断口径差异。故障优雅降级（error 置位，
-    # 不影响 Europe PMC 主结果）。
-    ncbi_cochrane = _ncbi_probe(topic, "cochrane", c_year_from, year_to,
-                                max_results, topic_en, picos)
-    time.sleep(0.4)   # NCBI 无 key 限流 3 req/s
-    ncbi_pubmed = _ncbi_probe(topic, "pubmed", year_from, year_to,
-                              max_results, topic_en, picos)
+    _ex = ThreadPoolExecutor(max_workers=3)
+    try:
+        f_c = _ex.submit(_run_cochrane)
+        f_p = _ex.submit(_run_pubmed)
+        f_n = _ex.submit(_run_ncbi_pair)
+        cochrane = f_c.result()
+        pubmed = f_p.result()
+        ncbi_cochrane, ncbi_pubmed = f_n.result()
+    finally:
+        _ex.shutdown(wait=False)
 
     parts = []
     # 2026-11-03：以 NCBI（PubMed 官方）为**主口径**，Europe PMC 降为对照源。
@@ -1029,7 +1093,7 @@ def dedup_probe(topic, year_from=None, year_to=None, max_results=8,
     if auto_translated:
         _notice = ("ℹ 主题为中文，已自动翻译为英文检索式检索 Europe PMC："
                    "「%s」。如需更正，可在下方修订后重查。" % _en_final)
-    return {
+    _out = {
         "topic": topic,
         "topic_en": _en_final,
         "topic_en_source": "auto" if auto_translated else ("user" if _en_final else None),
@@ -1058,6 +1122,8 @@ def dedup_probe(topic, year_from=None, year_to=None, max_results=8,
             "pubmed_query": pubmed.get("query"),
         },
     }
+    _probe_cache_put(_ck, _out)
+    return _out
 
 
 def _parse_authors(author_string):
@@ -1317,6 +1383,11 @@ def rct_probe(topic, topic_en=None, max_results=1, year_from=None, year_to=None)
                 "note": "无英文检索词（或仍为中文），无法查已发表 RCT；"
                         "请在「英文题名」填写英文表达后重试。",
                 "query": None, "sample": []}
+    # 2026-11-06 止血③：按「已解析英文 + 年份」命中缓存，重新评估不再打外网
+    _rck = _rct_cache_key(q_topic, year_from, year_to, max_results)
+    _rcached = _probe_cache_get(_rck)
+    if _rcached is not None:
+        return copy.deepcopy(_rcached)
     try:
         q = to_search_query(q_topic) or q_topic
         _, query, hits, err = _search_once(q, "rct", max_results, year_from, year_to)
@@ -1331,7 +1402,9 @@ def rct_probe(topic, topic_en=None, max_results=1, year_from=None, year_to=None)
                 "note": "已发表 RCT 探针未返回计数（响应异常）。", "query": query,
                 "sample": []}
     note = "已发表 RCT（Europe PMC）%d 篇。" % hits
-    return {"status": "ok", "total": hits, "note": note, "query": query, "sample": []}
+    _rout = {"status": "ok", "total": hits, "note": note, "query": query, "sample": []}
+    _probe_cache_put(_rck, _rout)
+    return _rout
 
 
 _STOP = {"the", "and", "for", "with", "of", "in", "on", "a", "an", "to", "vs",

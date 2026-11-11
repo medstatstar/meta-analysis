@@ -1476,7 +1476,7 @@ def run_block_c(topic=None, studies=None, b_env=None, analysis=None, references=
                   search_info=search_info, rob_summary=rob_summary, merged_json=merged_json,
                   ref_sections=ref_sections, topic_en=topic_en, evidence=evidence,
                   evidence_error=evidence_error)
-    # 叙述扩展（2026-09-25）：注入 LongCat-2.0 等后台大模型，将 scaffold 扩写为
+    # 叙述扩展（2026-09-25）：注入 LongCat-2.5 等后台大模型，将 scaffold 扩写为
     # 完整英文初稿（背景/讨论/结论/摘要不再留模板占位符）。任何失败回退到 scaffold。
     try:
         import topic_translate as _tt
@@ -1485,7 +1485,7 @@ def run_block_c(topic=None, studies=None, b_env=None, analysis=None, references=
             _prompt = build_narrative_prompt(topic, c1["manuscript"], b_summary,
                                              studies_list=studies_list,
                                              ref_sections=ref_sections)
-            # 叙述扩展：用后台大模型（LongCat-2.0 等）将 scaffold 扩写为完整初稿
+            # 叙述扩展：用后台大模型（LongCat-2.5 等）将 scaffold 扩写为完整初稿
             # raw=True 模式给 8000 token 预算，足够产出完整论文叙述段
             for _base, _k, _model in _cands:
                 try:

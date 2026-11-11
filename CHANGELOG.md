@@ -4,6 +4,104 @@ All notable changes to the `meta-analysis` skill are recorded here. Format based
 
 ---
 
+## [2.32.0] — 2026-11-11 · 自动检查技能诊断修复 + 发布前核查 P0/P1 整改（本地已修，未部署 / 未发布）
+
+> 来源：ct-update「自动检查技能」对飞书 searchlog 近 30 天 459 条 meta-analysis 调用的三类分析，
+> 以及随后由 ct-update 执行的发布前核查（ct-base §16.0–§16.18）。
+> 用户授权「上面发现的问题都可以直接修」/「开始修复」。**两轮均仅改本地代码，Coze 云端未重新部署，未发布。**
+> 版本 2.32.0 承接 CHANGELOG 最新正式版 2.31.0（新 minor，避开 ClawHub 同 slug 重发同版本）；
+> SKILL.md / README.md / README_zh-CN.md / 本条四处联动同步。历史遗留的 7 个 `[Unreleased]` 段
+> 不追溯改写（无法考据对应版本，改错比保留更糟），自本版起严格一版一段。
+
+### Fixed · R 引擎（`adapters/coze/src/r_engine/run_task.R`）
+- **P0 `numbers of columns of arguments do not match`**（6 条，末次 11-11，跨 3 个 skill_version）：
+  `.build_df` 的 `do.call(rbind, ...)` 遇各行字段不一致直接抛错。改为取列名并集、缺列补 NA 再 rbind；
+  `jsonlite` null 先转 NA 防静默丢列。
+- **P0 `Cannot recognize data format`**（yi/sei + slab 形态）：`has_te` 只认 te/sete。
+  `.build_df` 增加 `yi→te` / `sei→sete` 归一，`has_te` 并列 yi/sei 判定兼容 colmap。
+- **P1 tsa `Missing column 'yi' / 'vi' (role=…)`**：`.build_df` 增加 `te→yi` / `sete→vi(=sete²)` 归一。
+- **P1 `Missing required columns: events`**：`.build_df` 增加 `event→events` 归一（双保险；本地单组分支本已兼容）。
+- **P1 metareg `invalid type (NULL) for variable 'cov'`**：`.validate_pairwise_input` 调用原传
+  `data$params`（恒 NULL）致校验从未执行 → 改传 `params`；并增加 NULL/全 NA/空串取值检查，输出中英双语可操作提示。
+- **P2 `Radial plots only available for models without moderators.`**：新增 `.radial_fig_safely()`，
+  把 radial 渲染失败转成可见 warning 而非整次 `status=error`；survival 分支 radial 改 `.safe_fig`。
+- 判定修正：`Missing required columns: event_exp, event_ctrl`（56 条）、`…n_exp, event_ctrl, n_ctrl`（9 条）、
+  `events`（8 条）全部集中在 10-14～10-26 的 v2.20.x + coze 5.3.9，10-27 后归零，
+  本地回归均通过 → 属**云端旧版本漂移**，不是本地待修 bug，本轮未改这些分支。
+
+### Added · 飞书 log 入库完备性（`graphs/nodes/feishu_write_node.py` / `feishu_save_node.py`）
+- 新增 `ERROR_TAXONOMY` + `classify_error()`：10 类错误首行 → 稳定 `error_type` / `error_code`
+  （`MA-E001…MA-E008` / `MA-E999`），仅 `status==error` 写入，错误聚类不再依赖解析自由文本。
+- 新增 `call_type`（分析调用显式 `analysis`）、`answer_text_available`、`answer_chars`、
+  `answer_hash`（排除动态元信息的稳定指纹）、`artifact_ref`（去签名 query 的稳定 S3 URL）。
+  **不伪造答案正文**：Coze 节点只有 R 结果，用户可见叙述由客户端 LLM 生成。
+- `write_feishu_log` 新建记录写 `auto:<status>|<error_code>` 自动标签到 `memo`（修复 100% 空；不覆盖人工标注）。
+- 全部为 `resultstr` JSON **新增键**，不改飞书表结构，向后兼容。
+
+### Verification
+- 本地 R 4.6.1（meta/metafor/netmeta/jsonlite）端到端 8 用例 before/after：
+  C1/C2/C3 `error→ok`(k=3)、C5 `error→warn` + 可见提示、C4 R 内部崩溃→明确提示、C6/C7/C8 `ok` 无回归；
+  `parse(run_task.R)` 通过。
+- Python `py_compile` 全通过；模块级断言（新字段 / 10 类映射 / ok 不写 error_type / memo 标签）全通过。
+- ct-update `auto_check_skill.py` 无参回归通过（459 条），报告新增「本轮状态 / 本轮处置」列。
+
+### Known limits
+- 云端需重新部署才生效；历史 log 为旧格式，新字段覆盖率 0% 属预期。
+- 30 条 `literature_search` 子调用由 CTDB 服务端入库，其 `call_type` 需服务端补；本地仓库无该写入代码。
+- `retrieval_hit/sources_count`、`token_usage/cache_hit` 不由 Coze 分析节点掌握，未加占位字段。
+- 2 类低频错误（`'from' must be a finite number`、`Missing effect-size SE`）缺稳定复现用例，仅纳入错误码分类。
+- `.MA_ENGINE_VERSION` 仍为 `2.16.0`：本轮未发布，按仓库约定部署前与 SKILL.md 版本一起 bump。
+
+### Fixed · 发布前核查 P0/P1 整改（2026-11-11，ct-update 第五节顺序）
+
+| 项 | 修复 | 验证 |
+|---|---|---|
+| **P0-1** 远端附件 `filename` 目录穿越写文件 | `adapters/coze_client.py` 新增 `_safe_attachment_name`（basename 归一 + 拒绝 `.`/`..`/Windows 保留名/NUL）+ `_within`（realpath commonpath 双保险）；`download_attachments` 先校验路径再发请求 | 安全边界测试 30+ 断言全绿，`out_dir` 外零落盘 |
+| **P0-2** 远端 tool_card 触发任意本地文件上传 | 新增 `_resolve_upload_path`：默认只允许 `out_dir` 内文件，越界拒绝并记 `rejected_uploads` / `upload_security_blocked`；放宽须 `allowed_upload_dirs`/`allowed_upload_paths` + `upload_confirm` 用户确认门；`_safe_http_url` 拦非 http(s) 的 GET/PUT URL；`_upload_file` 增加白名单防御深度 | 越界绝对路径 / `../` 逃逸 / `file://` put_url 全部拒绝且零 PUT；合法路径向后兼容 |
+| **P0-3** 共享件 3 项漂移 | 按单一真源纪律从 `ct-base` 同步 `references/drug_name_map.json`（+91 key，`_meta` 1.2）与 `scripts/office_to_md.py`（§6.7 全文字提取增强版）；叶子均为旧版严格子集，无自有内容丢失 | `shared_sync_check.py` exit 0（漂移 3→0）；`cmp` 逐字一致 |
+| **P0-5** 部署复测门控不可执行 | `5f3db43`「清理旧测试脚本」误删 `adapters/coze_integration_test.py` 但漏改 import → 从 git 历史恢复到 **`tests/`**（双 ignore 已排除，不进发布包），补 `sys.path` 使其复用 `coze_client` 生产凭据/端点实现；`DEFAULT_CASES_DIR` 指回 `adapters/coze_cases` | `deploy_retest.py --offline` 47/47 exit 0、`--mock` 47/47 exit 0；`resolve_token`/`_endpoint` 均来自 `coze_client`（非降级内联） |
+| **P0-4 / P1-2 / P1-3** 版本与文档资产 | 四处版本联动 `2.32.0`；`outputs/deploy_retest_gate.md`（被 ignore，安装后死链）复制进 `references/deploy_retest_gate.md`，更新 `SKILL.md` §8.5 与 `AGENTS.md` 两处引用 | `spec_lint` F13/F32 复验见修复验证报告 |
+| **P1-1** 未跟踪文件入包风险 | 双 ignore 补齐备份/临时产物规则 | 见修复验证报告 |
+
+### Known limits（本轮修复后仍存在，须在发布前闭环）
+- **Coze 云端未部署**：本轮及上一轮的 R 引擎 / log 入库 / 安全边界改动均只在本地；`_deploy/` 为空，按 §8.5 须部署 Coze 后跑 `tests/deploy_retest.py --live` 全绿才准三平台发布。
+- **ClawHub 线上审计 `STILL_PRESENT=2` 仍会命中**：审计脚本按 `tool_cards` / `attachments` 两个**协议层通用标识符**做签名匹配，无法反映代码级修复；真实封堵证据以 `ma_fix_verify/test_security_boundary.py` 为准。是否把该判定改为语义化检测属 ct-base 闸门改动（§16.5 须先回填 ct-base），本轮未动。25 项 UNVERIFIED 仍须人工核对。
+- **12 个 tracked 改动 + 4 个 untracked 未提交**：`git archive HEAD` 只含已提交树，直接发布会漏代码；发布前须提交并重新扫干净包。本轮**未 commit / 未 push**。
+- `publish_inject.py` 26 件共享件仍待注入；`publish_parity_check` 三平台仍 `not_registered`（发布后 `record` 才有意义）。
+- F20（顶层 probe 产物）/ F26（非 md 文件 99 > 软上限 40）为软上限，不阻断；版本行类 WARN 已随 P0-4 消除。
+- §16.18 `DATA_EGRESS_SKILLS` 未登记 meta-analysis：机检合法，是否登记须人工决策并按 §16.5 先回填 ct-base。
+
+---
+
+## [2.31.0] — 2026-11-06 · 选题速览 504 根治 + 新颖性双口径评分重构
+
+> 背景：发布站点 `meta.medstatstar.com` 的「选题可行性速览」偶发 504（实测 ~64s），根因是 `/api/topic_help` 同步串行跑 4+ 次外网检索，撞上 Cloudflare 60s 网关超时；且该 504 未走 `gatewayFallback` 恢复逻辑。同期用户以 DHA 鱼油+抑郁（Cochrane 35 + PubMed 498 = 533 同类 SR/MA）仍判新颖性 4/5 为例，指出评分口径自相矛盾、系统性高估新颖性。两项均已于本版本落地代码（**尚未重新发布上线，站点仍跑旧版**）。
+
+### Fixed
+- **选题速览偶发 504（Cloudflare 60s 网关超时）**：`workbench/server.py` 的 `/api/topic_help` 原同步串行跑 `dedup_probe`(4 路子探针) + `rct_probe` + 本地 `a1_topic_selection`，单请求墙钟常超 60s 被网关砍成 504。
+
+### Changed（504 止血 + 根治）
+- **根治（脱离网关线）**：`/api/topic_help` 改为「立即 `202 + job_id`，重计算丢进 `background_tasks` 后台线程 `_run_topic_help`」；新增轻量 `GET /api/topic_help_status`（只回 `{status, result?}`，不触发重计算），前端发 202 后每 2s 轮询、5 分钟封顶，终态（done/error）才带结果。作业表 `TOPIC_HELP_JOBS` 常驻内存、10 分钟裁剪。
+- **止血①（单源超时压缩）**：`literature_probe._get_json` 超时 `30→8s`、重试 `3→1`；`_ncbi_get_json` `30→10s`、`3→1`（末位兜底仍纯 stdlib，不依赖 ct-literature）。
+- **止血②（子探针并发）**：`dedup_probe` 四路子探针（Europe PMC×2 + NCBI×2）改 `ThreadPoolExecutor(max_workers=3)` 并发（NCBI 两路合并一线程内串行含 0.4s 限流），墙钟缩到一批最慢者而非累加；`_run_topic_help` 内 dedup 与 rct 再并发一层。
+- **止血③（服务端缓存）**：`literature_probe` 新增 `_PROBE_CACHE`（TTL 6h，按「已解析英文 + 年份 + PICOS」命中，`deepcopy` 回传防污染），`dedup_probe`/`rct_probe` 写入并命中；「重新评估」相同主题不再重复打外网。
+- **优雅降级贯穿**：`_run_topic_help` 任一探针失败返回降级占位信封（绝不整段失败），本地 `a1_topic_selection` 仍跑、保证 `topic_analysis` 不缺；前端对 502/504 接 `gatewayFallback` 友好提示。
+
+### Changed（新颖性 / 饱和评分口径重构）
+- **双口径判定**（用户 2026-11-06 裁定）：以**广口径（Europe PMC 交叉对照，高召回）为主导**做「是否拥挤」判定（漏报近重复代价 >> 多报）；**精确下限 = Cochrane(CDSR via PubMed) + PROSPERO** 作权威 floor，只能上调严重度、不能据此判缺口。两者取较饱和者。
+- **阈值**：广口径 `≥300→高度饱和 / ≥200→已饱和 / ≥50→需谨慎 / ≥5→真实缺口`；精确 `≥20→已饱和 / ≥10→需谨慎 / ≥3→真实缺口`。严重度 0–4 反向映射 5–1 分；新增 `oversaturated`（高度饱和，近重复风险高）。
+- **cochranelibrary.com 直爬放弃**：官网对脚本请求返回 403（Cloudflare 机器人防护）；「精确 Cochrane」改用 NCBI `JOURNAL:"The Cochrane database of systematic reviews"` 过滤（= Cochrane Library 出版内容，稳定、走 PubMed 官方 API）。PROSPERO 可用时并入分子，不可用则仅 Cochrane。UI 注明此约束。
+- **修复自相矛盾文案**：旧 `gapMeterSvg` 把 Europe PMC 宽松数(533) 与 NCBI 严格口径 verdict(real_gap) 拼同一句，产生「533 真实缺口」矛盾；新 `gapMeterSvg` 同屏展示「精确 SR/MA（Cochrane + PROSPERO）」与「同类提及（Europe PMC 宽松）」+ 一致判定，柱以 broad_n 为主导。
+- **修复 unverified 漏判**：无探针（Cochrane/PROSPERO 与 Europe PMC 均未取到命中数）时正确返回 `unverified`、不给分、不参与总分，不再误判「近空白 5/5」。
+
+### 验证
+- **语法**：`py_compile` 对 `literature_probe.py` / `topic_assess.py` / `server.py` 通过；`node --check app.js` 通过。
+- **新颖性运行时（零网络）**：DHA 真实数据（PROSPERO 不可用）→ 精确 2 / 广口径 533 → `oversaturated` 1 分；PROSPERO 可用(12) → 同理（broad 主导）；小众(广口径 5) → `real_gap` 4 分；精确高+广口径低(25/8) → `saturated` 2 分；无探针 → `unverified`；6/6 用例通过。
+- **assess() 集成（DHA 数据）**：`scores.novelty` 由 4/5 → **1/5**，`gap` 携带 `precise_n=2, broad_n=533, cochrane_hits=2, pros_pero_hits=None, probe_used=True`，与重构口径一致。
+- **待办（用户动作）**：改动仅在源文件，**需重新发布 `workbench/`**（`publish-kit/build_publish.py` 重建载荷）才上线；站点当前仍跑旧版。
+
+---
+
 ## [2.30.0] — 2026-11-03 · P5：统一重复 HTTP 取数层（http_fetch）
 
 > 背景：P1–P4 归一后，`literature_probe` / `registry_probe` 各自保留了一份末位兜底用的 `_get_json`——三份实现**逐字符相同**（仅 UA / backoff / 重试码集合 / 错误消息不同），调用点 8 处。设计稿 §11.7 P5 要求「删除重复 HTTP 层」，但 §20.19.7 红线 2「不取消本地引擎」要求末位兜底保留——故本次落地为**统一实现**而非删除（用户拍板方案 A）。

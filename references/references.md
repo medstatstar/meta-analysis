@@ -41,6 +41,8 @@
 - [review_workflow.md](./review_workflow.md) — PRISMA 流程图 (metagear::plot_PRISMA) + agent 行为层筛选 + 数据提取模板
 - [upstream_orchestration.md](./upstream_orchestration.md) — 上游编排（检索→筛选→提取→分析）：复用 ct-literature + 数据提取助手与人工核验闸
 - [systematic_review_fullflow.md](./systematic_review_fullflow.md) — 系统综述全流程模式（@skill 入口 playbook）：触发词 + Stage 0 启动确认 + 5 阶段命令链 + 两道人工闸 + 失败/边界处理
+- [topic_report_dialog.md](./topic_report_dialog.md) — 选题评估对话摘要与工作台分区设定
+- [tutorial_style.md](./tutorial_style.md) — **对外教程写作范式**：案例驱动主轴、上下篇分工、结果解释取舍、发布前一致性检查、知乎平台注意、**微信公众号版本"减法"写法（§8，2026-11-09）**（2026-11-07 定稿经验）
 - [data_templates.md](./data_templates.md) — Data input templates
 - [methodology_absorb_ritsushah_20261027.md](./methodology_absorb_ritsushah_20261027.md) — 方法学吸收(升级项 C):预测区间报告规范、CINeMA、NOS/JBI/ROBINS-I 工具选择矩阵、灰文献+引文追逐、双筛 κ、PRISMA-DTA(源:ritsushah/systematic-review-meta-analysis-skills,MIT)
 - [search_strategy_absorb_srsearch_20261027.md](./search_strategy_absorb_srsearch_20261027.md) — 检索策略方法学吸收(升级项 H):多库语法对照表([已核]/[未核])、MeSH+自由词双行策略、known-item 召回核查、PRESS 自审、PRISMA-S 16 项+双语模板+Table S1(源:y9655980-crypto/sr-search-skill,MIT)

@@ -51,6 +51,7 @@ def _tr(zh: str, en: str) -> str:
 GAP_EN = {
     "real_gap": "Real gap (this narrow question is still under-studied within the broader field)",
     "saturated": "Saturated (many similar meta-analyses; the increment must be explicit)",
+    "oversaturated": "Oversaturated (the field is crowded with similar reviews; near-duplication risk is high)",
     "caution": "Caution (the direction is already covered; differentiate it)",
     "empty": "Near-empty (novel but possibly under-powered; watch out for k<2)",
     "unverified": "Unverified (probe unavailable)",
@@ -59,6 +60,7 @@ GAP_EN = {
 GAP_ZH = {
     "real_gap": "真实缺口（该窄方向在大类中仍欠研究）",
     "saturated": "已饱和（已有大量同类 Meta，须明确增量）",
+    "oversaturated": "高度饱和（同类综述已拥挤，近重复风险高）",
     "caution": "需谨慎（方向已有覆盖，须差异化）",
     "empty": "近空白（新颖但可能数据不足，需警惕 k<2）",
     "unverified": "未验证（探针不可用）",
@@ -206,35 +208,127 @@ def _score_data(primary_total, pubmed_hits, cochrane_hits, primary_source="regis
     return s, conf, note
 
 
-def _score_novelty(pubmed_hits, cochrane_hits):
-    """新颖性评分：高分的含义是「检索验证过、确实找不到同类文献」。
+def _novelty_counts(dedup, prospero=None):
+    """拆出两类计数，供 _score_novelty 做饱和判定：
 
-    2026-11-02 修（P0）：原先两个 hit 都是 None 时会落进 n==0 分支拿满分 5，
-    于是「探针故障」被当成「极新颖」——网络抖一下，一个烂大街的题目就能拿 5/5。
-    现按契约 topic-selection.md §89 处理：探针不可用 → unverified，不给分、
-    不参与总分、结论不得外推。只有一个源可用时用该源计数，仍属「已验证」。
+    - precise_n（高精确下限，确定存在的 SR/MA）：
+        = Cochrane(CDSR via PubMed) + PROSPERO 已注册方案。
+        ⚠️ Cochrane 本体（cochranelibrary.com）对脚本请求返回 403（Cloudflare 机器人
+        防护），线上直爬不稳；改用 NCBI 的 `JOURNAL:"The Cochrane database of systematic
+        reviews"` 过滤——查的正是 Cochrane Library 出版的系统评价，权威且走 PubMed 官方
+        API。PROSPERO 可用时并入分子，不可用则仅 Cochrane（用户 2026-11-06 裁定）。
+    - broad_n（高召回的「去重威胁估计」）：
+        = Europe PMC 交叉对照（Cochrane 层 + PubMed 宽松层）。其自由词口径会高估，但用于
+        「是否拥挤」判定时取上限更稳——漏报近重复的代价远大于多报。
+
+    返回 (precise_n, broad_n, cl_n, pro_n)；任一项无信号时为 None。
     """
-    if pubmed_hits is None and cochrane_hits is None:
+    cl_n = None
+    broad_n = None
+    if isinstance(dedup, dict):
+        layers = dedup.get("layers") or {}
+        _nco = (layers.get("ncbi_cochrane") or {}).get("hit_count")
+        try:
+            cl_n = int(_nco) if _nco is not None else None
+        except (TypeError, ValueError):
+            cl_n = None
+        _ep_co = (layers.get("cochrane") or {}).get("hit_count")
+        _ep_pm = (layers.get("pubmed_meta") or {}).get("hit_count")
+        try:
+            _bc = int(_ep_co) if _ep_co is not None else None
+        except (TypeError, ValueError):
+            _bc = None
+        try:
+            _bp = int(_ep_pm) if _ep_pm is not None else None
+        except (TypeError, ValueError):
+            _bp = None
+        if _bc is not None or _bp is not None:
+            broad_n = (_bc or 0) + (_bp or 0)
+    pro_n = None
+    if isinstance(prospero, dict) and prospero.get("status") == "available":
+        _h = prospero.get("hit_count")
+        try:
+            pro_n = int(_h) if _h is not None else None
+        except (TypeError, ValueError):
+            pro_n = None
+    precise_n = (cl_n or 0) + (pro_n or 0)
+    return precise_n, broad_n, cl_n, pro_n
+
+
+def _sev_broad(broad_n):
+    """广口径严重度（overcount 感知）：阈值整体抬高，仅当远超阈值才稳判拥挤。
+
+    0 空白 · 1 真实缺口 · 2 需谨慎 · 3 已饱和 · 4 高度饱和
+    Europe PMC 自由词口径实测高估 ~10–30×，故 30 以下不轻易判饱和（避免把
+    小众方向误伤）；≥200 已是经重折扣后仍显著拥挤，稳判饱和。
+    """
+    if broad_n is None:
+        return None
+    if broad_n >= 300:
+        return 4
+    if broad_n >= 200:
+        return 3
+    if broad_n >= 50:
+        return 2
+    if broad_n >= 5:
+        return 1
+    return 0
+
+
+def _sev_precise(precise_n):
+    """精确下限严重度：高精确、低召回，仅作「上调」用（漏报才危险）。
+
+    0（中性，不下判缺口）· 1 真实缺口 · 2 需谨慎 · 3 已饱和。
+    精确数为 floor：即使较小也只说明「至少这么多」，不能据此判缺口，故 <3 不推高 severity。
+    """
+    if precise_n is None:
+        return None
+    if precise_n >= 20:
+        return 3
+    if precise_n >= 10:
+        return 2
+    if precise_n >= 3:
+        return 1
+    return 0
+
+
+_SEV_SCORE = {0: 5, 1: 4, 2: 3, 3: 2, 4: 1}
+_SEV_LABEL = {0: "empty", 1: "real_gap", 2: "caution", 3: "saturated", 4: "oversaturated"}
+
+
+def _score_novelty(dedup=None, prospero=None):
+    """新颖性 / 饱和评分（2026-11-06 重构）：
+
+    以**广口径（Europe PMC 交叉对照）为主导**判定是否拥挤——去重风险漏报（发了近重复）
+    的代价远大于多报。精确下限（Cochrane CDSR + PROSPERO）作为权威 floor，可把严重度
+    **上调**但不能据此判「真实缺口」。两者取较饱和者。
+
+    例：DHA 鱼油+抑郁 → 精确 2（Cochrane 2 + PROSPERO 暂不可用）、广口径 533 → 高度饱和 → 1 分。
+    """
+    precise_n, broad_n, cl_n, pro_n = _novelty_counts(dedup, prospero)
+    sb = _sev_broad(broad_n)
+    sp = _sev_precise(precise_n)
+    # 任一源真正跑出过数（非全 None）→ 视为「已验证」；全 None 才是「未验证」，
+    # 不得把「探针没跑」误当成「近空白/新颖」（否则网络故障会凭空给 5/5）。
+    any_signal = (cl_n is not None) or (pro_n is not None) or (broad_n is not None)
+    if not any_signal:
         return None, "unverified", _tr(
-            "去重探针不可用（PubMed 与 Cochrane 均未取到命中数）→ 新颖性未验证，"
+            "去重探针不可用（Cochrane/PROSPERO 与 Europe PMC 均未取到命中数）→ 新颖性未验证，"
             "不给分、不参与总分；须先跑通探针再判定",
-            "dedup probe unavailable (neither PubMed nor Cochrane returned hits) → "
+            "dedup probe unavailable (no hit counts from Cochrane/PROSPERO or Europe PMC) → "
             "novelty unverified; not scored and excluded from the total")
-    n = (pubmed_hits or 0) + (cochrane_hits or 0)
-    if n == 0:
-        return 5, "empty", _tr("近无同类综述（新颖，但需警惕原始研究不足）",
-                               "almost no similar reviews (novel, but watch out for too few primary studies)")
-    if n >= 20:
-        return 1, "saturated", _tr("已有大量同类 SR/MA，必须明确差异化增量",
-                                   "many similar SR/MA already exist; a clear differentiating increment is essential")
-    if n >= 10:
-        return 2, "saturated", _tr("同类综述较多，须找新颖角度",
-                                   "quite a few similar reviews; find a fresh angle")
-    if n >= 5:
-        return 3, "caution", _tr("方向已有覆盖，须差异化",
-                                 "the direction is already covered; differentiate it")
-    return 4, "real_gap", _tr("同类综述较少，存在真实缺口空间",
-                              "few similar reviews — there is room for a genuine gap")
+    sevs = [s for s in (sb, sp) if isinstance(s, int)]
+    sev = max(sevs) if sevs else 0
+    label = _SEV_LABEL[sev]
+    score = _SEV_SCORE[sev]
+    note = _tr(
+        "精确 SR/MA（Cochrane %s + PROSPERO %s）= %s；同类提及（Europe PMC 宽松）= %s → %s" % (
+            "—" if cl_n is None else cl_n, "—" if pro_n is None else pro_n,
+            precise_n, broad_n, GAP_ZH[label]),
+        "precise SR/MA (Cochrane %s + PROSPERO %s) = %s; similar mentions (Europe PMC loose) = %s → %s" % (
+            "—" if cl_n is None else cl_n, "—" if pro_n is None else pro_n,
+            precise_n, broad_n, GAP_EN[label]))
+    return score, label, note
 
 
 def _score_feasibility(primary_total, pubmed_hits, missing, primary_source="registry"):
@@ -586,7 +680,6 @@ def assess(topic, picos=None, missing=None, dedup=None, registry=None, rct=None,
                                                   pubmed_hits, cochrane_hits)
 
     data_s, data_conf, data_note = _score_data(primary_total, pubmed_hits, cochrane_hits, primary_source)
-    nov_s, nov_label, nov_note = _score_novelty(pubmed_hits, cochrane_hits)
     fea_s, fea_note = _score_feasibility(primary_total, pubmed_hits, missing, primary_source)
     cli_s, cli_needs, cli_note, cli_rationale = _score_clinical(topic, clinical_override)
     het_s, het_label, het_note = _score_heterogeneity(
@@ -621,6 +714,11 @@ def assess(topic, picos=None, missing=None, dedup=None, registry=None, rct=None,
 
     rep_s, rep_label, rep_note = _score_reproducibility(_prospero, grey_risk)
     rep_s, rep_note = _apply_override(rep_s, reproducibility_override, rep_note)
+
+    # 新颖性 / 饱和评分（2026-11-06 重构）：以广口径（Europe PMC 交叉对照）为主导，
+    # PROSPERO 已在上方位解析完毕，此处并入精确下限（Cochrane+PROSPERO）。
+    _precise_n, _broad_n, _cl_n, _pro_n = _novelty_counts(dedup, _prospero)
+    nov_s, nov_label, nov_note = _score_novelty(dedup, _prospero)
 
     # 2026-11-02：六维评分（新增 F4 异质性可控性 / F6 偏倚与可重复性）。
     # 未验证维度（值 None）不参与总分，同时输出 total_max 让渲染层知道分母
@@ -669,7 +767,11 @@ def assess(topic, picos=None, missing=None, dedup=None, registry=None, rct=None,
     gap = {
         "verdict": nov_label,
         "label": _tr(GAP_ZH.get(nov_label, nov_label), GAP_EN.get(nov_label, nov_label)),
-        "probe_used": (cochrane_hits is not None or pubmed_hits is not None),
+        "probe_used": (_cl_n is not None or _pro_n is not None or _broad_n is not None),
+        "precise_n": _precise_n,
+        "broad_n": _broad_n,
+        "cochrane_hits": _cl_n,
+        "pros_pero_hits": _pro_n,
         "summary": nov_note,
     }
 

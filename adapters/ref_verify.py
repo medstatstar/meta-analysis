@@ -164,8 +164,9 @@ def _crossref_verify(doi: str):
                 break
 
     # 类型 + 撤稿检查（P4 修复：原 "retraction" 子串匹配对 "RETRACTED:" 前缀漏检——
-    # "retracted" 不含 "retraction"。CrossRef 实际有四种标记：type / title 前缀 /
-    # relation.is-retraction-of / updated-by[].type（retraction-watch 源））
+    # "retracted" 不含 "retraction"。CrossRef 实际有多种标记：type / title 前缀 /
+    # relation.is-retraction-of / updated-by[].type（retraction-watch 源）/
+    # update-to[].type（publisher 撤稿标记，2026-11-05 补））
     rtype = msg.get("type") or ""
     title0 = (msg.get("title") or [""])[0] or ""
     is_retracted = (
@@ -178,9 +179,14 @@ def _crossref_verify(doi: str):
                 is_retracted = True
                 break
     if not is_retracted:
-        for ub in (msg.get("updated-by") or []):
-            if "retract" in str((ub or {}).get("type") or "").lower():
-                is_retracted = True
+        # updated-by（retraction-watch 源）+ update-to（publisher 撤稿，如 Surgisphere 2020）
+        # 与 ct-literature verify_citations._crossref_retracted 保持同源
+        for key in ("updated-by", "update-to"):
+            for item in (msg.get(key) or []):
+                if "retract" in str((item or {}).get("type") or "").lower():
+                    is_retracted = True
+                    break
+            if is_retracted:
                 break
 
     return {

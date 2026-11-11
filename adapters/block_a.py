@@ -36,6 +36,13 @@ import topic_assess
 import prospero_probe as _prospero_probe
 import literature_probe as _literature_probe
 
+# 0.3.99 归一内核统一：标题归一 `_norm_title` 直接复用 lit_norm_core 单一真源
+# （本模块原 `_norm_title` 与 lit_norm_core 的 ASCII 分支逐字节一致；meta-analysis
+# 无 cn_ref_normalizer，CJK 升级在此自然降级为 ASCII，行为不变）。
+# 注意：`_norm_doi` / `_canon_source` / `_SOURCE_CANON` 为 meta 域专属实现（不同 DOI 后缀
+# 正则、不同来源宇宙 AVAILABLE_SOURCES），**故意保留本地版**，非漂移——改动需 meta 回归。
+from lit_norm_core import _norm_title
+
 # A2 检索式翻译关联 ct-base 权威 kw_localize（ct-base 规范 bilingual_retrieval.md）：
 # 本模块不重复实现翻译，仅在首次需要时把「ct-base/scripts → ct-literature/scripts
 # → 载荷 bundled/ct-literature/scripts」中首个可用者加入 sys.path 后复用。
@@ -190,7 +197,7 @@ def _llm_clinical_fallback(topic, picos, missing, draft):
 
     背景：coze 路径（META_TOPIC_COZE）默认关，发布版 sandbox 里没有 Agent/coze 在
     回路 → 此前临床价值只能取「默认中值 + 需人工」提示。现改为走 topic_translate
-    同款端点梯队（本地 models.json 快源优先；云端唯一候选 = LongCat-2.0 混淆 key），
+    同款端点梯队（本地 models.json 快源优先；云端唯一候选 = LongCat-2.5 混淆 key），
     产 {score, rationale} 作 clinical_override。任何失败返回 None，维持原中值降级。
 
     磁盘缓存按 topic 指纹（2026-11-03 改；原按 topic+picos）：临床价值主要看选题本身，
@@ -418,7 +425,7 @@ def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_a
             _coze = _try_coze_topic_assessment(
                 topic, picos, missing, _assess, registry_probe, dedup_probe, _prospero,
                 rct_probe=rct_probe)
-            # 2026-09-25：coze 不可用时，走后台大模型（LongCat-2.0 等）评估临床价值，
+            # 2026-09-25：coze 不可用时，走后台大模型（LongCat-2.5 等）评估临床价值，
             # 不再静默取默认中值。任何失败仍回退中值（_llm_clinical_fallback 返回 None）。
             _clinical = None
             _curation = None
@@ -2449,16 +2456,13 @@ def _clean_title(t):
     return t.strip(" .;:-\t")[:300]
 
 
-def _norm_title(t):
-    """标题归一化（去标点/小写/合空格），仅保留字母数字与中文，供模糊比对。"""
-    if not t:
-        return ""
-    t = str(t).lower()
-    t = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", t)
-    return re.sub(r"\s+", " ", t).strip()
+# _norm_title 已改由 lit_norm_core 导入（见上方 import），本模块不再重复定义。
 
 
 def _norm_doi(d):
+    # NOTE: meta 域专属 DOI 归一——故意与 lit_norm_core._norm_doi 不同步。
+    # 区别：后缀正则允许 [-._;()/:]，尾部仅剥 .;)，无匹配时返回 ""（非 None）。
+    # 改动需 meta 全回归（dedupe 键口径）。
     """抽取并归一化 DOI（忽略 https://doi.org/ 前缀）。"""
     if not d:
         return ""
@@ -3282,6 +3286,8 @@ def _src_key(name):
 #: （OpenAlex / EuropePMC）。旧实现把 raw key 直接当 by_source 的键，与 CORE_SOURCES
 #: 逐字符串比对必然失配 → 核心二源被判「全部缺位」→ search_status 误报 error
 #: （实测：by_source={'openalex':13,'europepmc':3} 被判 error，实际检索成功）。
+# NOTE: meta 域专属来源归一表——故意与 lit_norm_core._SOURCE_CANON 不同步。
+# 来源宇宙来自 AVAILABLE_SOURCES（meta 专用），且空值归 "unknown"；非漂移。
 _SOURCE_CANON = {_src_key(n): n for n in AVAILABLE_SOURCES}
 _SOURCE_CANON.update({
     "europepmc": "EuropePMC", "pubmed": "EuropePMC",
