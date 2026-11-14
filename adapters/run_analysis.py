@@ -30,6 +30,7 @@ import uuid
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from coze_client import run_stage as _coze_run_stage
+from coze_client import run_batch as _coze_run_batch
 from coze_client import AuthRequiredError
 from coze_client import EnvelopeValidationError as _EnvelopeValidationError
 from coze_client import CONTRACT_VERSION as _CONTRACT_VERSION
@@ -350,6 +351,90 @@ def _render_hint(out: dict) -> str | None:
         "；".join(reasons) + "。可切换图片文件模式（figure_mode='png_file'）："
         "本地直接转 PNG 文件、不内联 SVG，界面渲染通常更快。"
     )
+
+
+def _render_batch_index(res: dict, out_dir: str) -> str | None:
+    """批量结果汇总页：每个结局一行（状态 / k / 合并效应 / 各自完整报告链接）。"""
+    import html as _html
+    import datetime as _dt
+    try:
+        lines = []
+        for i, a in enumerate(res.get("analyses") or []):
+            if not isinstance(a, dict):
+                continue
+            st = a.get("stats") or {}
+            pooled = st.get("pooled") if isinstance(st, dict) else None
+            if isinstance(pooled, dict):
+                pooled = pooled.get("estimate") or pooled.get("TE") or str(pooled)[:60]
+            name = str(a.get("name") or ("analysis_%d" % (i + 1)))
+            link = a.get("html_report")
+            rel = os.path.basename(link) if link else ""
+            href = ('<a href="%s">%s</a>' % (_html.escape(rel), _html.escape(rel))) if rel else "—"
+            lines.append(
+                "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
+                % (_html.escape(name), _html.escape(str(a.get("status") or "?")),
+                   _html.escape(str(a.get("task") or "?")),
+                   _html.escape(str((st or {}).get("k") if isinstance(st, dict) else "?")),
+                   _html.escape(str(pooled or "—")[:60]), href))
+        stats = res.get("stats") or {}
+        doc = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<title>Meta 批量分析汇总</title><style>
+body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;margin:32px;color:#1f2329;background:#fff}
+h1{font-size:22px}table{border-collapse:collapse;width:100%%;margin-top:18px}
+th,td{border:1px solid #d0d7de;padding:8px 10px;text-align:left;font-size:14px}
+th{background:#f6f8fa}a{color:#0969da}
+</style></head><body><h1>Meta 批量分析汇总</h1>
+<p>共 %s 个子分析（成功 %s / 失败 %s），单次云端调用完成。生成时间 %s。</p>
+<table><thead><tr><th>结局/名称</th><th>状态</th><th>任务</th><th>研究数 k</th><th>合并效应</th><th>完整报告</th></tr></thead>
+<tbody>%s</tbody></table></body></html>""" % (
+            stats.get("k_analyses", "?"), stats.get("n_ok", "?"), stats.get("n_error", "?"),
+            _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "\n".join(lines))
+        os.makedirs(out_dir, exist_ok=True)
+        path = os.path.join(out_dir, "meta_batch_summary_%s.html"
+                            % _dt.datetime.now().strftime("%Y%m%d_%H%M%S"))
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(doc)
+        return path
+    except Exception:
+        return None
+
+
+def run_batch_analysis(analyses, common_params=None, common_figure=None,
+                       out_dir=".", debug=False, **kw) -> dict:
+    """一次云端调用跑完多个结局 / 多组参数（2.33.0 batch）。
+
+    与 run_analysis 的区别：只发 1 次 /run，R 引擎在单进程内循环 dispatch()；
+    每个子分析各生成一份完整 HTML 报告，另出一页汇总索引。
+    """
+    try:
+        res = _coze_run_batch(analyses, common_params=common_params,
+                             common_figure=common_figure, debug=debug, **kw)
+    except _EnvelopeValidationError as e_val:
+        return {"status": "error", "task": "batch", "_source": "envelope_invalid",
+                "notes": "批量信封未通过 coze 契约校验（未发送）：" + str(e_val)[:400]}
+    except Exception as e:  # noqa: BLE001
+        return {"status": "error", "task": "batch",
+                "notes": "批量调用异常：%s: %s" % (type(e).__name__, str(e)[:300])}
+    res["_source"] = "coze"
+    if res.get("status") == "error":
+        return res
+    reports = []
+    for i, a in enumerate(res.get("analyses") or []):
+        if not isinstance(a, dict):
+            continue
+        try:
+            hp = render_html_report(a, out_dir=out_dir,
+                                    filename_tag=str(a.get("name") or ("analysis_%d" % (i + 1))))
+            if hp:
+                a["html_report"] = hp
+                reports.append(hp)
+        except Exception:  # noqa: BLE001 - 单份报告失败不影响其它结局
+            pass
+    idx = _render_batch_index(res, out_dir)
+    if idx:
+        res["html_report"] = idx
+    res["html_reports"] = reports
+    return res
 
 
 if __name__ == "__main__":

@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.join(SKILL_DIR, "scripts"))
 sys.path.insert(0, os.path.join(SKILL_DIR, "adapters"))
 
 from build_request import build
-from run_analysis import run_analysis
+from run_analysis import run_analysis, run_batch_analysis
 from extraction_guard import check_verified
 
 
@@ -54,7 +54,10 @@ def _resolve_out_dir(arg_out_dir, data_arg):
 
 def main():
     ap = argparse.ArgumentParser(description="meta-analysis 计算轨一键入口（build+run，零 LLM 决策）")
-    ap.add_argument("--query", required=True, help="用户原始请求（内部调 classify 出 spec）")
+    ap.add_argument("--query", required=False, help="用户原始请求（内部调 classify 出 spec）；--batch 时可省略")
+    ap.add_argument("--batch", default=None,
+                    help="多结局批量请求 JSON：数组 或 {analyses:[{name,task,data,params?}], params?, figure?}；"
+                         "一次云端调用跑完全部结局（2.33.0）")
     ap.add_argument("--data", help="研究数据文件（.csv / .json）；csv 会自动转换为 JSON 再发 coze")
     ap.add_argument("--data-json", help="研究数据内联 JSON（行数组 / {'rows':[...]}）；免写文件，优先用于对话内数据")
     ap.add_argument("--out-dir", default=None,
@@ -68,6 +71,44 @@ def main():
     ap.add_argument("--trust-data", action="store_true",
                     help="显式担责兜底：跳过抽取人工核验闸（仅用于用户确认可信的手搓/存量 CSV）")
     a = ap.parse_args()
+    out_dir = _resolve_out_dir(a.out_dir, a.data)
+
+    # ── 2.33.0 批量轨：一次 /run 跑完多个结局 / 多组参数 ──
+    # 前台不再「问一个结局跑一次」，消除 N 次 R 冷启动 + N 次 >=1s 节流。
+    if a.batch:
+        try:
+            with open(a.batch, encoding="utf-8") as _bf:
+                spec = json.load(_bf)
+        except Exception as _e:  # noqa: BLE001
+            print("META_STATUS=error | --batch 文件读取失败：%s" % _e)
+            sys.exit(2)
+        if isinstance(spec, list):
+            analyses, cp, cf = spec, {}, {}
+        elif isinstance(spec, dict):
+            analyses = spec.get("analyses") or []
+            cp, cf = spec.get("params") or {}, spec.get("figure") or {}
+        else:
+            analyses, cp, cf = [], {}, {}
+        if not isinstance(analyses, list) or not analyses:
+            print("META_STATUS=error | --batch 未找到非空 analyses 数组")
+            sys.exit(2)
+        out = run_batch_analysis(analyses, common_params=cp, common_figure=cf,
+                                 out_dir=out_dir)
+        if out.get("html_report"):
+            print("META_HTML_REPORT=" + os.path.abspath(out["html_report"]))
+        if out.get("html_reports"):
+            print("META_BATCH_REPORTS=" + json.dumps(
+                [os.path.abspath(p) for p in out["html_reports"]], ensure_ascii=False))
+        st = out.get("stats") or {}
+        print("META_BATCH_SUMMARY=" + json.dumps({
+            "k_analyses": st.get("k_analyses"), "n_ok": st.get("n_ok"),
+            "n_error": st.get("n_error"), "status": out.get("status")}, ensure_ascii=False))
+        if out.get("status") == "error":
+            print("META_STATUS=error | " + str(out.get("notes") or "")[:200])
+        return
+
+    if not a.query:
+        ap.error("单任务轨必须传 --query（或用 --batch 走批量轨）")
 
     # 抽取核验闸：extract_assist 生成的 CSV 须人工核验（stamp --confirm）后才可进计算轨；
     # 无同伴 .provenance.json 的存量/手搓 CSV 视为可信放行（见 extraction_guard.check_verified）。
@@ -79,7 +120,6 @@ def main():
 
     # 内部 request.json 默认落临时目录，绝不污染用户工作区
     out_path = a.out or os.path.join(tempfile.gettempdir(), "meta_request.json")
-    out_dir = _resolve_out_dir(a.out_dir, a.data)
 
     try:
         req = build(

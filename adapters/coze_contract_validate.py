@@ -46,6 +46,8 @@ VALID_TASKS = frozenset({
     "grade",
     # P1 架构：选题评估（不经 R 引擎，data 为上下文信封而非 rows；见 §13）
     "topic_assessment",
+    # 2026-11-12：批量任务（一次 Rscript 内跑多个子分析，见 run_task.R::.run_batch）
+    "batch",
 })
 
 # params.model 合法值（tolower，对齐 run_task.R .meta_method / .rma_method）
@@ -253,6 +255,9 @@ def _try_repair(env: dict):
       - repaired_env_or_None: 修复成功返回新 envelope；否则 None（交致命问题处理）。
       - notes_list: 人类可读的修复动作清单。
     """
+    # batch 信封的 data 是 {analyses:[...]} 而非 {rows:[...]}，不参与行形态自动修复
+    if env.get("task") == "batch":
+        return None, []
     data = env.get("data")
     if not isinstance(data, dict):
         return None, []
@@ -506,6 +511,51 @@ def _check_data_completeness(task: str, rows: list, issues: list) -> None:
 # ---------------------------------------------------------------------------
 # 校验（针对最终 envelope）
 # ---------------------------------------------------------------------------
+def _check_batch(env: dict, issues: list) -> None:
+    """batch 信封校验：data.analyses 非空数组，每项 task/data.rows 合法。
+
+    与单任务不同：batch 顶层没有 data.rows（每个子分析自带），故在通用 rows 校验
+    之前短路。子分析 task 不允许再嵌套 batch（防无限递归）。
+    """
+    data = env.get("data")
+    if not isinstance(data, dict):
+        issues.append(Issue("E03_DATA_NOT_OBJECT", "fatal",
+                            "batch 的 data 必须是对象（{analyses:[...]}）。", ""))
+        return
+    analyses = data.get("analyses")
+    if not isinstance(analyses, list) or not analyses:
+        issues.append(Issue("E12_BATCH_EMPTY", "fatal",
+                            "batch 的 data.analyses 必须是非空数组。",
+                            "把多个子分析写成 [{name, task, data:{rows:[...]}}, ...]。"))
+        return
+    if len(analyses) > 50:
+        issues.append(Issue("W14_BATCH_LARGE", "warning",
+                            "batch 子分析 %d 个（>50），单次 /run 可能超时，建议拆批。" % len(analyses), ""))
+    for i, a in enumerate(analyses):
+        if not isinstance(a, dict):
+            issues.append(Issue("E13_BATCH_ITEM", "fatal",
+                                "data.analyses[%d] 必须是对象。" % i, ""))
+            return
+        sub_task = a.get("task") or "pairwise_meta"
+        if sub_task == "batch":
+            issues.append(Issue("E14_BATCH_NESTED", "fatal",
+                                "data.analyses[%d].task 不允许嵌套 batch。" % i, ""))
+            return
+        if sub_task not in VALID_TASKS:
+            issues.append(Issue("E15_BATCH_TASK", "fatal",
+                                "data.analyses[%d].task='%s' 未注册。" % (i, sub_task), ""))
+            return
+        sub_data = a.get("data")
+        rows = sub_data.get("rows") if isinstance(sub_data, dict) else None
+        if not isinstance(rows, list) or not rows:
+            issues.append(Issue("E16_BATCH_ROWS", "fatal",
+                                "data.analyses[%d].data.rows 必须是非空数组。" % i, ""))
+            return
+        if len(rows) < 2:
+            issues.append(Issue("W15_BATCH_SINGLE_STUDY", "warning",
+                                "data.analyses[%d] 仅 1 项研究，合并结果无统计意义。" % i, ""))
+
+
 def _check_topic_assessment(env: dict, issues: list) -> None:
     """topic_assessment 轻量结构校验（非 R 任务，data 为上下文信封）。
 
@@ -551,6 +601,9 @@ def _check_contract(env: dict, issues: list) -> None:
     # 非 rows 数组，跳过 R 任务的 data.rows / 单研究 / 完备性校验，仅做轻量结构校验。
     if task == "topic_assessment":
         _check_topic_assessment(env, issues)
+        return
+    if task == "batch":
+        _check_batch(env, issues)
         return
 
     data = env.get("data")

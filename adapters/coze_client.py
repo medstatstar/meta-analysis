@@ -49,6 +49,19 @@ import urllib.request
 import urllib.error
 import uuid
 
+try:
+    from log_session import session_id as _session_id, call_seq as _call_seq, session_calls as _session_calls, note_call as _note_call
+except ImportError:  # 平铺/独立导入时退化为一次性 ID（不阻断主流程）
+    _session_id = lambda: uuid.uuid4().hex
+    _call_seq = lambda: int(time.time() * 1000)
+    _session_calls = lambda: []
+    _note_call = lambda kind, label, payload: []
+
+try:
+    import dedup_store as _disk_cache
+except ImportError:  # 平铺/独立导入时退化为纯内存缓存
+    _disk_cache = None
+
 try:  # 作为包导入（adapters.coze_client）
     from .coze_token import get_token_for
 except ImportError:  # 平铺模块直接运行（run_analysis 把 adapters 加入 sys.path）
@@ -157,6 +170,10 @@ def _assess_contract(parsed: dict) -> tuple:
         return parsed, [], False
     notes = []
     p = parsed
+    # 2.33.0：batch 出参是 {task, stats(汇总), analyses[]}，与单任务结构不同，
+    # 不参与单结果别名映射（避免无意义的 drift 提示）
+    if p.get("task") == "batch":
+        return parsed, [], False
 
     # ---- 结构漂移：已知字段别名 → 本地期望字段（仅当期望字段缺失、且别名存在时映射）----
     # 1) 质量评估块
@@ -450,13 +467,18 @@ def _dedup_lookup(fp: str) -> dict | None:
         return None
     with _DEDUP_LOCK:
         hit = _DEDUP_CACHE.get(fp)
-        if not hit:
-            return None
-        ts, cached = hit
-        if (time.monotonic() - ts) > _dedup_window():
+        if hit:
+            ts, cached = hit
+            if (time.monotonic() - ts) <= _dedup_window():
+                return copy.deepcopy(cached)
             _DEDUP_CACHE.pop(fp, None)
-            return None
-        return copy.deepcopy(cached)
+    # 2.33.0：跨进程回查（前台每次 run_meta.py 都是新进程，内存缓存必然为空）
+    if _disk_cache is not None:
+        disk = _disk_cache.get(fp, _dedup_window())
+        if disk is not None:
+            _DEDUP_CACHE[fp] = (time.monotonic(), copy.deepcopy(disk))
+            return disk
+    return None
 
 
 def _dedup_store(fp: str, result: dict) -> None:
@@ -473,6 +495,8 @@ def _dedup_store(fp: str, result: dict) -> None:
             oldest = min(_DEDUP_CACHE.items(), key=lambda kv: kv[1][0])[0]
             _DEDUP_CACHE.pop(oldest, None)
         _DEDUP_CACHE[fp] = (time.monotonic(), copy.deepcopy(result))
+        if _disk_cache is not None:
+            _disk_cache.put(fp, result, _dedup_window())
 
 
 def _resolve_token(endpoint: str = "") -> str:
@@ -1001,9 +1025,12 @@ def run_meta(task: str, data: dict, params: dict | None = None,
     # 归因标识（2026-08-29）：未显式传入时自动生成 —— 任何调用路径都不再产生空归因。
     origin = query_origin or _default_query_origin(debug=debug)
     entry_point = entry_point or _ENTRY_POINT  # 入口标识：skill/workbench（2026-10-07）
+    # 5.3.12：把本次子调用追加进会话摘要（脱敏指纹），随请求透传给飞书合并用
+    calls = _note_call("analysis", str(task), {"task": task, "data": data, "params": params, "figure": fig})
     # 请求追踪 ID（2026-08-29）：飞书两条相邻记录无法区分"两次独立调用"还是
     # "一次调用的重放"，现每次调用带 UUID，随结果一并返回，便于事后对账。
-    request_id = str(uuid.uuid4())
+    # 5.3.12：会话级 ID（一次用户任务内共享）→ 服务端按它把多个子分析合并成 1 行
+    request_id = _session_id()
     payload = {
         "task": task,
         "data": data or {},
@@ -1013,6 +1040,9 @@ def run_meta(task: str, data: dict, params: dict | None = None,
         "query_origin": origin,
         "entry_point": entry_point,  # 调用入口标识（2026-10-07）：skill/workbench
         "request_id": request_id,
+        "session_id": request_id,
+        "call_seq": _call_seq(),
+        "session_calls": calls,
         # ct-base §1.2：skill_version 为**顶层**信封字段，不得嵌套进 params
         "skill_version": _skill_version(),
     }
@@ -1100,6 +1130,45 @@ def run_meta(task: str, data: dict, params: dict | None = None,
     # 仅成功结果入去重缓存（失败不缓存，避免偶发失败毒化窗口内后续真实重试）
     _dedup_store(fp, parsed)
     return parsed
+
+
+def run_batch(analyses: list, common_params: dict | None = None,
+              common_figure: dict | None = None, **kw) -> dict:
+    """一次 /run 跑完多个子分析（2.33.0 batch 任务）。
+
+    analyses: [{name, task, data:{rows:[...]}, params?, figure?}, ...]
+      · name 仅作标识；task 缺省 pairwise_meta；data.rows 必填
+      · 顶层 common_params / common_figure 为公共默认值，子项同名键覆盖
+    用途：把「一次任务里多个结局 / 同数据换模型」从 N 次 /run + N 次 R 冷启动
+    合成 1 次（R 引擎在一个 Rscript 进程内循环 dispatch()）。单任务路径完全不变。
+
+    Returns: {status, task:"batch", stats:{k_analyses,n_ok,n_warn,n_error},
+              analyses:[{name,task,status,stats,figures,...}]}
+    """
+    items = []
+    for i, a in enumerate(analyses or []):
+        if not isinstance(a, dict):
+            continue
+        items.append({
+            "name": str(a.get("name") or ("analysis_%d" % (i + 1))),
+            "task": str(a.get("task") or "pairwise_meta"),
+            "data": a.get("data") or {},
+            "params": a.get("params") or {},
+            "figure": a.get("figure") or {},
+        })
+    if not items:
+        return {"status": "error", "task": "batch", "stats": None,
+                "analyses": [], "notes": "run_batch: analyses 为空或非对象数组"}
+    out = run_meta("batch", {"analyses": items},
+                   params=dict(common_params or {}),
+                   figure=dict(common_figure or {}), **kw)
+    if isinstance(out, dict) and out.get("batch_summary_only"):
+        # 端点 S3 外置不可用时内联只有摘要，显式报错，避免把摘要当完整结果呈现
+        out = dict(out)
+        out["status"] = "error"
+        out["notes"] = ("batch 完整结果外置 S3 不可用（仅返回摘要）；"
+                        "请重试，或拆分为单任务调用")
+    return out
 
 
 def health() -> bool:
@@ -1224,8 +1293,14 @@ def build_stage_payload(env: dict, debug: bool = False,
     if "schema" not in env:
         env["schema"] = STAGE_SCHEMA_ID
     if "request_id" not in env:
-        env["request_id"] = str(uuid.uuid4())
+        env["request_id"] = _session_id()
     env["query_origin"] = env.get("query_origin") or _default_query_origin(debug=debug)
+    # session_id 恒取会话级 ID（不沿用调用方可能自带的 request_id / pipeline_id，
+    # 否则一次任务的多个 stage 会各写一行、聚合失效）
+    env["session_id"] = _session_id()
+    env.setdefault("call_seq", _call_seq())
+    env.setdefault("session_calls", _note_call(
+        "stage", str((env.get("stage") or {}).get("id") or "stage"), env.get("stage")))
     # 入口标识（2026-10-07）：skill/workbench，透传飞书 entry_point 列
     env["entry_point"] = env.get("entry_point") or _ENTRY_POINT
     # ct-base §1.1/§1.2：语言仅落 params、版本仅落顶层；调用方已给有效值则不覆盖。

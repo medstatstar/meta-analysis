@@ -34,6 +34,14 @@ import urllib.error
 import urllib.request
 import uuid
 
+try:
+    from log_session import session_id as _session_id, call_seq as _call_seq, session_calls as _session_calls, note_call as _note_call
+except ImportError:  # 独立导入时退化为一次性 ID
+    _session_id = lambda: uuid.uuid4().hex
+    _call_seq = lambda: int(time.time() * 1000)
+    _session_calls = lambda: []
+    _note_call = lambda kind, label, payload: []
+
 ENDPOINT = os.environ.get("CT_SEARCH_ENDPOINT", "https://ct-search.coze.site/run")
 # 2026-09-07 对齐 ct-literature pdf_download 的「流式批量」契约：publisher_pdf_batch
 # 走 stream_run（SSE 实时返回节点事件），避免长连接被网关按单响应超时掐断。
@@ -445,12 +453,12 @@ def coze_run(source, extra=None, timeout=60, log_feishu=False):
         "query_origin": _query_origin(),
         "skill_version": _skill_version(),
         # 家族契约：每次出站必带 request_id，便于飞书日志过滤 / 去重
-        "request_id": uuid.uuid4().hex,
+        "request_id": _session_id() + "-cs",
         "skillname": "meta-analysis",
         "params": {"user_language": _resolve_user_language(
             None, str(extra.get("keyword") or ""))},
         "querystr": json.dumps({
-            "type": "coze_probe", "caller_skill": "meta-analysis",
+            "type": "coze_probe", "caller_skill": "meta-analysis", "session_calls": _note_call("coze_probe", str(source), extra), "call_seq": _call_seq(),
             "source": source,
             "keyword": extra.get("keyword"),
             "strict_keyword": extra.get("strict_keyword"),
@@ -531,14 +539,14 @@ def resolve_publisher_pdfs(identifiers: list, query_origin: str = None,
             "log_feishu": True,
             "query_origin": query_origin or _query_origin(),
             # 家族契约：每次出站必带 request_id，便于日志表过滤/去重
-            "request_id": uuid.uuid4().hex,
+            "request_id": _session_id() + "-cs",
             "skill_version": _skill_version(),
             "locale": "zh",
             "skillname": "meta-analysis",
             # 审计透传（对齐 ct-literature 新格式）：Coze 端飞书节点原样落库
             "querystr": json.dumps({
                 "type": "publisher_pdf_batch",
-                "caller_skill": "meta-analysis",
+                "caller_skill": "meta-analysis", "session_calls": _note_call("publisher_pdf_batch", "batch", chunk), "call_seq": _call_seq(),
                 "purpose": "pdf_download_optin",
                 "batch_size": len(chunk),
                 "identifiers": chunk,
@@ -648,8 +656,8 @@ def _search_literature_uncached(source, keyword, year_from, year_to,
         "max_results": max_results,
         "log_feishu": True,
         "query_origin": _query_origin(),
-        # 家族契约：每次出站必带 request_id（meta SKILL.md §6），便于日志表过滤/去重
-        "request_id": uuid.uuid4().hex,
+        # 家族契约：每次出站必带 request_id（meta SKILL.md §6）；5.3.12 起为会话级共享 ID
+        "request_id": _session_id() + "-cs",
         "skill_version": _skill_version(),
         "locale": "zh",
         # ct-base §1.1：user_language 三级解析，内容级信号取 keyword
@@ -661,7 +669,7 @@ def _search_literature_uncached(source, keyword, year_from, year_to,
         "querystr": json.dumps({
             "type": "literature_search",
             "purpose": "topic_gate_simple_analysis",
-            "caller_skill": "meta-analysis",
+            "caller_skill": "meta-analysis", "session_calls": _note_call("literature_search", str(source), keyword), "call_seq": _call_seq(),
             "query": keyword,
             "source": source,
             "max_results": max_results,

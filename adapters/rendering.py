@@ -1281,7 +1281,7 @@ function copyR(btn){{
 
 
 def render_html_report(out, out_dir: str = ".", titles: list | None = None,
-                       locale: str = "zh") -> str | None:
+                       locale: str = "zh", filename_tag: str | None = None) -> str | None:
     """把分析结果拼成单文件聚合 HTML 报告（内联 SVG + 统计表 + 折叠 R 代码）。
 
     固化发生在**本地 agent 侧**：coze 返回体仅含 `stats` + S3 `url`（不受 4000 截断影响），
@@ -1517,7 +1517,13 @@ def render_html_report(out, out_dir: str = ".", titles: list | None = None,
 
     try:
         os.makedirs(out_dir, exist_ok=True)
-        fname = f"meta_report_{out.get('task') or 'analysis'}_{locale}_{int(datetime.datetime.now().timestamp())}.html"
+        # 2.33.0：batch 一次产出 N 份报告，若只按 task+秒级时间戳命名会互相覆盖
+        tag = ""
+        if filename_tag:
+            tag = "_" + re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff]", "_",
+                               str(filename_tag))[:40]
+        fname = (f"meta_report_{out.get('task') or 'analysis'}_{locale}_"
+                 f"{int(datetime.datetime.now().timestamp())}{tag}.html")
         fpath = os.path.join(out_dir, fname)
         with open(fpath, "w", encoding="utf-8") as fh:
             fh.write(html)
