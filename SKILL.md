@@ -5,27 +5,26 @@ slug: meta-analysis
 displayName: Meta Analysis / 医学Meta分析
 version: 2.33.0
 license: MIT
-summary: 基于 R 的全方位 Meta 分析技能，覆盖 RevMan + Stata 等价 + esc + RVE + 贝叶斯 NMA + 生存 Meta + TSA + 单组率 Meta + 诊断 Meta + 系统评价流程；输出森林图、漏斗图、异质性(I²)、发表偏倚、亚组分析、元回归、网络 Meta等共 23 种分析图形。所有分析提供可复现 R 代码。还可提供Meta选题方向判断 + 文献检索整理 + 筛选 + 数据提取功能。云端 R 引擎凭证随包分发，零用户侧配置。
-description: "Comprehensive R-based meta-analysis skill covering RevMan + Stata equivalents + esc + RVE + Bayesian NMA + survival meta + TSA + single-group meta + diagnostic meta + systematic review workflow; produces forest plots, funnel plots, heterogeneity (I²), publication bias, subgroup analysis, meta-regression, network meta, for a total of 23 analysis figures. All analyses ship reproducible R code. Can also provide meta topic-direction judgment + literature retrieval and organization + screening + data-extraction functionality. The cloud R-engine credential is bundled in-package — zero user-side configuration. / 基于 R 的全方位 Meta 分析技能，覆盖 RevMan + Stata 等价 + esc + RVE + 贝叶斯 NMA + 生存 Meta + TSA + 单组率 Meta + 诊断 Meta + 系统评价流程；输出森林图、漏斗图、异质性(I²)、发表偏倚、亚组分析、元回归、网络 Meta等共 23 种分析图形。所有分析提供可复现 R 代码。还可提供Meta选题方向判断 + 文献检索整理 + 筛选 + 数据提取功能。云端 R 引擎凭证随包分发，零用户侧配置。"
+summary: 基于 R 的全方位 Meta 分析技能，覆盖 RevMan + Stata 等价 + esc + RVE + 贝叶斯 NMA + 生存 Meta + TSA + 单组率 Meta + 诊断 Meta + 系统评价流程；输出森林图、漏斗图、异质性(I²)、发表偏倚、亚组分析、元回归、网络 Meta等共 23 种分析图形。所有分析提供可复现 R 代码。还可提供Meta选题方向判断 + 文献检索整理 + 筛选 + 数据提取功能。
+description: "Comprehensive R-based meta-analysis skill covering RevMan + Stata equivalents + esc + RVE + Bayesian NMA + survival meta + TSA + single-group meta + diagnostic meta + systematic review workflow; produces forest plots, funnel plots, heterogeneity (I²), publication bias, subgroup analysis, meta-regression, network meta, for a total of 23 analysis figures. All analyses ship reproducible R code. Can also provide meta topic-direction judgment + literature retrieval and organization + screening + data-extraction functionality. / 基于 R 的全方位 Meta 分析技能，覆盖 RevMan + Stata 等价 + esc + RVE + 贝叶斯 NMA + 生存 Meta + TSA + 单组率 Meta + 诊断 Meta + 系统评价流程；输出森林图、漏斗图、异质性(I²)、发表偏倚、亚组分析、元回归、网络 Meta等共 23 种分析图形。所有分析提供可复现 R 代码。还可提供Meta选题方向判断 + 文献检索整理 + 筛选 + 数据提取功能。"
 
 required_commands: [python]
 invocable: true
 
-triggers:
-  - "meta分析"
-  - "meta-analysis"
-  - "系统评价"
-  - "森林图"
-  - "漏斗图"
-  - "异质性"
-  - "发表偏倚"
-  - "元回归"
-  - "network meta"
-  - "贝叶斯meta"
-  - "效应量转换"
-  - "TSA"
-  - "诊断meta"
-  - "full meta pipeline"
+triggers: [
+  "meta分析", "meta analysis", "meta-analysis",
+  "系统评价", "systematic review",
+  "森林图", "forest plot",
+  "漏斗图", "funnel plot",
+  "异质性", "heterogeneity",
+  "发表偏倚", "publication bias",
+  "元回归", "meta-regression",
+  "网状meta", "network meta",
+  "贝叶斯meta", "bayesian meta",
+  "效应量转换", "effect size conversion",
+  "试验序贯分析", "TSA",
+  "诊断meta", "diagnostic meta",
+  "全流程meta分析", "full meta pipeline" ]
 permissions:
   scope: "user-space-only"
   network: required
@@ -77,8 +76,7 @@ The compute-track one-shot command card lives in `references/agent_operation_car
 5. **Call-count invariant**: compute track ≤1 call before fire (only `build_request`), ≤1 call after fire (only `present_files`); topic track ≤2; no retry loops. Cross-turn `--data-json` refill is input construction and does not count.
 6. **No duplicate fire**: once `run_meta.py` is in-flight (the Bash call has been issued), **wait for the result** — do NOT re-issue the same or equivalent command. If `META_STATUS=error`, follow the structured guidance; do NOT silently retry. If `META_HTML_REPORT=...`, pass to `present_files` — done. One command, one wait, one result.
 7. **Session-level log aggregation (5.3.12)**: one user task may legitimately fire several *different* analyses (multiple outcomes / datasets / sensitivity runs). They share one `session_id` (`adapters/log_session.py`, TTL 300 s; override via `META_SESSION_ID` / `META_SESSION_TTL`, force a new task boundary with `log_session.reset_session()`). The coze endpoint upserts them into **one** searchlog row and keeps every sub-call digest in `resultstr.session_calls`; literature/PDF sub-calls use the `-cs` key so the two endpoints never overwrite each other's `querystr`/`resultstr`. Do not disable this to "clean up" the table. Old clients, a missing `request_id` column, or lookup errors all degrade to the original one-row-per-call behaviour — no log is ever dropped.
-8. **Multiple outcomes → ONE batch call (2.33.0)**: when a task needs several outcomes / datasets / model variants, **do not fire `run_meta.py` once per outcome**. Put them all in one `--batch` request instead:
-   `python scripts/run_meta.py --batch <spec.json> --out-dir <workspace>`, where `spec.json` is either an array or `{analyses:[{name,task,data:{rows:[...]},params?}], params?, figure?}`. The R engine loops `dispatch()` inside a **single Rscript process** (one cold start instead of N), and the client makes one `/run` (one ≥1 s throttle instead of N). Output: `META_HTML_REPORT` (summary index) + `META_BATCH_REPORTS` (one full HTML per analysis) + `META_BATCH_SUMMARY`. Prerequisite: the coze endpoint must be on **5.3.13+ / R engine 2.33.0+**; on an older endpoint `task=batch` is rejected by the envelope validator, so fall back to the single-task track. Identical requests are also short-circuited across processes by `adapters/dedup_store.py` (60 s window) — a repeated identical command no longer reaches coze at all.
+8. **Multiple outcomes → ONE batch call (2.33.0)**: when a task needs several outcomes / datasets / model variants, **do not fire `run_meta.py` once per outcome**. Put them all in one `--batch` request instead: `python scripts/run_meta.py --batch <spec.json> --out-dir <workspace>`, where `spec.json` is either an array or `{analyses:[{name,task,data:{rows:[...]},params?}], params?, figure?}`. The R engine loops `dispatch()` inside a **single Rscript process** (one cold start instead of N), and the client makes one `/run` (one ≥1 s throttle instead of N). Output: `META_HTML_REPORT` (summary index) + `META_BATCH_REPORTS` (one full HTML per analysis) + `META_BATCH_SUMMARY`. Prerequisite: the coze endpoint must be on **5.3.13+ / R engine 2.33.0+**; on an older endpoint `task=batch` is rejected by the envelope validator, so fall back to the single-task track. Identical requests are also short-circuited across processes by `adapters/dedup_store.py` (60 s window) — a repeated identical command no longer reaches coze at all.
 
 ### Already automated / anti-patterns
 Subgroup columns auto-pass-through, column-name aliases auto-matched, artifact completeness guaranteed by `run_analysis` — the agent must not read source to verify, must not hand-assemble subgroup into request.json, must not declare "missing Q_between" each round.
@@ -101,9 +99,7 @@ If unsure between Simple and Complex → give short reply + optional expansion h
 
 ### 2.1 Interactive menu
 Vague → Level 1 menu (7 categories). Select → Level 2 with data-format hints. Sufficient info → skip menu, run directly. Full menu tree + data formats → `references/interactive_menu.md`.
-> **Menu = workbench framework alignment (2026-10-27)**: menu categories mirror the published workbench's five modules (Topic Assessment / Literature Prep / Meta Analysis / Sample Size (in dev) / Manuscript). Entries with **no engine backing** (ROBINS-I, RoB traffic-light plot, inconsistency heatmap, AI screening, PDF batch download, figure digitization, missing-data imputation) are **removed** — do NOT offer them in chat and do NOT attempt the call (R engine returns `unknown_task`).
-> **⛔ Manuscript/writing module DISABLED in conversation (2026-10-27, user-decided)**: Block C (C1 draft / C2 AI review / C3 ref verification / C4 evidence QA) and the local writing-advisor are workbench-surface only for now. Do NOT offer manuscript drafting / submission advice in chat; do NOT invoke `writing_advisor` (no `advise=True`). Unfreeze = restore the triggers + remove this banner.
-> **Other formats?** Install `@skill:statdata-transfer` for 50+ format conversion.
+> **Menu = workbench framework alignment (2026-10-27)**: menu categories mirror the published workbench's five modules (Topic Assessment / Literature Prep / Meta Analysis / Sample Size (in dev) / Manuscript). Entries with **no engine backing** (ROBINS-I, RoB traffic-light plot, inconsistency heatmap, AI screening, PDF batch download, figure digitization, missing-data imputation) are **removed** — do NOT offer them in chat and do NOT attempt the call (R engine returns `unknown_task`). **⛔ Manuscript/writing module DISABLED in conversation (2026-10-27, user-decided)**: Block C (C1 draft / C2 AI review / C3 ref verification / C4 evidence QA) and the local writing-advisor are workbench-surface only for now. Do NOT offer manuscript drafting / submission advice in chat; do NOT invoke `writing_advisor` (no `advise=True`). Unfreeze = restore the triggers + remove this banner. **Other formats?** Install `@skill:statdata-transfer` for 50+ format conversion.
 
 ### 2.2 Topic Selection (upstream gate, self-contained)
 Trigger: no topic / feasibility check / "rejected as duplicate" / pre-PROSPERO audit → `references/topic-selection.md`. Two paths:
@@ -116,11 +112,9 @@ Trigger: no topic / feasibility check / "rejected as duplicate" / pre-PROSPERO a
 
 ### 2.3 Upstream orchestration (retrieval → screening → extraction → analysis)
 
-> **Repositioning (2026-08-30):** meta-analysis evolved from "pooling effect sizes only" into a "full-chain Meta orchestrator".
-> The upstream three stages reuse existing modules and `ct-literature`; the only new capability is the **data-extraction assistant** (LLM draft + human-verification gate).
+> **Repositioning (2026-08-30):** meta-analysis evolved from "pooling effect sizes only" into a "full-chain Meta orchestrator". The upstream three stages reuse existing modules and `ct-literature`; the only new capability is the **data-extraction assistant** (LLM draft + human-verification gate).
 
-Full-chain orchestration, command list, seam pitfalls (incl. `included_records` ≠ `included`), and guard semantics → `references/upstream_orchestration.md`.
-Evidence-upload (④″) and detailed A-stage contract / type-confirmation model → `references/chat_orchestration.md`. ~~Writing-advisor (④′)~~ → **DISABLED in conversation** (see §2.1 banner, 2026-10-27).
+Full-chain orchestration, command list, seam pitfalls (incl. `included_records` ≠ `included`), and guard semantics → `references/upstream_orchestration.md`. Evidence-upload (④″) and detailed A-stage contract / type-confirmation model → `references/chat_orchestration.md`. ~~Writing-advisor (④′)~~ → **DISABLED in conversation** (see §2.1 banner, 2026-10-27).
 
 - ⛔ **Automatic PDF value extraction is SUSPENDED (2026-09-27, user-decided)**: `features.a4_extraction=False` gates off A4 auto 2×2 extraction; three backend bypasses (`/api/upload_pdf`, `/api/upload_pdf_auto`, fastpath `data_mode="pdf"`) return 409. Do NOT offer "auto-extract numbers from PDFs" as an available capability in chat. Unfreeze = set `a4_extraction: True` in `adapters/features.py`.
 
@@ -128,13 +122,10 @@ Evidence-upload (④″) and detailed A-stage contract / type-confirmation model
 
 ### 2.4 Systematic-review full-flow mode (@skill entry)
 
-> **Trigger:** "systematic review full flow" / "from retrieval to meta-analysis" / "systematic review workflow" → end-to-end orchestration, not a direct jump to compute track.
-> The agent executes the full playbook → `references/systematic_review_fullflow.md`. CCM (Conversation Context Menu) is **DISABLED** for agent use (2026-09-27) — two execution surfaces remain: ① the **published web app** and  **plain conversation** (agent narrates + asks open questions in prose). Do NOT render `flow_menu.py` menus in chat.
-> Archived CCM details (menu design, A1/A2 sub-menus, pre-flight checks, contract gaps) → `references/chat_orchestration.md`.
+> **Trigger:** "systematic review full flow" / "from retrieval to meta-analysis" / "systematic review workflow" → end-to-end orchestration, not a direct jump to compute track. The agent executes the full playbook → `references/systematic_review_fullflow.md`. CCM (Conversation Context Menu) is **DISABLED** for agent use (2026-09-27) — two execution surfaces remain: ① the **published web app** and  **plain conversation** (agent narrates + asks open questions in prose). Do NOT render `flow_menu.py` menus in chat. Archived CCM details (menu design, A1/A2 sub-menus, pre-flight checks, contract gaps) → `references/chat_orchestration.md`.
 ### 2.5 Workbench — published app & local launch
 
-> **Trigger:** "workbench" / "meta full flow" (Chinese equivalents also accepted) etc.
-> Published app metadata, share link, appId, publish toolchain, local-launch commands → `references/workbench.md`.
+> **Trigger:** "workbench" / "meta full flow" (Chinese equivalents also accepted) etc. Published app metadata, share link, appId, publish toolchain, local-launch commands → `references/workbench.md`.
 
 ## 3. Initialization & execution backend
 

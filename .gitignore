@@ -140,6 +140,7 @@ adapters/coze/.venv/
 .venv/
 # publish_inject 注入清单（本地元信息，不入库）
 .ctbase_injected.json
+.ctbase_wb_injected.json
 adapters/wb_http_probe.py
 
 # ── F20 对齐补齐（2026-10-13 周检）：归档目录不进发布包 ──

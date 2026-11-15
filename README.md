@@ -34,7 +34,7 @@ The **systematic-review workflow** (upstream gate) comes first; everything else 
 
 > The underlying R packages (metafor / meta / netmeta …) are listed in Section 6 "Advanced Reference"; ordinary users don't need to care.
 
-> **📌 Mapping to the five Workbench modules (aligned 2026-10-27)**: this index is co-designed with the published workbench (`https://meta.medstatstar.com`) — **Topic Assessment** (in chat: Case 6 / topic framework), **Literature Prep** (retrieval / screening / PDF download / data extraction — workbench-only, not available in chat), **Meta Analysis** (tables ①–⑤ below, all through the cloud coze R engine), **Sample Size**, **Manuscript** (currently not offered).
+> **📌 Mapping to the five Workbench modules (aligned 2026-10-27)**: this index is co-designed with the published workbench (`https://meta.medstatstar.com`) — **Topic Assessment** (in chat: Case 6 / topic framework), **Literature Prep** (retrieval / screening / PDF download / data extraction — workbench-only, not available in chat), **Meta Analysis** (tables ①–⑤ below, all through the cloud analysis engine), **Sample Size**, **Manuscript** (currently not offered).
 >
 > **⛔ Manuscript writing is not offered at present**: drafting / AI review / reference verification / pre-submission QA are all unavailable — do not look for them in chat or in the workbench.
 >
@@ -147,7 +147,7 @@ The **systematic-review workflow** (upstream gate) comes first; everything else 
 
 ## 1.1 Supported Figures (23 defined, 22 available in the cloud)
 
-The skill renders **23 analysis figures** on the cloud coze R engine. Pass the plot type via the `plots` field. `prisma_flow` / `prisma` and `rob` / `rob2` resolve to the same figure.
+The skill renders **23 analysis figures** on the cloud analysis engine. Pass the plot type via the `plots` field. `prisma_flow` / `prisma` and `rob` / `rob2` resolve to the same figure.
 
 | # | Plot type | 中文名 | English name | Analysis area | Purpose |
 |:---:|:---|:---|:---|:---|:---|
@@ -176,7 +176,7 @@ The skill renders **23 analysis figures** on the cloud coze R engine. Pass the p
 | 23 | `trimfill` | 剪补法漏斗图 | Trim-and-fill funnel plot | Bias | Bias-corrected funnel |
 
 > Note: `netleague` (NMA league table) is a **tabular** output, not a figure, so it is excluded from the count of 23.
-> ⚠️ **Figure availability**: item 4 `rob` / `rob2` (RoB traffic-light) has no corresponding task in the cloud engine yet (calls return `unknown_task`) and is **currently unavailable**; RoB 2.0 / RoB 1.0 are provided as narrative assessments only. The remaining 22 figures are available on the cloud coze R engine.
+> ⚠️ **Figure availability**: item 4 `rob` / `rob2` (RoB traffic-light) has no corresponding task in the cloud engine yet (calls return `unknown_task`) and is **currently unavailable**; RoB 2.0 / RoB 1.0 are provided as narrative assessments only. The remaining 22 figures are available on the cloud analysis engine.
 
 ## 2. Case Collection (in a Chat)
 
@@ -184,7 +184,7 @@ meta-analysis is a **conversational skill**: you simply tell the assistant what 
 
 Below are **16 real cases**, graded by difficulty (★ basic / ★★ advanced / ★★★ professional), matching the Scenario Index in §1. Each case has three parts: **"You say"**, **"Assistant replies (sketch)"** and **"🖥️ Workbench"**; illustrative numbers follow real computation conventions (random-effects REML / DL etc.), and actual values depend on your data.
 
-> **Computation runs on the cloud coze R engine by default** (outbound disclosure in Section 5). **Not available in chat**: literature retrieval / screening / PDF download / data extraction (use the workbench **Literature Prep** module) and manuscript writing (currently not offered).
+> **Computation runs on the cloud analysis engine by default** (outbound disclosure in Section 5). **Not available in chat**: literature retrieval / screening / PDF download / data extraction (use the workbench **Literature Prep** module) and manuscript writing (currently not offered).
 
 ## ★ Basic usage
 
@@ -456,7 +456,7 @@ A: Yes. Pooling analyses only need the **per-study effect data** (binary `ai/bi/
 A: By default it's **per group**; paired / crossover designs report per-sequence, and survival often reports total events needed. The output always labels this clearly.
 
 **Q: Does the analysis run as soon as I describe a request?**
-A: Yes. Once you describe the request, the assistant **auto-executes** and returns the real numbers + figures — no extra trigger word needed. Computation runs on the cloud coze R engine (data disclosure in Section 5).
+A: Yes. Once you describe the request, the assistant **auto-executes** and returns the real numbers + figures — no extra trigger word needed. Computation runs on the cloud analysis engine (data disclosure in Section 5).
 
 **Q: I want the reproducible R code for submission or audit — how do I ask?**
 A: Say **"give me the full R code"**. Every analysis returns reproducible R code (with R and package versions), which you can copy, modify, and re-run yourself.
@@ -468,13 +468,13 @@ A: Yes. By default the output language follows your OS language setting — Chin
 A: Say **"help me convert my SPSS/Excel data to CSV"** — the assistant will recommend installing `@skill:statdata-transfer` for 50+ format conversions.
 
 **Q: What if my data must stay confidential?**
-A: Run the whole analysis with **simulated / placeholder data**, then ask the skill for the **full reproducible R code** and run it yourself locally with your real data. The skill itself only sends your **analysis parameters / summary statistics** (event counts, sample sizes, effect sizes) to the cloud coze R engine — it **never touches your raw datasets or individual-patient records** (unless you explicitly choose to run an IPD analysis through the cloud, in which case sending IPD to the cloud is your decision).
+A: Run the whole analysis with **simulated / placeholder data**, then ask the skill for the **full reproducible R code** and run it yourself locally with your real data. The skill itself only sends your **analysis parameters / summary statistics** (event counts, sample sizes, effect sizes) to the cloud analysis engine — it **never touches your raw datasets or individual-patient records** (unless you explicitly choose to run an IPD analysis through the cloud, in which case sending IPD to the cloud is your decision).
 
 **Q: What if I found an error in the result — how do I report it?**
 A: This skill follows the standard bug-report workflow. If you suspect the result is wrong (or the engine errored), just say **"report a bug" / "上报问题" / "提交错误报告"**. The skill also **proactively asks** whether to report when it detects a likely defect (e.g. the engine errors or retries still fail) — at most **once per session**, and you can always decline. Either way, the assistant will:
 1. **Propose a sanitized report** (11-field whitelist: skill / skill_version / test / error_type / error_code / engine_status / description / locale / query_origin / session_hash / attempts — **no raw input values or personal data**, except the `description` field where you decide what to disclose, e.g. the algorithm/function used and the error message);
 2. **Show the full report text for your review** — you can add a problem description or correct anything before confirming;
-3. **Send after your explicit confirmation** — to the unified endpoint `https://ct-bugreport.coze.site/run` (if this session called coze) or, if purely local, **save the sanitized report locally and show you the author contact** so you can email it yourself if you choose (the skill itself does not send it; data never leaves your machine unless you email it);
+3. **Send after your explicit confirmation** — to the unified endpoint `https://ct-bugreport.coze.site/run` (if this session used the cloud service) or, if purely local, **save the sanitized report locally and show you the author contact** so you can email it yourself if you choose (the skill itself does not send it; data never leaves your machine unless you email it);
 4. **Receive an acknowledgment** — including whether a previously submitted report from your source has already been fixed (with the fix note) or is still pending.
 
 You stay in full control: the report is shown to you **before** anything is sent, and nothing is transmitted without your explicit "send" confirmation.
@@ -486,10 +486,10 @@ A: In the workbench, the result area states the specific cause and offers a **Re
 
 ## 4. Execution Model
 
-- **Auto-execution:** Once you describe a request, the skill **auto-executes** the analysis and returns real numbers + figures — no extra trigger word or confirmation needed. Computation runs on the cloud coze R engine by default.
-- **Default compute path:** The skill sends the analysis request to the cloud coze R engine (`https://ct-meta.coze.site/run`) (data disclosure in Section 5).
+- **Auto-execution:** Once you describe a request, the skill **auto-executes** the analysis and returns real numbers + figures — no extra trigger word or confirmation needed. Computation runs on the cloud analysis engine by default.
+- **Default compute path:** The skill sends the analysis request to the cloud analysis engine (endpoint and data disclosure in Section 5).
 - **Reproducible code:** Every analysis returns reproducible R code (with R + package versions); say **"give me the full R code"** to obtain it for submission or audit.
-- **Outbound authorization:** The default endpoint is pre-approved and runs automatically; a custom endpoint (`COZE_META_ENDPOINT`) asks for confirmation on first use (see Section 5).
+- **Outbound authorization:** The default endpoint is pre-approved and runs automatically; a custom endpoint asks for confirmation on first use (see Section 5).
 - **Output is for reference only** — validate before journal submission or regulatory use.
 
 ---
@@ -501,7 +501,7 @@ The skill sends data externally in **two** situations: ① when you describe an 
 **5.1 Analysis request (cloud computation)**
 - **What is sent:** your **analysis data** — **summary statistics** such as study event counts / sample sizes / effect sizes. No personal identifiers; payloads are sanitized before sending.
 - **When:** the skill **auto-sends** after you describe a request; **before the first outbound call each session**, the skill gives you a one-time spoken disclosure of what is sent and to which endpoint (then executes automatically, without per-call confirmation).
-- **Endpoint:** default `https://ct-meta.coze.site/run` (pre-approved in `adapters/config.json` `auto_approve_endpoints`). A custom endpoint (`COZE_META_ENDPOINT`) asks for confirmation on first use (AUTH-BLOCK), and is persisted to the whitelist after you approve.
+- **Endpoint:** default `https://ct-meta.coze.site/run` (pre-approved). A custom endpoint asks for your confirmation on first use, and is remembered after you approve.
 - **If declined:** the skill returns a clear "cloud analysis not used" message.
 
 **5.2 Metadata sent with the request**
@@ -520,13 +520,7 @@ Neither is used to identify you personally.
 
 ---
 
-## 6. Advanced Reference (moved to a separate file)
-
-CLI examples, bidirectional solving, curve mode, core formulas, system requirements, common errors, full file structure, and references for developers have been moved to **[references/ADVANCED.md](references/ADVANCED.md)**. Ordinary users don't need it; see Sections 1-5 for daily use.
-
----
-
-**Version**: v2.32.0 | **License**: MIT | **Authors**: medstatstar, phoe-zip
+**Version**: v2.33.0 | **License**: MIT | **Authors**: medstatstar, phoe-zip
 
 For feature requests, bug reports, or other feedback, please contact the author directly at medstatstar@gmail.com (Wintone Zhang / 张文彤).
 

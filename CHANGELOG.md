@@ -4,6 +4,35 @@ All notable changes to the `meta-analysis` skill are recorded here. Format based
 
 ---
 
+## [2.33.0] — 2026-11-15 · 工作台页面设置对齐 ct-base 更新规范（本地已修，未发布）
+
+### Fixed · Workbench UI
+- 版本锚点统一至 2.33.0：`AGENTS.md` / `workbench.config.json` / HTML 内嵌副本 / 页脚静态占位。
+- 补齐 config 契约必填项 `title.{zh,en}` / `backend.mode`；页面新增 `#wb-config` 运行期加载链、`wbApplyTheme()` 兜底与页脚版本渲染（§6.1 / §18.2 / §31.1）。
+- 语言切换后派发 `wb:langchange`（§24.4）；localStorage 键迁移至 `wb.meta-analysis.*` 命名空间并保留旧键一次性读取（§27.13）。
+- 状态 pill 补 260px 限幅与内层省略号；JS 拼接样式中的裸 px 字号改 `var(--wb-fs-xs)`、说明文字色改 `var(--wb-sub)`。
+- favicon 同目录副本随发布包补齐（运行时仍走 `server.py` 的 `/icon.svg` 路由，行为不变）。
+- 页脚框架说明改为中性表述「基于 ct-base 标准框架构建」（非 CT 技能口径，§5.2③ 允许自有表述）；保留 C7 官网钮。
+
+> 依据：`ct-base/references/workbench_ui.md`（2026-11-15 版）§5.2 / §6.1 / §18.2 / §24.4 / §27.13 / §32.6。
+> 配色类机检 WARN 按 §32.6「特殊技能：结构严 / 配色松」豁免保留；标准四区 id 未迁移（需重构业务渲染层，保留 WARN）。
+
+### Fixed · 发布前全面检查整改（ct-update，§16.0–§16.22）
+
+- **§16.20 用户可见文案（关联 §13.20）**：两份 README 中非受控语境下的后端品牌点名与端点地址全部中文化/中性化（顶部模块映射、图形可用性、FAQ、执行模型共 19 处改为「云端分析引擎 / cloud analysis engine」，并移除执行模型段落里重复张贴的地址与 `COZE_META_ENDPOINT` 字样）；**§5「数据与隐私」与问题报告去向的端点属 §13.3「唯一例外」强制出站披露，保留未删**。工作台 HTML 0 命中（复核确认）。
+- **§16.1.1 / §3.2 门槛自证**：`summary` 与 `description`（中英）删除「云端 R 引擎凭证随包分发，零用户侧配置 / zero user-side configuration」及同类档次自证（F37 转绿）。
+- **§16.17 触发词双语成对**：`triggers` 由 14 条补齐为中英成对 27 条（`meta分析 / meta analysis`、`系统评价 / systematic review`、`森林图 / forest plot`、`漏斗图 / funnel plot`、`异质性 / heterogeneity`、`发表偏倚 / publication bias`、`元回归 / meta-regression`、`网状meta / network meta`、`贝叶斯meta / bayesian meta`、`效应量转换 / effect size conversion`、`试验序贯分析 / TSA`、`诊断meta / diagnostic meta`、`全流程meta分析 / full meta pipeline`，含 `meta-analysis`），改用 YAML 流式列表写法把 SKILL.md 控制在 187 行（F02 软上限解除）。
+- **§16.5 版本锚点**：两份 README 页脚版本信息行 `v2.32.0 → v2.33.0`（F32 转绿），作者字段不变。
+- **§16.8 共享件同源**：`references/term_map.json` 由 ct-base 真源重新同步（补 `垂体` / `垂体腺瘤` / `成纤维细胞生长因子21` / `胰淀素` 4 条），`workbench/workbench.config.schema.json` 由 `inject_workbench_shared.py` 注入（不再手改叶子）；`shared_sync_check.py` 由 exit 1 转 exit 0。
+- **§16.13 C13 外部资源白名单**：工作台 HTML 的 `tokens.css` / `workbench.css` / `app.js` 三处引用改为 `./` 相对路径写法，C13 WARN 清零；`build_publish.py` 内容哈希改写与校验同步兼容 `./` 前缀（否则构建报「哈希未写入引用」）。
+- **§16.13 C18 / §5.14 敏感回显**：`server.py` 新增 `_sanitize_detail()` 与全局 `HTTPException` 处理器——错误响应统一过滤内部绝对路径（盘符 / UNC / POSIX 深路径）与 ≥32 位长令牌，并截断 500 字符；另将 7 处直接回显内部对象/路径的 `HTTPException`（`run_fullflow` / `rewind` / `resume` 未返回会话路径、`会话不存在：{path}` ×2、分析结果与文献解析失败原文）改为面向用户的中性提示。运行时实测 `/api/session?path=C:\...` 返回 `{"detail":"会话不存在或已过期"}`。
+- **§16.5 F20 顶层非标准条目**：`.ctbase_wb_injected.json` 纳入 `.gitignore` / `.clawhubignore`（注入器本地元信息，不入库、不进包）。
+
+### Notes · 未重跑项留痕（§16.6）
+- README 案例集本轮**未重跑**（无引擎改动，案例结论与图表均来自 2.32.0 实跑记录）；按 §16.21 A 档口径（案例数 ≥3 且含 Complex+Vague 降级为 WARN）不阻断，留待下次涉及引擎/R 脚本变更时随实测刷新。
+- 运行期安全 10 项签收单见 `references/runtime_security_signoff.md`（§16.19）。
+
+
 ## [2.32.0] — 2026-11-11 · 自动检查技能诊断修复 + 发布前核查 P0/P1 整改（本地已修，未部署 / 未发布）
 
 > 来源：ct-update「自动检查技能」对飞书 searchlog 近 30 天 459 条 meta-analysis 调用的三类分析，

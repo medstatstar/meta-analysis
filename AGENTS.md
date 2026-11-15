@@ -1,4 +1,4 @@
-# AGENTS.md — meta-analysis v2.21.2 (R-based Meta-Analysis Skill)
+# AGENTS.md — meta-analysis v2.33.0 (R-based Meta-Analysis Skill)
 
 > This skill is a published skill (A-tier equivalent). Its AGENTS.md is **English-only** (SKILL.md body + references + AGENTS.md are English-only for published skills). Compute is delegated to a coze workflow (coze-only); no local R engine is shipped or advertised.
 

@@ -112,6 +112,7 @@ adapters/coze/.venv/
 
 # ── F20 对齐补齐（2026-10-06 周检）：与 .gitignore 同集 ──
 .ctbase_injected.json
+.ctbase_wb_injected.json
 
 # ── F15 二段：任意层级的 .venv（gitignore 语义双写，确保发布集排除）──
 **/.venv/
