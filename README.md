@@ -14,7 +14,7 @@
 
 > **Easy-to-use R-based Meta-Analysis for Clinical Researchers**
 >
-> You don't need to code or memorize commands — just describe your meta-analysis needs in **plain language inside a chat**, and the skill **automatically runs** the full analysis (pooling, figures, report) for you. Powered by R and 14 core + 2 optional professional R packages (metafor, meta, netmeta, bayesmeta, dosresmeta, mada, etc.), it returns results in Chinese or English depending on your OS language setting (you can force-switch via a prompt at any time). Once you describe a request, the skill **auto-executes** and returns results + figures; ask for the full reproducible R code at any time.
+> You don't need to code or memorize commands — just describe your meta-analysis needs in **plain language inside a chat**, and the skill **automatically runs** the full analysis (pooling, figures, report) for you. Powered by R with a validated set of domain-standard meta-analysis packages, it returns results in Chinese or English depending on your OS language setting (you can force-switch via a prompt at any time). Once you describe a request, the skill **auto-executes** and returns results + figures; ask for the full reproducible R code at any time.
 
 ---
 
@@ -31,8 +31,6 @@ meta-analysis is part of the CT-series skill family, built for three groups:
 ## 1. What You Can Do — Scenario Index
 
 The **systematic-review workflow** (upstream gate) comes first; everything else is grouped by **analysis purpose**. Each row gives the typical **clinical scenario** plus a line you can **copy verbatim**. The same analysis may be reached from several entry points.
-
-> The underlying R packages (metafor / meta / netmeta …) are listed in Section 6 "Advanced Reference"; ordinary users don't need to care.
 
 > **📌 Mapping to the five Workbench modules (aligned 2026-10-27)**: this index is co-designed with the published workbench (`https://meta.medstatstar.com`) — **Topic Assessment** (in chat: Case 6 / topic framework), **Literature Prep** (retrieval / screening / PDF download / data extraction — workbench-only, not available in chat), **Meta Analysis** (tables ①–⑤ below, all through the cloud analysis engine), **Sample Size**, **Manuscript** (currently not offered).
 >
@@ -86,14 +84,13 @@ The **systematic-review workflow** (upstream gate) comes first; everything else 
 ### ④ Advanced Models
 | Scenario | Try saying in chat |
 |:---|:---|
-| Frequentist NMA | "Run network meta with 4 interventions, use netmeta" |
-| Bayesian NMA (Stan) | "Run Bayesian network meta, Stan backend" |
-| Bayesian NMA (JAGS) | "Run Bayesian network meta, JAGS backend" |
+| Frequentist NMA | "Run network meta with 4 interventions" |
+| Bayesian NMA | "Run Bayesian network meta" (locally only — needs extra Bayesian software) |
 | Multilevel meta | "Run 3-level meta with multiple effects within studies" |
 | Multivariate meta | "Pool a meta with multiple correlated outcomes" |
 | IPD meta | "I have individual patient data — run IPD meta" |
-| Dose-response | "Run dose-response meta, dosresmeta" |
-| Survival meta | "Pool survival HR via metafor (survmeta removed)" |
+| Dose-response | "Run dose-response meta" |
+| Survival meta | "Pool survival HR" |
 | Trial sequential analysis | "Run TSA — see how many more studies are needed" |
 | Bootstrap meta | "Use Bootstrap for nonparametric DL estimation" |
 | Component NMA (CNMA) | "Run component network meta — decompose combination treatments (A+B, additive model) and test the additivity assumption" |
@@ -302,13 +299,13 @@ Below are **16 real cases**, graded by difficulty (★ basic / ★★ advanced /
 **Assistant replies (sketch):**
 
 > 4 interventions is clear. Two key choices remain:
-> **① Analysis framework?** (a) Frequentist — `netmeta` (inverse-variance, suits consistent networks, available in the cloud); (b) Bayesian — `gemtc` (JAGS) / `multinma` (Stan), but **JAGS cannot be installed in the cloud container without root**, so use (a) netmeta in the cloud; Bayesian is available locally.
+> **① Analysis framework?** (a) Frequentist — the standard inverse-variance network model; suits consistent networks and **runs on the cloud engine**; (b) Bayesian — needs additional Bayesian software that **is not available on the cloud engine**, so it runs **locally only**.
 > **② Dose-response?** (a) No (pure pairwise comparison); (b) Yes (needs dose-effect parameters, Bayesian is more suitable).
 > **③ Unsure?** → say "explain the differences between these choices in detail" and I'll clarify before you decide.
 
 **🖥️ Workbench:**
 
-> On the **Literature Prep** start page you can tick "Network meta-analysis (NMA)" to launch an NMA (needs 3+ interventions compared in the same network). But **frequentist-vs-Bayesian framework choice, dose-response and other advanced options are not offered in the workbench** — decide in chat (frequentist `netmeta` works in the cloud; Bayesian `gemtc` / `multinma` depend on JAGS, usually unavailable in the container without root, available locally).
+> On the **Literature Prep** start page you can tick "Network meta-analysis (NMA)" to launch an NMA (needs 3+ interventions compared in the same network). But **frequentist-vs-Bayesian framework choice, dose-response and other advanced options are not offered in the workbench** — decide in chat (the frequentist framework runs on the cloud engine; the Bayesian framework needs extra software and is **locally only**).
 
 ### Case 8 · Publication-bias diagnosis (Egger + trim-and-fill)
 
@@ -449,6 +446,18 @@ Below are **16 real cases**, graded by difficulty (★ basic / ★★ advanced /
 
 ## 3. First-Time FAQ
 
+> ⚠️ **Time and search-volume note:** literature probing (the optional topic-assessment step) takes seconds to under a minute per query — measured **8.5–18.6 s** for a single English topic across the Cochrane + PubMed + Europe PMC sources (8 records per source, tested 2026-11-15). Full systematic-review retrieval and PDF collection are delegated to the `ct-literature` skill and can take several minutes. Every run is bounded: the built-in probe returns **at most 8 records per source and at most 3 sources per query**, and is truncated at the cap rather than hanging. To shorten a wait, narrow the year range, use one concrete English topic, or skip the probe and go straight to the analysis itself.
+
+**Q: Why can't the retrieval be faster?**
+A: The skill **only uses the public retrieval interfaces each site officially provides** (the open APIs of Cochrane, PubMed and Europe PMC and similar sources), in full compliance with their terms of use — sources are queried politely, one page at a time, so it cannot match the speed of an aggressive bulk scraper. Specifically:
+1. **Different sources already run in parallel** (one concurrent task per source, which is the ceiling each API allows) — adding more parallelism brings no gain;
+2. **Within a single source the queries must run serially** — parallel paging of the same endpoint triggers rate limits or blocks;
+3. The real cost in this skill is **cross-source dedup and verification**, plus PDF parsing when a full review is delegated; a tight topic and a narrow year range shorten it markedly;
+4. The number of records is linearly related to elapsed time — keeping it modest keeps the wait under control.
+
+**Q: Can I search in Chinese?**
+A: Yes, with one caveat. A Chinese topic is **automatically translated into an English query** before retrieval (Cochrane / PubMed / Europe PMC index English abstracts only, so an untranslated Chinese phrase returns almost nothing — and that would look like "nobody has done this yet", a misleading novelty signal). The translated query is **shown back to you and stays editable**, and a built-in terminology table covers common Chinese drug and disease names. If translation fails (no model endpoint available, a timeout, or output that is not recognisably English), the skill **asks you for the English query explicitly** instead of guessing. For best recall — especially for rare diseases and new compounds — **use English terms directly**.
+
 **Q: I only gave effect size and study count, no other parameters — will it still compute?**
 A: Yes. Pooling analyses only need the **per-study effect data** (binary `ai/bi/ci/di`, continuous `mean/sd/n`, or pre-computed `te/seTE`); unspecified options are filled with sensible defaults (random-effects REML/DL, two-sided α = 0.05, 1:1 allocation, etc.). If a **required** parameter is missing (e.g. mean or sd for two-arm continuous data), the assistant asks first and then computes.
 
@@ -462,13 +471,13 @@ A: Yes. Once you describe the request, the assistant **auto-executes** and retur
 A: Say **"give me the full R code"**. Every analysis returns reproducible R code (with R and package versions), which you can copy, modify, and re-run yourself.
 
 **Q: On a Chinese system, is the output in Chinese?**
-A: Yes. By default the output language follows your OS language setting — Chinese on a Chinese-OS, English otherwise. This default requires no extra permission and only affects display language; you can force-switch anytime via a prompt (e.g. "用中文回复" / "switch to English").
+A: Yes. By default the output language follows your OS language setting — Chinese on a Chinese-OS, English otherwise. This default requires no extra permission and only affects display language; you can force-switch anytime via a prompt (e.g. "用中文回复" / "switch to English"). The boundary is: your **chat answers and deliverables** (report, figures, tables, code) follow the language setting; the **console / progress lines** emitted during a run may stay in a fixed auxiliary language — they are runtime noise and do not change the language of what you receive.
 
 **Q: My data is in SPSS/Excel/Stata format — what do I do?**
 A: Say **"help me convert my SPSS/Excel data to CSV"** — the assistant will recommend installing `@skill:statdata-transfer` for 50+ format conversions.
 
 **Q: What if my data must stay confidential?**
-A: Run the whole analysis with **simulated / placeholder data**, then ask the skill for the **full reproducible R code** and run it yourself locally with your real data. The skill itself only sends your **analysis parameters / summary statistics** (event counts, sample sizes, effect sizes) to the cloud analysis engine — it **never touches your raw datasets or individual-patient records** (unless you explicitly choose to run an IPD analysis through the cloud, in which case sending IPD to the cloud is your decision).
+A: Run the whole analysis with **simulated / placeholder data**, then ask the skill for the **full reproducible R code** and run it yourself locally with your real data. The skill itself only sends your **analysis parameters / summary statistics** (event counts, sample sizes, effect sizes) to the cloud analysis engine — it **never touches your raw datasets or individual-patient records** (unless you explicitly choose to run an IPD analysis through the cloud, in which case sending IPD to the cloud is your decision). The analysis engine is **deployed and operated by this project itself**, stays inside the boundary the project controls, and is not shared with any third-party public cloud — so this step does not constitute data leaving your control.
 
 **Q: What if I found an error in the result — how do I report it?**
 A: This skill follows the standard bug-report workflow. If you suspect the result is wrong (or the engine errored), just say **"report a bug" / "上报问题" / "提交错误报告"**. The skill also **proactively asks** whether to report when it detects a likely defect (e.g. the engine errors or retries still fail) — at most **once per session**, and you can always decline. Either way, the assistant will:
@@ -496,7 +505,7 @@ A: In the workbench, the result area states the specific cause and offers a **Re
 
 ## 5. Data & Privacy
 
-The skill sends data externally in **two** situations: ① when you describe an analysis request, the skill **auto-sends** the analysis request to execute; ② when you confirm sending an error report. **Neither sends personal identifiers.**
+The skill sends data externally in **three** situations: ① when you describe an analysis request, the skill **auto-sends** the analysis request to execute; ② when you confirm sending an error report; ③ when you type a **Chinese topic** in the web workbench, the phrase is translated into an English query (Section 5.4). **None of them sends personal identifiers.**
 
 **5.1 Analysis request (cloud computation)**
 - **What is sent:** your **analysis data** — **summary statistics** such as study event counts / sample sizes / effect sizes. No personal identifiers; payloads are sanitized before sending.
@@ -516,6 +525,12 @@ Neither is used to identify you personally.
 - **Endpoint:** unified bug-report endpoint `https://ct-bugreport.coze.site/run`.
 - **If declined:** nothing is sent; if there is no cloud call this session, the report is saved locally instead (`save_local_report`, data never leaves the machine).
 
+**5.4 Chinese topic translation (web workbench only)**
+- **What is sent:** **only the Chinese topic phrase you typed** — no data, no file, no personal identifier.
+- **When:** only if you use the web workbench and type a Chinese topic. In the chat surface the assistant translates in-conversation, with no separate outbound call.
+- **Where:** the model endpoint already configured on your own machine or by this project; the reply is a single English query string, which is **shown back to you and stays editable**.
+- **If it fails:** no retry loop and no accumulation — the skill asks you for an English query instead of guessing.
+
 > **In one sentence:** your **analysis summary data** is **auto-sent** to the cloud after you describe a request (with a one-time disclosure before the first outbound call each session); **error reports** go to the unified endpoint only after your confirmation; the two anonymous metadata fields (attribution hash + answer language) are for anonymous attribution. Raw data and individual records never leave your machine.
 
 ---
@@ -528,9 +543,7 @@ For feature requests, bug reports, or other feedback, please contact the author 
 
 ## Confidentiality Notice
 
-> The CT series consists of 20+ specialized domain skills, organized into **two tiers — A, B** — by "whether the input contains confidential information" (network / egress / publish are independent orthogonal attributes; see ct-base §11), providing full coverage of the entire new-drug clinical trial (Clinical Trial) lifecycle.
+> The CT series consists of 20+ skills, organized into **two tiers — A and B** — by "whether the input contains confidential information", providing full coverage of the new-drug clinical trial lifecycle.
 >
-> - **Tier A (non-confidential input)**: run fully locally using only ordinary data; Tier A may need external public retrieval but involves no confidential information. These skills are published openly on GitHub.
-> - **Tier B (confidential input)**: accept strictly confidential clinical-trial data / protocols / CRFs from pharma sponsors (e.g., ct-analysis, ct-sdtm, ct-protocol, ct-eligibility); Tier B is processed locally and never leaves the boundary (egress=none), or additionally requires policy approval (egress=approval-req, e.g. ct-eligibility). Tier B packages contain zero confidential data but are NOT publicly published (stays fully local) — confidential input never ships with the package or leaves the machine. For custom / on-prem deployment, contact the author.
->
-> 📧 Contact: medstatstar@gmail.com (Wintone Zhang / 张文彤)
+> - **Tier A (non-confidential input)**: the input is ordinary data and involves no confidential information. Tier A skills can run after local installation or be used via the Web interface, and all Tier A skills are published openly on GitHub.
+> - **Tier B (confidential input)**: the input contains clinical-trial data / protocols / CRFs that pharma sponsors must keep strictly confidential. Tier B skills can either be installed and processed locally (data never leaves your domain) or be used via the Web interface with no installation required (data is de-identified before upload), but Tier B skills themselves are not published openly. For custom / on-prem deployment needs, contact the author.
