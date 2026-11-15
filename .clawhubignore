@@ -170,3 +170,14 @@ topic_report.html
 probe_*.json
 probe_*.py
 .pytest_cache_acl_broken/
+
+# ── 2026-11-15 清理：注入/改写脚本的临时副本与 .orig 快照，一律不得随包 ──
+# 实例：scripts/r_libs.py.tmp_inject_20261020-105429、scripts/nma_codex/README.md.readmebak2b
+# 曾因缺少规则被 git 跟踪并随三平台包发布（本地已删除，规则在此兜底）。
+*.tmp_inject*
+*.tmp_*
+*readmebak*
+*.orig
+*.orig_bak*
+__pycache__/
+.pytest_cache/

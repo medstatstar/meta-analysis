@@ -183,3 +183,12 @@ topic_report.html
 probe_*.json
 probe_*.py
 .pytest_cache_acl_broken/
+
+# ── 2026-11-15 清理：注入/改写脚本的临时副本与 .orig 快照不得再被跟踪 ──
+# 实例：scripts/r_libs.py.tmp_inject_20261020-105429、scripts/nma_codex/README.md.readmebak2b、
+#       workbench/workbench.html.orig —— 均已从工作区与 git 索引移除。
+*.tmp_inject*
+*.tmp_*
+*readmebak*
+*.orig
+*.orig_bak*
