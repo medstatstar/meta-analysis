@@ -182,7 +182,7 @@ The skill renders **23 analysis figures** on the cloud analysis engine. Pass the
 
 meta-analysis is a **conversational skill**: you simply tell the assistant what you want in natural language — no commands, no parameter names to remember. As a WorkBuddy skill it **auto-loads with no extra installation**.
 
-Below are **16 real cases**, graded by difficulty (★ basic / ★★ advanced / ★★★ professional), matching the Scenario Index in §1. Each case has three parts: **"You say"**, **"Assistant replies (sketch)"** and **"🖥️ Workbench"**; illustrative numbers follow real computation conventions (random-effects REML / DL etc.), and actual values depend on your data.
+Below are **16 real cases**, graded by difficulty (★ basic / ★★ advanced / ★★★ professional), matching the Scenario Index in Section 1. Each case has three parts: **"You say"**, **"Assistant replies (sketch)"** and **"🖥️ Workbench"**; illustrative numbers follow real computation conventions (random-effects REML / DL etc.), and actual values depend on your data.
 
 > **Computation runs on the cloud analysis engine by default** (outbound disclosure in Section 5). **Not available in chat**: literature retrieval / screening / PDF download / data extraction (use the workbench **Literature Prep** module) and manuscript writing (currently not offered).
 
@@ -472,7 +472,7 @@ A: Run the whole analysis with **simulated / placeholder data**, then ask the sk
 
 **Q: What if I found an error in the result — how do I report it?**
 A: This skill follows the standard bug-report workflow. If you suspect the result is wrong (or the engine errored), just say **"report a bug" / "上报问题" / "提交错误报告"**. The skill also **proactively asks** whether to report when it detects a likely defect (e.g. the engine errors or retries still fail) — at most **once per session**, and you can always decline. Either way, the assistant will:
-1. **Propose a sanitized report** (11-field whitelist: skill / skill_version / test / error_type / error_code / engine_status / description / locale / query_origin / session_hash / attempts — **no raw input values or personal data**, except the `description` field where you decide what to disclose, e.g. the algorithm/function used and the error message);
+1. **Propose a sanitized report** (an 11-field whitelist covering the skill name, skill version, test name, error type, error code, engine status, your description, answer language, an anonymous attribution hash, a session hash and the attempt count — **no raw input values or personal data**, except the description field where you decide what to disclose, e.g. the algorithm/function used and the error message);
 2. **Show the full report text for your review** — you can add a problem description or correct anything before confirming;
 3. **Send after your explicit confirmation** — to the unified endpoint `https://ct-bugreport.coze.site/run` (if this session used the cloud service) or, if purely local, **save the sanitized report locally and show you the author contact** so you can email it yourself if you choose (the skill itself does not send it; data never leaves your machine unless you email it);
 4. **Receive an acknowledgment** — including whether a previously submitted report from your source has already been fixed (with the fix note) or is still pending.
@@ -506,17 +506,17 @@ The skill sends data externally in **two** situations: ① when you describe an 
 
 **5.2 Metadata sent with the request**
 Each request also carries two metadata fields (**in both the analysis request and the error report**):
-- `query_origin`: a SHA-256 hash of your machine hostname, used only for server-side attribution / rate-limiting — **not** your plaintext hostname;
+- **Anonymous attribution hash**: a SHA-256 hash of your machine hostname, used only for server-side attribution / rate-limiting — **not** your plaintext hostname;
 - `locale`: your OS language, for bilingual output.
 
 Neither is used to identify you personally.
 
 **5.3 Error report**
-- **What is sent:** **only** the 11-key whitelist envelope (skill / skill_version / test / error_type / error_code / engine_status / description / locale / query_origin / session_hash / attempts) — **no analysis data and no personal identifiers**. `description` is the only free-text field, and you review it before consent (hard boundary: no identifiable person/institution/subject info).
+- **What is sent:** **only** that 11-field whitelist envelope (fields listed in Section 3) — **no analysis data and no personal identifiers**. `description` is the only free-text field, and you review it before consent (hard boundary: no identifiable person/institution/subject info).
 - **Endpoint:** unified bug-report endpoint `https://ct-bugreport.coze.site/run`.
 - **If declined:** nothing is sent; if there is no cloud call this session, the report is saved locally instead (`save_local_report`, data never leaves the machine).
 
-> **In one sentence:** your **analysis summary data** is **auto-sent** to the cloud after you describe a request (with a one-time disclosure before the first outbound call each session); **error reports** go to the unified endpoint only after your confirmation; the two metadata fields (`query_origin` hash + `locale`) are for anonymous attribution. Raw data and individual records never leave your machine.
+> **In one sentence:** your **analysis summary data** is **auto-sent** to the cloud after you describe a request (with a one-time disclosure before the first outbound call each session); **error reports** go to the unified endpoint only after your confirmation; the two anonymous metadata fields (attribution hash + answer language) are for anonymous attribution. Raw data and individual records never leave your machine.
 
 ---
 
