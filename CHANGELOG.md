@@ -4,6 +4,47 @@ All notable changes to the `meta-analysis` skill are recorded here. Format based
 
 ---
 
+## [未发布] — 2026-11-16 · Block C 写作链路本地增强（引入外部技能优秀能力 + 修复过渡缺口）
+
+> **范围声明**：本轮改动**仅在本地技能目录**（`adapters/`、`references/`、`SKILL.md`、本文件）。
+> **未改** `workbench/publish/`、**未改**工作台前端、**未部署**、**未推仓库**（用户 2026-11-16 明确）。
+> **未 bump 版本号**：`SKILL.md` 仍为 2.33.0，避免牵连工作台版本锚点同步。
+
+### Added · 外部技能能力内化（`adapters/manuscript_quality.py`，新建）
+
+- **claim drift 五类扫描**（`stronger_verb` / `causal_language` / `unsupported_novelty` / `scope_expansion` / `stat_direction`）→ 引用式提炼自 `nature-polishing`（`Yuan1z0825/nature-skills`，Apache-2.0，已核）。
+- **hedging 三级校准**（`demonstrate` / `suggest` / `may_reflect`）→ 同源；C4 QA 提示项，不拦截。
+- **证据分级标注**（原文 / 推导 / 读数观察 / 推测，推测默认关闭）→ 提炼自 `norman-paper-reading` v1.4.0「区分事实、解释与推断」原则。
+- **逐条修订 tracker**（`pending` / `in_progress` / `done` / `wont_fix`，未闭环即阻塞）→ 提炼自 `nature-response` 返修纪律。
+- 来源与许可证核实状态、未引入项理由 → `references/manuscript_quality.md`。
+
+### Changed · Block C 接线（`adapters/block_c.py`）
+
+- **C2** 新增 `claim_drift` / `n_claim_drift` 返回；drift 命中并入 `hits`（`source="claim_drift"`）；`stats` 增补 `TE_random`。
+- **C4** 新增 QA 项「措辞强度已检查（claim drift）」「hedging 措辞已校准」、`revision_tracker`、`n_claim_drift`；nha4 提示补「措辞漂移 / 未闭环修订」计数。
+
+### Fixed · 过渡就绪度四项缺口
+
+- **G1** C3 参考列表回填死代码（占位符文案恒不匹配）→ 新增 `_swap_reference_list()` + 锚点 `<!--BC_REF_LIST-->`。
+- **G2** 仅 PMID 的文献被静默丢弃（原实现只取 DOI）→ 参考提取改为 doi/pmid/title 三选一。
+- **G3** 叙述扩写 LLM 最坏 12 端点 × 120 s = 1440 s 无上限 → 新增 `META_BC_NARRATIVE_MAX_ENDPOINTS=2` / `META_BC_NARRATIVE_TIMEOUT=90` / `META_BC_NARRATIVE_BUDGET=120`。
+- **G6** 章节清单缺「摘要」→ `_SECTION_PAIRS` 增加 `("摘要","Abstract")`。
+
+### Tests
+
+- `adapters/tests/test_block_c.py` 新增 8 用例：`TestReferenceBackfill`（5）+ `TestClaimDriftAndTracker`（3）。
+- 回归：`tests/test_block_c.py + tests/test_writing_advisor.py` → **96 passed**（基线 88）。
+
+### Docs
+
+- 新增 `references/manuscript_quality.md`（能力内化规则与来源标注）、`references/manuscript_unfreeze.md`（解冻步骤 + 7 条触发词 + 回退）。
+- `SKILL.md` §2.1 横幅与 §2.3 补注「本地已内化、未发布」。
+- **P2 · 数据提取表新增两列**（`references/data_templates.md`「通用选填列」节）：`not_reported`（未报告留白列，数值列不得用 `NR` 占位）+ `support_refs`（每条综合判断的支持文献，须标证据性质分级）。影响 `extract_assist`。
+- **P2 · publication_advisor 返修 tracker**（`references/publication_advisor_design.md`）：输出 dict 增 `revision_tracker`，新增「返修 tracker 结构」节，明确实现时复用 `manuscript_quality.build_revision_tracker()`、**不得另起一套**，参考 `nature-response`（Nature Review Studio）纪律。
+- **规范上收底座**：上述写作质量能力已在 `ct-base/references/writing_quality.md` 建立家族统一真源（v1.7.0），并推广至 `ct-protocol`（批注 tracker / claim-evidence map / 证据性质四级）与 `ct-literature`（PDF 解析产物引用规范）——均为本地更新、未发布。
+
+---
+
 ## [2.33.0] — 2026-11-15 · 工作台页面设置对齐 ct-base 更新规范（本地已修，未发布）
 
 ### Fixed · Workbench UI

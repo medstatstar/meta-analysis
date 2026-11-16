@@ -194,6 +194,34 @@ CheckMate-9LA,0.68,0.54,0.86
 
 ---
 
+## 通用选填列（全类型 · 2026-11-16 新增）
+
+以下两列**适用于所有 Type**，用于把「数据提取表」从纯数值表升级为**可溯源的提取台账**，
+供 `extract_assist` 与后续证据合成（`ct-literature` / Block C 引用）共用。两列均为**选填**，
+不参与计算、不影响 validate 通过。
+
+| 列名 | 含义 | 填写规则 |
+|---|---|---|
+| `not_reported` | **未报告留白列**：列出该研究**未报告**的关键项 | 多个项用 `;` 分隔（如 `sd; followup; allocation`）；无未报告项留空或写 `none`。**禁止**把未报告当成 0 或缺失值填入数值列——数值列保持真空白，未报告事实记在本列 |
+| `support_refs` | **支持文献列**：每条**综合判断**所依据的文献/出处 | 逐条编号，与提取表中的判断行对应（如 `1. Smith2020 表2; 2. [reflib:doc_x#chunk_3]`）；无出处写 `none`，**禁止**空口给综合判断 |
+
+**纪律**：
+
+1. **数值列不得用 `NR` 占位**（`NR` 只用于协变量无法定位的既有场景）；未报告事实一律记入 `not_reported`。
+2. `support_refs` 引用的片段须标证据性质分级（`原文` / `推导` / `读数观察` / `推测`，**推测默认关闭**）
+   ——口径见 `ct-base/references/writing_quality.md` §3；PDF 段落引用见
+   `ct-literature` 的 `references/pdf_citation.md`。
+3. **综合判断不得超出支持文献的表述**：`读数观察` 只支持「报告了 X」，不支持因果断言。
+
+**示例（Type 1 追加两列）**：
+
+| study | n_exp | event_exp | n_ctrl | event_ctrl | year | not_reported | support_refs |
+|-------|-------|-----------|--------|------------|------|--------------|--------------|
+| Zhang2020 | 100 | 15 | 100 | 30 | 2020 | sd; followup | 1. Zhang2020 表1（原文）; 2. [reflib:doc_a]（读数观察） |
+| Wang2019 | 80 | 20 | 80 | 35 | 2019 | none | 1. Wang2019 图2（读数观察） |
+
+---
+
 ## Type 4: File Upload / 文件上传
 
 **Supported formats / 支持格式**: `.csv`, `.xlsx`, `.xls`

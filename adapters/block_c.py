@@ -21,7 +21,9 @@ detect_overclaims，信封与 B3 复用）；ref_verify（CrossRef/PubMed 真实
 """
 
 import math
+import os
 import re
+import time
 import uuid
 
 import coze_client as cc
@@ -34,6 +36,14 @@ try:
     _HAVE_WA = True
 except Exception:  # noqa: BLE001 — 引擎缺失时降级为空，不阻断 C1
     _HAVE_WA = False
+
+# 措辞质量检查（2026-11-16，外部技能能力内化：claim drift / hedging / tracker）
+try:
+    import manuscript_quality as mq
+    _HAVE_MQ = True
+except Exception:  # noqa: BLE001 — 模块缺失时降级为不检查，不阻断流水线
+    mq = None
+    _HAVE_MQ = False
 
 # ---- Block C 阶段 ID（SPEC §9，严格匹配 coze 端编排对齐） ----
 C1 = "C1.draft"
@@ -48,10 +58,16 @@ GATE_REF_VERIFY = "reference_verification"
 GATE_MANUSCRIPT = "manuscript_approval"
 
 # 初稿必含章节（中英文对照组；C3 结构核验按「任一侧命中即视为存在」判定）
-_SECTION_PAIRS = [("背景", "Background"), ("方法", "Methods"), ("结果", "Results"),
-                  ("讨论", "Discussion"), ("结论", "Conclusion")]
+_SECTION_PAIRS = [("摘要", "Abstract"), ("背景", "Background"), ("方法", "Methods"),
+                  ("结果", "Results"), ("讨论", "Discussion"), ("结论", "Conclusion")]
 # 中英合一的必含章节清单（由 _SECTION_PAIRS 派生，避免两处清单漂移）
 _REQUIRED_SECTIONS = [s for _pair in _SECTION_PAIRS for s in _pair]
+
+# 参考文献列表体锚点（2026-11-16）：C3 核验后用**已核验**列表替换锚点后内容，
+# 保留其前的来源说明段（作者自备清单 / 检索命中交代）。历史实现用中文占位符
+# 「（待补充：由 C3 参考完整性核验后生成。）」，而 c1_draft 实际产出的是英文占位符，
+# 字符串永不匹配 → 回填分支恒不触发（C3 核验结果进不了初稿）。改用锚点后不再依赖文案。
+_REF_LIST_ANCHOR = "<!--BC_REF_LIST-->"
 
 # LLM 系统 prompt 模板
 _SYSTEM_PROMPT_ZH = """你是一位循证医学与流行病学写作专家。你的任务是基于给定的 meta 分析统计结果和研究数据，撰写一篇系统评价/meta 分析的初稿章节。
@@ -800,8 +816,9 @@ def c1_draft(topic, b_summary, studies=None, overclaim_hits=None,
     ref_lines = []
     for i, s in enumerate(studies_list, 1):
         ref_lines.append(f"{i}. {_study_cite(s)}")
-    references_block = ("\n".join(ref_lines) if ref_lines
-                        else "(To be added: generated after reference-integrity verification in C3 from the A2 search set.)")
+    _ref_core = ("\n".join(ref_lines) if ref_lines
+                 else "(To be added: generated after reference-integrity verification in C3 from the A2 search set.)")
+    references_block = _REF_LIST_ANCHOR + _ref_core
     if _from_evidence and ref_lines and _from_user:
         # 作者自备文献：出处必须写清是"作者上传的清单"（而非我们检索来的），
         # 并说明与流程内素材的合并情况 + 仍需在 C3 逐条核验。
@@ -1190,17 +1207,16 @@ def c1_expand_narrative(c1, topic, b_summary, studies=None, references=None,
 # ---------------------------------------------------------------------------
 # 参考文献格式化（C3 核验后自动填充初稿）
 # ---------------------------------------------------------------------------
-def format_references(c3_report, language="zh"):
-    """从 C3 核验结果生成格式化引用列表 Markdown。
+def format_reference_body(c3_report):
+    """从 C3 核验结果生成**列表体**（Markdown，无 ## 标题、无语言差异）。
 
     仅使用已核验的真实元数据（verified_title / verified_first_author / year / journal），
-    不虚构引用信息。
+    不虚构引用信息。C3 后回填初稿时用它替换 ## References 段的列表部分。
     """
     verifications = c3_report.get("ref_verifications") or []
     if not verifications:
         return ""
 
-    is_zh = (language != "en")
     lines = []
     for i, rv in enumerate(verifications):
         if rv.get("status") not in ("ok", None):
@@ -1229,33 +1245,74 @@ def format_references(c3_report, language="zh"):
         if parts:
             lines.append(f"{i+1}. " + ". ".join(parts))
 
-    if not lines:
-        return ""
+    return "\n\n".join(lines) if lines else ""
 
-    header = "参考文献" if is_zh else "References"
-    return f"## {header}\n\n" + "\n\n".join(lines)
+
+def format_references(c3_report, language="zh"):
+    """从 C3 核验结果生成带 ## 标题的引用段（标题随 language）。"""
+    body = format_reference_body(c3_report)
+    if not body:
+        return ""
+    header = "参考文献" if language != "en" else "References"
+    return f"## {header}\n\n" + body
+
+
+def _swap_reference_list(manuscript, body):
+    """把初稿 ## References 段的**列表部分**替换为 C3 已核验列表体。
+
+    两条路径：
+      ① 有锚点 `_REF_LIST_ANCHOR`（c1_draft 直通）：保留锚点前的来源说明段，
+         只替换锚点后至下一个 `## ` 之前的内容；
+      ② 无锚点（LLM 扩写重写了全文）：按 `## References` 标题定位，替换标题后整段；
+         若连标题都不存在（扩写删掉了该段），在文末追加完整 ## References 段。
+    最后统一清除锚点，避免标记泄漏进投稿稿。
+    """
+    if not body:
+        return manuscript.replace(_REF_LIST_ANCHOR, "")
+
+    if _REF_LIST_ANCHOR in manuscript:
+        head, _sep, tail = manuscript.partition(_REF_LIST_ANCHOR)
+        m = re.search(r"\n##\s+", tail)
+        tail = tail[m.start():] if m else ""
+        return (head + body + tail).replace(_REF_LIST_ANCHOR, "")
+
+    m = re.search(r"(?P<head>##\s+References[^\n]*\n)(?P<body>.*?)(?=\n##\s+|\Z)",
+                  manuscript, re.DOTALL)
+    if m:
+        return manuscript[:m.start("body")] + body + manuscript[m.end("body"):]
+    return manuscript.rstrip() + "\n\n## References\n\n" + body + "\n"
 
 
 # ---------------------------------------------------------------------------
 # C2 AI 评审（复用 B3 detect_overclaims）
 # ---------------------------------------------------------------------------
 def c2_ai_review(manuscript, b_summary):
-    """对生成的初稿做 AI 评审：复用 block_b.detect_overclaims（B3 单点实现）。
+    """对生成的初稿做 AI 评审：复用 block_b.detect_overclaims（B3 单点实现）+
+    manuscript_quality.detect_claim_drift（措辞漂移五类，2026-11-16 内化）。
 
-    若传入 manuscript 非空则审初稿全文；否则回退到 B3 已有命中。返回 {hits[], n_patterns,
-    stats}。stats 来自 B1 pairwise，避免重复计算。
+    若传入 manuscript 非空则审初稿全文；否则回退到 B3 已有命中。返回
+    {hits[], n_patterns, n_claim_drift, claim_drift[], stats}。stats 来自 B1 pairwise。
     """
     pw = b_summary.get("pairwise", {}) or {}
     stats = {"effect_measure": pw.get("effect_measure", "OR"),
              "ci_random": pw.get("ci_random"), "ci_fixed": pw.get("ci_fixed"),
              "p_random": pw.get("p_random"), "p_fixed": pw.get("p_fixed"),
-             "k": pw.get("k"), "I2": pw.get("I2")}
+             "k": pw.get("k"), "I2": pw.get("I2"), "TE_random": pw.get("TE_random")}
     text = (manuscript or "")
-    if text.strip():
+    has_text = bool(text.strip())
+    drift = mq.detect_claim_drift(text, stats) if (_HAVE_MQ and has_text) else []
+    if has_text:
         hits = detect_overclaims(text, stats)
     else:
-        hits = b_summary.get("overclaims", []) or []
-    return {"n_patterns": 12, "n_hits": len(hits), "hits": hits, "stats": stats}
+        hits = list(b_summary.get("overclaims", []) or [])
+    # 合并措辞漂移命中（带 source 标记，避免与 B3 的 12 类混淆；severity 复用 high/medium/low）
+    for d in drift:
+        _d = dict(d)
+        _d["source"] = "claim_drift"
+        _d["pattern"] = d.get("category")
+        hits.append(_d)
+    return {"n_patterns": 12, "n_hits": len(hits), "hits": hits, "stats": stats,
+            "claim_drift": drift, "n_claim_drift": len(drift)}
 
 
 # ---------------------------------------------------------------------------
@@ -1378,12 +1435,15 @@ def c3_reference_verify(manuscript, sections, references=None):
 # ---------------------------------------------------------------------------
 # C4 证据表 + 投稿前 QA（🔴 manuscript_approval 终闸）
 # ---------------------------------------------------------------------------
-def c4_evidence_qa(b_summary, c2_hits, c3_report):
+def c4_evidence_qa(b_summary, c2_hits, c3_report, claim_drift=None, manuscript=None):
     """生成 GRADE 证据表 + 投稿前 QA 清单。
 
     GRADE 证据表来自 B2 grade_report；QA 清单覆盖：统计量报告、森林图占位、过度声明处置、
-    参考核验。终闸 manuscript_approval（required=True）；critical = C3 critical 或 C2 含 high 过度声明未处置。
+    参考核验、措辞强度（claim drift）与 hedging 校准。终闸 manuscript_approval
+    （required=True）；critical = C3 critical 或 C2 含 high 过度声明未处置。
+    2026-11-16：新增 revision_tracker（逐条修订清单，提炼自 nature-response 的返修纪律）。
     """
+    claim_drift = claim_drift or []
     grade = b_summary.get("grade", {}) or {}
     domain = grade.get("domain_ratings", {})
     evidence_table = {
@@ -1407,10 +1467,25 @@ def c4_evidence_qa(b_summary, c2_hits, c3_report):
                           if not c3_report.get("refs_verified") else "已通过真实核验"))},
         {"item": "high 级过度声明已处置", "pass": len(high_oc) == 0,
          "detail": "存在未处置的 high 级过度声明" if high_oc else "无"},
+        {"item": "措辞强度已检查（claim drift）", "pass": len(claim_drift) == 0,
+         "detail": ("检出 %d 处措辞漂移：%s" % (len(claim_drift),
+                     ", ".join(sorted({d.get("category", "") for d in claim_drift})))
+                    if claim_drift else "未检出证明级/因果/范围扩张类措辞")},
+        {"item": "hedging 措辞已校准（提示项，不拦截）",
+         "pass": True,
+         "detail": (lambda h: "demonstrate=%d, suggest=%d, may_reflect=%d"
+                   % (h["counts"]["demonstrate"], h["counts"]["suggest"],
+                      h["counts"]["may_reflect"]))(mq.hedging_summary(manuscript or ""))
+                  if _HAVE_MQ else "模块不可用"},
     ]
     critical = bool(c3_report.get("critical", False)) or len(high_oc) > 0
-    return {"evidence_table": evidence_table, "qa": qa, "critical": critical,
-            "n_high_overclaim": len(high_oc)}
+    out = {"evidence_table": evidence_table, "qa": qa, "critical": critical,
+           "n_high_overclaim": len(high_oc)}
+    # 逐条修订 tracker：把 C2 全部命中转为待办条目（按来源分组，状态 pending）
+    if _HAVE_MQ:
+        out["revision_tracker"] = mq.tracker_from_review_hits(c2_hits or [], source="C2")
+        out["n_claim_drift"] = len(claim_drift)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1478,6 +1553,16 @@ def run_block_c(topic=None, studies=None, b_env=None, analysis=None, references=
                   evidence_error=evidence_error)
     # 叙述扩展（2026-09-25）：注入 LongCat-2.5 等后台大模型，将 scaffold 扩写为
     # 完整英文初稿（背景/讨论/结论/摘要不再留模板占位符）。任何失败回退到 scaffold。
+    # 叙述扩展预算（2026-11-16）：_candidates() 实测可达 12 个端点，逐个 timeout=120s
+    # → 最坏 1440s。逐一尝试对用户是黑盒长等待。改为「端点数上限 + 单端超时 + 总预算」
+    # 三重收敛，并把扩写结果回传 stage（expanded/endpoint/reason），不再静默降级。
+    _narr = {"expanded": False, "endpoint": None, "reason": None}
+    try:
+        _max_ep = int(os.environ.get("META_BC_NARRATIVE_MAX_ENDPOINTS", "2"))
+        _ep_timeout = int(os.environ.get("META_BC_NARRATIVE_TIMEOUT", "90"))
+        _budget = int(os.environ.get("META_BC_NARRATIVE_BUDGET", "120"))
+    except ValueError:
+        _max_ep, _ep_timeout, _budget = 2, 90, 120
     try:
         import topic_translate as _tt
         _cands = _tt._candidates()
@@ -1485,25 +1570,36 @@ def run_block_c(topic=None, studies=None, b_env=None, analysis=None, references=
             _prompt = build_narrative_prompt(topic, c1["manuscript"], b_summary,
                                              studies_list=studies_list,
                                              ref_sections=ref_sections)
+            _deadline = time.time() + _budget
             # 叙述扩展：用后台大模型（LongCat-2.5 等）将 scaffold 扩写为完整初稿
             # raw=True 模式给 8000 token 预算，足够产出完整论文叙述段
-            for _base, _k, _model in _cands:
+            for _base, _k, _model in _cands[:_max_ep]:
+                if time.time() >= _deadline:
+                    _narr["reason"] = "budget_exhausted"
+                    break
                 try:
-                    _raw = _tt._call(_base, _k, _model, _prompt, timeout=120,
+                    _raw = _tt._call(_base, _k, _model, _prompt, timeout=_ep_timeout,
                                      system="You are an evidence-based medicine / epidemiology writer. Write a submission-ready ENGLISH manuscript narrative strictly based on the provided data. Do not fabricate statistics or references.",
                                      raw=True)
-                except Exception:
+                except Exception as _e:  # noqa: BLE001 — 单端失败不阻断，继续下一个
+                    _narr["reason"] = f"endpoint_failed:{type(_e).__name__}"
                     continue
                 if _raw and _raw != c1["manuscript"]:
                     c1["manuscript"] = _raw
                     c1["char_count"] = len(_raw)
+                    _narr["expanded"] = True
+                    _narr["endpoint"] = _model
+                    _narr["reason"] = None
                     break
-    except Exception:
-        pass  # LLM 不可用时回退到 scaffold（已含真实数据与引用）
+            if not _narr["expanded"] and _narr["reason"] is None:
+                _narr["reason"] = "no_candidate_returned"
+    except Exception as _e:  # noqa: BLE001 — LLM 不可用时回退到 scaffold（已含真实数据与引用）
+        _narr["reason"] = f"unavailable:{type(_e).__name__}"
     s1 = _mk_stage(C1, 0, "completed",
                    {"manuscript": c1["manuscript"], "sections": c1["sections"],
                     "char_count": c1["char_count"],
-                    "evidence_status": c1.get("evidence_status")},
+                    "evidence_status": c1.get("evidence_status"),
+                    "narrative": _narr},
                    {"type": "review", "prompt": "请人工审阅初稿结构与事实准确性。",
                     "required": False, "gate": None})
     stages.append(s1)
@@ -1525,17 +1621,19 @@ def run_block_c(topic=None, studies=None, b_env=None, analysis=None, references=
     # references 未显式提供时，由 A2 文献集 DOI 构造（交 C3 真实核验）；均无则结构层通过、标记不可投稿
     _refs = references
     if _refs is None and studies_list:
-        _refs = [{"doi": s["doi"]} for s in studies_list if isinstance(s, dict) and s.get("doi")]
+        # 2026-11-16：原实现只取 doi → 仅有 PMID 的文献被静默丢弃、逃过 C3 核验，
+        # C4 会误判「参考核验通过」。改为 doi/pmid/title 齐备传入（任一标识符即可核验）。
+        _refs = [{"doi": s.get("doi"), "pmid": s.get("pmid"), "title": s.get("title")}
+                 for s in studies_list
+                 if isinstance(s, dict) and (s.get("doi") or s.get("pmid") or s.get("title"))]
     c3 = c3_reference_verify(c1["manuscript"], c1["sections"], _refs)
 
-    # C3 后：自动格式化参考文献，填充初稿「## 参考文献」章节
-    ref_text = format_references(c3, language=language)
-    if ref_text and "待补充" in c1["manuscript"]:
-        c1["manuscript"] = c1["manuscript"].replace(
-            "（待补充：由 C3 参考完整性核验后生成。）",
-            "\n\n" + ref_text
-        )
-        c1["sections"] = re.findall(r"^##\s+(.+)$", c1["manuscript"], re.MULTILINE)
+    # C3 后：用**已核验**列表回填初稿 ## References 段（2026-11-16 修复死代码）。
+    # 历史实现找中文占位符「待补充…」，而 c1_draft 产出的是英文占位符 → 恒不匹配，
+    # C3 核验结果从未进入初稿。现按锚点/标题定位替换，并保留来源说明段。
+    ref_body = format_reference_body(c3)
+    c1["manuscript"] = _swap_reference_list(c1["manuscript"], ref_body)
+    c1["sections"] = re.findall(r"^##\s+(.+)$", c1["manuscript"], re.MULTILINE)
     nha3 = {
         "type": "approve",
         "prompt": (f"参考完整性核验：{c3['n_references']} 条参考、"
@@ -1544,16 +1642,25 @@ def run_block_c(topic=None, studies=None, b_env=None, analysis=None, references=
         "required": True,
         "gate": GATE_REF_VERIFY,
     }
-    # C3 是红线闸（reference_verification）：无论结构是否通过，均须人工批准
-    s3 = _mk_stage(C3, 2, "await_human", c3, nha3)
+    # C3 是红线闸（reference_verification）：无论结构是否通过，均须人工批准。
+    # 2026-11-16：把回填后的初稿随 C3 阶段一起回传 —— 回填发生在 C1 快照之后，
+    # 若只改内存中的 c1，工作台 C1 面板仍显示回填前的稿子，已核验参考文献对
+    # 用户不可见。c3_view 为浅拷贝，多一个 manuscript 键不影响 C4 消费。
+    c3_view = dict(c3)
+    c3_view["manuscript"] = c1["manuscript"]
+    s3 = _mk_stage(C3, 2, "await_human", c3_view, nha3)
     stages.append(s3)
 
     # C4 证据表 + QA（🔴 终闸）
-    c4 = c4_evidence_qa(b_summary, c2.get("hits", []), c3)
+    c4 = c4_evidence_qa(b_summary, c2.get("hits", []), c3,
+                        claim_drift=c2.get("claim_drift", []),
+                        manuscript=c1["manuscript"])
     nha4 = {
         "type": "approve",
         "prompt": (f"投稿前 QA：GRADE={c4['evidence_table']['grade']}，"
-                   f"high 过度声明={c4['n_high_overclaim']}。"
+                   f"high 过度声明={c4['n_high_overclaim']}，"
+                   f"措辞漂移={c4.get('n_claim_drift', 0)}，"
+                   f"未闭环修订={c4.get('revision_tracker', {}).get('n_blocking', 0)}。"
                    f"{'存在未处置重大问题，' if c4['critical'] else ''}请人工核验后批准（manuscript_approval）。"),
         "required": True,
         "gate": GATE_MANUSCRIPT,

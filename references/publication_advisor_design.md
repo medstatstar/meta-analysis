@@ -42,8 +42,42 @@ publication_advice = {
     "journal_fit": "建议投稿方向：流行病学 / 公共卫生 / 对应专科期刊（IF 2-5 档）。",
     "prisma_checklist": ["检索策略", "筛选流程", "偏倚风险评估", "GRADE"],
     "data_availability": "建议公开分析代码与数据。",
+    "revision_tracker": {
+        "items": [
+            {"id": "C2-1", "source": "claim_drift", "comment": "摘要出现 prove 级动词",
+             "action": "降级为 suggest 级表述", "status": "pending",
+             "blocking": True, "location": "摘要 第2句"}
+        ],
+        "n_total": 1, "n_blocking": 1, "n_open": 1, "ready": False
+    },
 }
 ```
+
+## 返修 tracker 结构（实现时参考 nature-response / Nature Review Studio）
+
+> **来源**：`ct-base/references/writing_quality.md` §4（家族统一真源）；
+> **可复用实现**：`adapters/manuscript_quality.py` 的 `build_revision_tracker()` /
+> `tracker_from_review_hits()`（2026-11-16 已内化，Block C 的 C4 在用）。
+> **参考对象**：公开技能 `nature-response`（文章常称 *Nature Review Studio*）的返修纪律。
+
+`publication_advisor` 实现时**不得另起一套 tracker**，直接复用上述实现与字段：
+
+| 字段 | 说明 |
+|---|---|
+| `id` | 稳定编号（`C2-1` / `R1.1` / `E.1`） |
+| `source` | 来源（`claim_drift` / `hedging` / 评审人编号 / persona） |
+| `comment` | 问题描述（引原文片段，不评价人） |
+| `action` | **可执行动作**（改什么 / 补什么 / 写到哪） |
+| `status` | `pending` / `in_progress` / `done` / `wont_fix` |
+| `blocking` | 是否阻塞提交；缺省由 `status` 推导（`pending` / `in_progress` 为阻塞） |
+| `location` | 稿件位置（章节 / 图表 / 段落锚点） |
+
+**四条纪律**（与 C4 一致）：
+
+1. **按来源拆条**：不同评审人 / 不同检查层各自成条，互盲。
+2. **状态可核验**：`wont_fix` 必须附理由；`pending` 不得长期悬挂。
+3. **未闭环即阻塞**：`ready = (n_total > 0 and n_blocking == 0)`，不得声称可投稿。
+4. **不指责**：只陈述事实与动作，意见分歧先承认关注点再给理由。
 
 ## 实现方案
 
