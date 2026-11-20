@@ -5,8 +5,13 @@ build_gap_probe.py — 一键产出 meta-analysis 选题「真实缺口」gap �
 
 封装 literature_probe.py 的双探针逻辑：
   1) 窄方向（narrow）：跑 Cochrane + PubMed SR/MA 两次探针，取真实 hit_count；
-  2) 宽泛父方向（broad）：仅跑 PubMed SR/MA 探针，取 hit_count；
-  3) 算 ratio = 窄.PubMed / 宽.PubMed，按 topic-selection.md 阈值判定缺口。
+  2) 宽泛父方向（broad）：**可选**——提供 `--broad` 时跑 PubMed SR/MA 探针取真实
+     hit_count；未提供则整个 `broad` 与 ratio 缺省（渲染层整行不显示，**不写「—」**）；
+  3) **缺口判定统一调用 topic_assess.judge_gap()**（2026-11-18 全技能唯一标准：
+     EPMC PUB_TYPE 严格口径 + Cochrane 绝对数，阈值 ≥5/20/100/200）；
+  4) ratio = 窄.PubMed / 宽.PubMed **仅作展示佐证，不参与判定**。
+
+  ⚠️ 工作台（Web）与对话报告必须给出完全一致的 verdict —— 都走 judge_gap()。
 
 产出严格对齐 scripts/generate_topic_report.py::build_quick_card 消费的 `gap`
 字段结构，可直接：
@@ -16,12 +21,17 @@ build_gap_probe.py — 一键产出 meta-analysis 选题「真实缺口」gap �
 依赖：仅标准库 + 同目录 literature_probe.py（零第三方依赖，可离线判定）。
 
 用法：
+  # 完整双方向（推荐：父方向检索词由 LLM/人工给出后真跑探针）
   python adapters/build_gap_probe.py \
       --narrow "PD-1 inhibitors NSCLC second line" \
       --broad "NSCLC immunotherapy" \
       --out gap.json
+  # 只跑窄方向（不展示宽方向行，不写「—」占位）
+  python adapters/build_gap_probe.py -n "PD-1 inhibitors NSCLC second line" -o gap.json
   # 一键合并进现有选题 input.json：
   python adapters/build_gap_probe.py -n "..." -b "..." --merge-into topic_input.json
+  # 带 PICOS（I/C 参与检索式，与工作台一致）：
+  python adapters/build_gap_probe.py -n "..." --picos '{"I":"SGLT2 inhibitors","C":"placebo"}' -o gap.json
 """
 import argparse
 import json
@@ -39,53 +49,69 @@ except ImportError as _e:  # 致命：缺依赖探针
     sys.stderr.write("[FATAL] 无法加载 literature_probe.py：%s\n" % _e)
     sys.exit(2)
 
-# gap.verdict -> 中文短标签（与 generate_topic_report.GAP_ZH 保持一致）
-GAP_LABEL_ZH = {
-    "real_gap": "真实缺口",
-    "saturated": "已饱和",
-    "caution": "需谨慎",
-    "unverified": "未验证",
-}
+def _judge(broad_topic, narrow_cochrane, narrow_pubmed, broad_pubmed,
+           narrow_topic="", picos=None):
+    """缺口判定 —— **唯一标准 = topic_assess.judge_gap()**（2026-11-18）。
 
+    不再本地用 ratio 阈值判定；ratio 只作展示佐证返回。
+    judge_gap 吃 dedup.layers，故把双探针结果包装成同构 dict：
+      · pubmed_meta = narrow_pubmed（含 strict_hit_count 严格口径）
+      · cochrane   = narrow_cochrane
+      · ncbi_*     = None（无 NCBI 并列源时 judge_gap 自动 EPMC 严格优先）
 
-def _judge(broad_topic, narrow_cochrane, narrow_pubmed, broad_pubmed):
-    """按 topic-selection.md 阈值判定缺口 verdict。
-
-    返回 (verdict, ratio, summary)。ratio 为 None 表示无法计算对比比。
-    判定口径（与契约一致）：
-      - ratio < 0.3 且 Cochrane < 10           -> real_gap（真实缺口，✅）
-      - ratio >= 0.5 或 Cochrane >= 20         -> saturated（已饱和，🔴）
-      - 介于两者之间                           -> caution（⚠️，须差异化）
-      - 任一探针命中数为空                       -> unverified（⚠️，未验证）
+    ⚠️ 2026-11-18 修正：`narrow_cochrane` 契约是**探针结果 dict**（与
+    `narrow_pubmed` 一致），旧版 `main()` 误传命中数 int，导致 `judge_gap`
+    在 Cochrane 有命中时抛 `AttributeError`（探针为 0/None 时才侥幸不崩）。
+    这里做防御性归一：dict 原样使用，int/None 包成 `{"hit_count": ...}`。
     """
-    if narrow_cochrane is None or narrow_pubmed is None or broad_pubmed is None:
-        return "unverified", None, "探针不可用（网络受限或命中数为空），缺口未验证"
+    try:
+        from topic_assess import judge_gap
+    except ImportError as e:  # 致命：判定标准必须统一，不允许本地兜底
+        sys.stderr.write("[FATAL] 无法加载 topic_assess.judge_gap（唯一判定标准）：%s\n" % e)
+        sys.exit(2)
 
-    if broad_pubmed <= 0:
-        # 宽泛方向本身无命中：窄方向若也极稀疏则疑似真实缺口，否则需人工复核
-        if narrow_cochrane < 10:
-            summary = ("宽泛父方向「%s」PubMed 无命中，窄方向 Cochrane 仅 %d 篇 → "
-                       "疑似极细分缺口，建议人工复核" % (broad_topic, narrow_cochrane))
-            return "real_gap", None, summary
-        summary = "宽泛父方向 PubMed 无命中，无法计算对比比，建议人工复核"
-        return "caution", None, summary
+    if not isinstance(narrow_cochrane, dict):
+        narrow_cochrane = {"hit_count": narrow_cochrane}
+    if not isinstance(narrow_pubmed, dict):
+        narrow_pubmed = {"hit_count": narrow_pubmed}
+    dedup = {"layers": {
+        "pubmed_meta": narrow_pubmed or {},
+        "cochrane": narrow_cochrane or {},
+        "ncbi_cochrane": {},
+        "ncbi_pubmed": {},
+    }}
+    # 2026-11-18：与工作台**完全同源**——工作台 assess() 会自动跑 PROSPERO 并把
+    # 其命中当精确下限上调严重度；对话路径若缺这一项会给出不同 verdict。
+    # 故这里同样跑 PROSPERO 探针，保证两条路径输入一致 → 结果必然一致。
+    prospero = None
+    try:
+        import prospero_probe
+        # 2026-11-20：与工作台口径一致——prospero_probe 只认英文 I/C，
+        # 中文值需先翻译（翻译不可用则保留原值，由探针优雅降级跳过）。
+        prospero_picos = dict(picos or {})
+        if isinstance(picos, dict) and any(
+                any("\u4e00" <= ch <= "\u9fff" for ch in str(picos.get(k) or ""))
+                for k in ("I", "C")):
+            try:
+                from topic_translate import translate_picos
+                _en = translate_picos(picos)
+                for _k in ("I", "C"):
+                    if isinstance(_en.get(_k), str) and _en[_k].strip():
+                        prospero_picos[_k] = _en[_k]
+            except Exception:
+                pass
+        prospero = prospero_probe.probe(narrow_topic, picos=prospero_picos)
+    except Exception:
+        prospero = None
+    # 2026-11-20：云端评分信封需 topic（E31_SCORING_TOPIC），把窄方向选题透传下去
+    gap = judge_gap(dedup, prospero, topic=narrow_topic)
 
-    ratio = narrow_pubmed / float(broad_pubmed)
-    inv = max(1, round(broad_pubmed / narrow_pubmed))  # 用于 1/N 表述
-
-    if ratio < 0.3 and narrow_cochrane < 10:
-        verdict = "real_gap"
-        summary = ("该窄方向 PubMed SR/MA（近 5 年）%d 篇，约为宽泛方向「%s」(%d) 的 1/%d → 真实缺口"
-                   % (narrow_pubmed, broad_topic, broad_pubmed, inv))
-    elif ratio >= 0.5 or narrow_cochrane >= 20:
-        verdict = "saturated"
-        summary = ("该窄方向 PubMed SR/MA（近 5 年）%d 篇，占宽泛方向「%s」(%d) 的 %.0f%% → 已饱和，须明确增量"
-                   % (narrow_pubmed, broad_topic, broad_pubmed, ratio * 100))
-    else:
-        verdict = "caution"
-        summary = ("该窄方向 PubMed SR/MA（近 5 年）%d 篇，约为宽泛方向「%s」(%d) 的 1/%d → 方向已有覆盖，须差异化"
-                   % (narrow_pubmed, broad_topic, broad_pubmed, inv))
-    return verdict, ratio, summary
+    # ratio 仅展示：宽泛父方向存在时算，否则 None
+    np_hit = (narrow_pubmed or {}).get("hit_count")
+    ratio = None
+    if np_hit is not None and broad_pubmed and broad_pubmed > 0:
+        ratio = np_hit / float(broad_pubmed)
+    return gap, ratio
 
 
 def _ratio_human(ratio):
@@ -100,44 +126,90 @@ def main():
     ap = argparse.ArgumentParser(
         description="一键产出 meta-analysis 选题真实缺口 gap 字段（窄方向+宽泛父方向双探针）")
     ap.add_argument("-n", "--narrow", required=True, help="窄方向查询（PICO 派生，如 'PD-1 inhibitors NSCLC second line'）")
-    ap.add_argument("-b", "--broad", required=True, help="宽泛父方向查询（用于对比比，如 'NSCLC immunotherapy'）")
+    ap.add_argument("-b", "--broad", default=None,
+                    help="宽泛父方向查询（可选，如 'NSCLC immunotherapy'）。"
+                         "提供则真跑 PubMed 父方向探针并展示窄/宽比；"
+                         "不提供则 broad / ratio 整块缺省（渲染层不显示，不留「—」）")
     ap.add_argument("--review-type", default="systematic-review",
                     choices=["meta-analysis", "systematic-review", "rct"])
     ap.add_argument("--year-from", type=int, help="PubMed 层起始年（默认近 5 年）")
     ap.add_argument("--year-to", type=int, help="PubMed 层截止年")
+    # 2026-11-20 审计修复：CLI 与工作台口径对齐——透传 PICOS，使 I/C 真正参与
+    # 检索式（探针与 judge_gap 内的 PROSPERO 都消费它）。无参数时 picos=None，
+    # 行为与旧版完全一致。
+    ap.add_argument("--picos", default=None,
+                    help='PICOS JSON，如 \'{"I":"SGLT2 inhibitors","C":"placebo"}\'。'
+                         '缺省则不传，检索式不按 PICOS 收窄（保持旧行为）')
     ap.add_argument("-o", "--out", help="输出 gap JSON 路径（仅 gap 字段）")
     ap.add_argument("--merge-into", help="把 gap 合并进该选题 input.json（顶层 gap 键）")
     args = ap.parse_args()
 
-    sys.stderr.write("[probe] narrow: %s\n" % args.narrow)
-    sys.stderr.write("[probe] broad : %s\n" % args.broad)
+    # 2026-11-20：--picos JSON → dict；无参数时 None（旧行为不变）。
+    picos = None
+    if args.picos:
+        try:
+            picos = json.loads(args.picos)
+        except (TypeError, ValueError) as e:
+            sys.stderr.write("[FATAL] --picos 不是合法 JSON：%s\n" % e)
+            sys.exit(2)
+        if not isinstance(picos, dict):
+            sys.stderr.write("[FATAL] --picos 必须是 JSON 对象\n")
+            sys.exit(2)
 
-    narrow_cochrane = probe(args.narrow, layer="cochrane",
-                            year_from=args.year_from, year_to=args.year_to, max_results=1)
-    narrow_pubmed = probe(args.narrow, layer="pubmed", review_type=args.review_type,
-                          year_from=args.year_from, year_to=args.year_to, max_results=1)
-    broad_pubmed = probe(args.broad, layer="pubmed", review_type=args.review_type,
-                         year_from=args.year_from, year_to=args.year_to, max_results=1)
+    sys.stderr.write("[probe] narrow: %s\n" % args.narrow)
+    if args.broad:
+        sys.stderr.write("[probe] broad : %s\n" % args.broad)
+    else:
+        sys.stderr.write("[probe] broad : 未提供 → 跳过父方向探针，"
+                         "broad / ratio 整块缺省（渲染层不显示，不写「—」）\n")
+
+    # 2026-11-20：三次探针彼此无依赖，并行执行——串行实测约 76s（Cochrane 23s +
+    # 窄 PubMed 17s + 宽 PubMed 36s），并行后取最慢者 ≈36s。probe() 的
+    # _PROBE_CACHE_LOCK / threading 已保证线程安全（literature_probe.py:1053）。
+    from concurrent.futures import ThreadPoolExecutor
+
+    probe_jobs = {
+        "narrow_cochrane": lambda: probe(args.narrow, layer="cochrane",
+                                        year_from=args.year_from, year_to=args.year_to,
+                                        max_results=1, picos=picos),
+        "narrow_pubmed": lambda: probe(args.narrow, layer="pubmed",
+                                      review_type=args.review_type,
+                                      year_from=args.year_from, year_to=args.year_to,
+                                      max_results=1, picos=picos),
+    }
+    if args.broad:
+        probe_jobs["broad_pubmed"] = lambda: probe(args.broad, layer="pubmed",
+                                                  review_type=args.review_type,
+                                                  year_from=args.year_from,
+                                                  year_to=args.year_to,
+                                                  max_results=1, picos=picos)
+
+    with ThreadPoolExecutor(max_workers=len(probe_jobs)) as _ex:
+        _futures = {k: _ex.submit(fn) for k, fn in probe_jobs.items()}
+        narrow_cochrane = _futures["narrow_cochrane"].result()
+        narrow_pubmed = _futures["narrow_pubmed"].result()
+        broad_pubmed = _futures["broad_pubmed"].result() if args.broad else None
 
     nc = narrow_cochrane.get("hit_count")
     np_ = narrow_pubmed.get("hit_count")
-    bp = broad_pubmed.get("hit_count")
+    bp = (broad_pubmed or {}).get("hit_count")
 
-    verdict, ratio, summary = _judge(args.broad, nc, np_, bp)
-    label = GAP_LABEL_ZH.get(verdict, verdict)
+    # 唯一判定入口：judge_gap（与工作台同一标准）；ratio 仅展示
+    # ⚠️ 前两个参数须传探针结果 dict（_judge 内做防御性归一，但按契约传 dict）
+    gap, ratio = _judge(args.broad or "", narrow_cochrane, narrow_pubmed, bp,
+                        narrow_topic=args.narrow, picos=picos)
+    label = gap["label"]
+    # 补上报告/地形探针消费的展示字段（窄/宽命中数 + ratio）
+    gap["narrow"] = {"cochrane": nc, "pubmed": np_}
+    if bp is not None:
+        gap["broad"] = {"topic": args.broad, "pubmed": bp}
+    # 2026-11-18：保留 6 位小数。旧版 round(...,4) 会把 75/9450 存成 0.0079，
+    # 渲染层按 1/r 反推得 1/127（真值 1/126）——展示数须与命中数自洽。
+    # 未提供父方向探针时 ratio 为 None → 渲染层整行不显示（不留「—」）。
+    gap["ratio_narrow_over_broad"] = (round(ratio, 6) if ratio is not None else None)
 
-    gap = {
-        "probe_used": (nc is not None and np_ is not None and bp is not None),
-        "narrow": {"cochrane": nc, "pubmed": np_},
-        "broad": {"topic": args.broad, "pubmed": bp},
-        "ratio_narrow_over_broad": (round(ratio, 4) if ratio is not None else None),
-        "verdict": verdict,
-        "label": label,
-        "summary": summary,
-    }
-
-    sys.stderr.write("[result] %s | ratio=%s | Cochrane(narrow)=%s PubMed(narrow)=%s PubMed(broad)=%s\n"
-                     % (label, _ratio_human(ratio), nc, np_, bp))
+    sys.stderr.write("[result] %s | ratio=%s(仅展示) | Cochrane(narrow)=%s PubMed(narrow)=%s PubMed(broad)=%s | broad_n=%s\n"
+                     % (label, _ratio_human(ratio), nc, np_, bp, gap.get("broad_n")))
 
     payload = json.dumps(gap, ensure_ascii=False, indent=2)
 

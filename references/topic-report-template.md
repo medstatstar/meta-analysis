@@ -62,18 +62,26 @@ Near-duplicate judgment: **{{dedup.near_duplicate}}**
 
 {{gap}}
 *Real-gap evidence from the live probe (Cochrane / PubMed); `unverified` when the probe is unavailable.*
+*宽/窄方向行与窄/宽比行**只在真跑父方向探针拿到真实值时**才渲染；未跑则整行不出现（不留「—」）。*
 
 ### 5. 候选方向缺口全景（Candidate Landscape）
 
 {{candidate_landscape}}
-*Candidate directions ranked by real gap (narrow/broad PubMed ratio), R7 guard.*
+*Candidate directions ranked by real gap (同类 SR/MA 严格口径数), R7 guard.*
+*原题方向 = 窄方向本身：其窄 PubMed 与窄/宽比由 §4 真跑值回填，无需另行提供。*
 
 ---
 
 ## Part 2 · 怎么改：重构路径（Reconstruction Pathway）
 
-> 仅当 verdict 为 `veto:*` / `hold` 且因饱和触发（R7）时填写 §6–§10；
-> 无重构需求时只渲染 §6「无需重构」说明，Part 3 仍从 §11 起编号（§7–§10 缺号）。
+> 仅当 verdict 为 `veto:*` / `hold` 且云端大模型返回 `reconstruction` 时渲染 §6–§10。
+> **2026-11-18 用户裁定**：Part Two 全部文字判断内容由云端大模型生成（方向校验也在云端
+> prompt 内完成）；**云端不可用则整块不渲染 Part Two**，不降级本地模板、不给「无需重构」占位。
+>
+> **⚠️ 重构方向按「最弱维度」定**（云端 prompt 强制两步法）：
+> 数据可得性 ≤2 → 「做加法」（放宽 PICO / 换更易获取的结局指标 / 扩展检索 /
+> 单组率合成 / 真实世界数据）；新颖性饱和 → 「做减法」（收窄人群/亚组、换终点
+> 层级）。方向不得写反——本地已无校正安全网，源头必须写对。
 
 ### 6. Why Reconstruct（重构动因）
 
@@ -85,7 +93,8 @@ Near-duplicate judgment: **{{dedup.near_duplicate}}**
 
 **次要结局 Secondary outcomes**: {{reconstruction.secondary_outcome}}
 
-*连续变量（MD/SMD）取代复合硬终点（HR）作为主要结局；复合硬终点降为次要/验证性结局。*
+<!-- 守卫：§7 主要结局只认 primary_outcome 字段，不得在此追加固定效应量建议
+     （曾硬编码「连续变量取代复合硬终点」，与正文按主题填的主要结局矛盾）。 -->
 
 ### 8. Differentiation Design & Analysis（差异化设计与分析策略）
 

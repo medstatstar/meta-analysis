@@ -74,12 +74,25 @@ _CT_STOP = {
 }
 
 
+# CT.gov query.term 的 AND 词数上限（2026-11-17 修复）。
+# 背景：长标题（如 "PD-1/PD-L1 inhibitors monotherapy versus platinum-based
+# doublet chemotherapy for objective response rate in advanced NSCLC"）归一化后
+# 仍有 12 个核心词，CT.gov v2 对 >8 词的 query.term 直接返回 HTTP 400；两级执行器
+# （ct-registry + 本地兜底）用同一超长 term，双双失败 → total=None → 下游把
+# feasibility/data 误判 0 分、裁决从 veto:novelty 变成 unverified（整份评估被带偏）。
+# 修复：归一化后封顶 8 词，取「前 6 + 末 2」以保住末尾的疾病/人群限定词（如 nsclc）。
+_CT_TERM_MAX_WORDS = 8
+_CT_TERM_HEAD = 6   # 8 词里前 6 个：干预/药名/对照等主信号
+
+
 def _normalize_ctgov_term(topic):
     """把自由文本长句归一成 CT.gov 友好的检索式。
 
     - 去标点（保留字母/数字/空格/连字符）；
     - 去英文停用词；
-    - 核心词用空格连接（CT.gov 视作 AND）。
+    - 核心词用空格连接（CT.gov 视作 AND）；
+    - 2026-11-17：核心词 > `_CT_TERM_MAX_WORDS` 时收敛到 8 词（前 6 + 末 2），
+      避免 CT.gov query.term 过长返回 400。
     若归一化后词数 <=2（已是简短检索式或去得太狠），退回原词以避免过度收窄。
     """
     if not topic or not topic.strip():
@@ -88,7 +101,42 @@ def _normalize_ctgov_term(topic):
     words = [w.strip("-") for w in raw.split() if w.strip("-") and w not in _CT_STOP]
     if len(words) <= 2:
         return topic.strip()
+    if len(words) > _CT_TERM_MAX_WORDS:
+        tail = _CT_TERM_MAX_WORDS - _CT_TERM_HEAD  # 末 2 词：保疾病/人群限定词
+        words = words[:_CT_TERM_HEAD] + words[-tail:]
     return " ".join(words)
+
+
+def _high_signal_term(topic):
+    """从归一化检索式里抽取高信号核心词，供 400 / 0 命中后的降级重查。
+
+    只保留「药名/基因/干预 + 疾病缩写」这类主信号：保留所有含数字或连字符的词
+    （pd-1 / pd-l1 / egfr / nsclc 等），再补最多 1 个通用干预词（inhibitors /
+    monotherapy / chemotherapy），总数控制在 5 词内——CT.gov 短查询命中更稳，
+    避免长 AND 串造成的假阴性 0（2026-11-17）。
+    """
+    raw = re.sub(r"[^a-z0-9\s-]", " ", (topic or "").lower())
+    words = [w.strip("-") for w in raw.split() if w.strip("-") and w not in _CT_STOP]
+    if not words:
+        return topic
+    signal = [w for w in words if any(ch.isdigit() for ch in w) or "-" in w]
+    # 末词若是疾病/人群缩写（nsclc / hf / ckd）才是高信号，须保留；
+    # 若是泛词（disease / cancer / patients / failure）则跳过——否则
+    # "SGLT2 inhibitors chronic kidney disease" 会错保 disease 而丢掉 kidney。
+    _GENERIC_TAIL = {"disease", "diseases", "cancer", "cancers", "patients",
+                     "failure", "disorder", "syndrome", "condition", "injury"}
+    _last = words[-1]
+    disease = _last if (_last not in signal and _last not in _GENERIC_TAIL
+                        and len(_last) <= 8) else None
+    generic = [w for w in words if w not in signal and w != disease]
+    out = signal[:4] + ([disease] if disease else []) + generic[:1]
+    # 去重保序
+    seen, uniq = set(), []
+    for w in out:
+        if w not in seen:
+            seen.add(w)
+            uniq.append(w)
+    return " ".join(uniq[:5]) if uniq else words[0]
 
 
 def _get_json(url, timeout=30, max_retries=3, backoff=2.0):
@@ -151,53 +199,19 @@ def _ensure_ct_registry():
     if _CT_REGISTRY_PROBED:
         return _CT_REGISTRY
     _CT_REGISTRY_PROBED = True
-
-    here = os.path.dirname(os.path.abspath(__file__))
-    cands = [os.path.join(os.path.dirname(here), "ct-registry")]
+    # 2026-11-20 上移 ct-base：统一走 cross_skill_loader（含 sys.modules 命名空间修复，
+    # 旧实现漏了这步 → 归一恒失败走兜底）。attr_check 保留 search 属性校验。
     try:
-        import coze_client as _cc
-        cands.append(_cc.resolve_skill_dir("~/.workbuddy/skills/ct-registry"))
-    except Exception:  # noqa: BLE001 - coze_client 缺失不影响探针
-        pass
-    _b = _bundled_skill_dir("ct-registry")
-    if _b:
-        cands.append(_b)
-
-    _inserted = []
-    try:
-        for root in cands:
-            if not root or not os.path.isdir(os.path.join(root, "adapters")):
-                continue
-            _root_abs = os.path.abspath(root)
-            if _root_abs not in [os.path.abspath(p) for p in sys.path if p]:
-                sys.path.insert(0, root)
-                _inserted.append(root)
-            try:
-                from adapters import search_ctgov as _sc
-            except Exception as e:  # noqa: BLE001 - 换下一个候选根
-                print("[WARN] ct-registry 执行器加载失败（%s）：%s" % (root, e))
-                continue
-            if not os.path.abspath(getattr(_sc, "__file__", "")).startswith(_root_abs):
-                # 拿到的不是本候选根的模块 → `adapters` 被别的根占用，放弃归一
-                print("[WARN] ct-registry 执行器命名空间被占用，跳过归一（root=%s）" % root)
-                continue
-            if not hasattr(_sc, "search"):
-                continue
+        from cross_skill_loader import load_modules
+        _b = _bundled_skill_dir("ct-registry")
+        (_sc,) = load_modules(
+            "ct-registry", ["search_ctgov"], caller_file=__file__,
+            label="ClinicalTrials.gov 检索", bundled_dirs=[_b] if _b else None,
+            attr_check="search")
+        if _sc is not None:
             _CT_REGISTRY = _sc
-            print("[INFO] ClinicalTrials.gov 检索执行层已归一到 ct-registry：%s" % _root_abs)
-            break
-    finally:
-        # 临时插入的兄弟技能根必须移除，否则 `workbench` 命名空间包会被污染
-        # （见 literature_probe._drop_tmp_syspath 的说明）
-        try:
-            from literature_probe import _drop_tmp_syspath as _drop_sp
-            _drop_sp(_inserted)
-        except Exception:  # noqa: BLE001 - 兜底：内联移除，绝不因清理失败影响主流程
-            for _p in _inserted:
-                try:
-                    sys.path.remove(_p)
-                except ValueError:
-                    pass
+    except Exception as _e:  # noqa: BLE001 - 加载器不可用 → 走本地兜底
+        print("[WARN] cross_skill_loader 不可用，注册库检索走本地兜底：%s" % _e)
     return _CT_REGISTRY
 
 
@@ -306,24 +320,46 @@ def probe(topic, max_results=5, condition=None, intervention=None, timeout=30):
     # 检索式构造留本地：结构化覆盖优先，否则把长句归一成核心词 AND 检索式。
     term = None if (condition or intervention) else _normalize_ctgov_term(topic)
 
-    _ct = _ensure_ct_registry()
-    if _ct is not None:
+    def _execute(t):
+        """用给定 term 走「ct-registry → 本地兜底」两级执行器。"""
+        _ct = _ensure_ct_registry()
+        if _ct is not None:
+            try:
+                out = _ct_registry_execute(t, timeout=timeout, max_results=max_results,
+                                           condition=condition, intervention=intervention)
+                out["engine"] = "ct-registry"
+                return out
+            except Exception as e:  # noqa: BLE001 - 归一失败则回落末位兜底
+                print("[WARN] ct-registry 执行失败，回落本地执行器：%s" % e)
         try:
-            out = _ct_registry_execute(term, timeout=timeout, max_results=max_results,
-                                       condition=condition, intervention=intervention)
-            out["engine"] = "ct-registry"
-            return out
-        except Exception as e:  # noqa: BLE001 - 归一失败则回落末位兜底
-            print("[WARN] ct-registry 执行失败，回落本地执行器：%s" % e)
+            out = _registry_local_execute(t, timeout=timeout, max_results=max_results,
+                                          condition=condition, intervention=intervention)
+        except Exception as e:  # noqa: BLE001 - degrade, never abort A1
+            return {"status": "error", "total": None, "returned": None,
+                    "sample": [], "note": "ClinicalTrials.gov 探针失败: %s" % e,
+                    "engine": "local"}
+        out["engine"] = "local"
+        return out
 
-    try:
-        out = _registry_local_execute(term, timeout=timeout, max_results=max_results,
-                                      condition=condition, intervention=intervention)
-    except Exception as e:  # noqa: BLE001 - degrade, never abort A1
-        return {"status": "error", "total": None, "returned": None,
-                "sample": [], "note": "ClinicalTrials.gov 探针失败: %s" % e,
-                "engine": "local"}
-    out["engine"] = "local"
+    out = _execute(term)
+
+    # 2026-11-17：失败 / 0 命中降级重查一次。
+    # 长 AND 串即使不 400，也可能因词太多假阴性（total=0 → 下游误判可行性/数据为 0）。
+    # 结构化 cond/int 路径不降级（已是精确查询）；短查询不降级（无需）；只降一次，不循环。
+    _needs_retry = (
+        term and not (condition or intervention)
+        and (out.get("status") == "error" or out.get("total") == 0)
+    )
+    if _needs_retry:
+        fallback = _high_signal_term(term)
+        if fallback and fallback != term:
+            print("[WARN] CT.gov 探针 %s（term=%s），降级高信号核心词重查：%s"
+                  % ("失败" if out.get("status") == "error" else "0 命中", term, fallback))
+            retry = _execute(fallback)
+            if retry.get("status") == "ok" and (retry.get("total") or 0) > 0:
+                retry["note"] = (retry.get("note", "") +
+                                 "（原长检索式 %s 失败/0 命中，已降级核心词重查）" % term).strip()
+                return retry
     return out
 
 

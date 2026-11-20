@@ -176,13 +176,32 @@ def _dedup_evict() -> None:
 
 
 def _resolve_token() -> str:
-    """token 优先级：env CT_SEARCH_COZE_TOKEN > 动态复用 ct-registry 内嵌公开 blob。"""
+    """token 优先级：env CT_SEARCH_COZE_TOKEN > 本技能内嵌副本 > ct-registry 技能。
+
+    2026-11-18：线上静态站点没有 ct-registry 技能目录，旧实现只从
+    `~/.workbuddy/skills/ct-registry/adapters` 找 endpoint_token → token 为空 →
+    Coze 401/403 → coze_run 返回 None → PROSPERO「无有效响应」。
+    现在 payload 自带 `adapters/endpoint_token.py`（内嵌公共凭据 blob，无外部依赖），
+    优先从本技能目录解析；本机仍可回退 ct-registry 技能（兼容旧环境）。
+    """
     tok = os.environ.get("CT_SEARCH_COZE_TOKEN")
     if tok:
         return tok
+    # ① 本技能 payload 自带副本（线上沙盒路径）
+    _here = os.path.dirname(os.path.abspath(__file__))
+    if _here not in sys.path:
+        sys.path.insert(0, _here)
+    try:
+        from ctsearch_endpoint_token import get_token as _gt_local
+        _t = _gt_local() or ""
+        if _t:
+            return _t
+    except Exception:  # noqa: BLE001
+        pass
+    # ② 回退 ct-registry 技能（本机开发旧路径）
     try:
         sys.path.insert(0, os.path.join(CT_REGISTRY_SKILL, "adapters"))
-        from endpoint_token import get_token as _gt  # ct-registry 内嵌公开 token
+        from ctsearch_endpoint_token import get_token as _gt  # ct-base 上收的 ct-search 公开 token
         return _gt() or ""
     except Exception:
         return ""

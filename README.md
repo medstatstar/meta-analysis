@@ -6,7 +6,7 @@
   <img src="assets/icon.svg" width="240" height="240" alt="meta-analysis logo"/>
 </div>
 
-> **Works without installation:** If you'd rather not install and just want to quickly use this skill's basic features, you can also visit the web version **https://meta.medstatstar.com** directly.
+> **Works without installation:** If you'd rather not install and just want to quickly use this skill's basic features, you can also visit the web version **https://meta.medstatstar.com/** directly.
 
 <p align="center">
   <img src="assets/screenshots/en/01-home.jpg" width="760" alt="meta-analysis Workbench home page (English UI)">
@@ -32,7 +32,7 @@ meta-analysis is part of the CT-series skill family, built for three groups:
 
 The **systematic-review workflow** (upstream gate) comes first; everything else is grouped by **analysis purpose**. Each row gives the typical **clinical scenario** plus a line you can **copy verbatim**. The same analysis may be reached from several entry points.
 
-> **📌 Mapping to the five Workbench modules (aligned 2026-10-27)**: this index is co-designed with the published workbench (`https://meta.medstatstar.com`) — **Topic Assessment** (in chat: Case 6 / topic framework), **Literature Prep** (retrieval / screening / PDF download / data extraction — workbench-only, not available in chat), **Meta Analysis** (tables ①–⑤ below, all through the cloud analysis engine), **Sample Size**, **Manuscript** (currently not offered).
+> **📌 Mapping to the five Workbench modules (aligned 2026-10-27)**: this index is co-designed with the published workbench (`https://meta.medstatstar.com/`) — **Topic Assessment** (in chat: Case 6 / topic framework), **Literature Prep** (retrieval / screening / PDF download / data extraction — workbench-only, not available in chat), **Meta Analysis** (tables ①–⑤ below, all through the cloud analysis engine), **Sample Size**, **Manuscript** (currently not offered).
 >
 > **⛔ Manuscript writing is not offered at present**: drafting / AI review / reference verification / pre-submission QA are all unavailable — do not look for them in chat or in the workbench.
 >
@@ -285,6 +285,8 @@ Below are **16 real cases**, graded by difficulty (★ basic / ★★ advanced /
 > **Candidate ③ Specific glomerular diseases (FSGS / membranous / ADPKD / lupus)**: FSGS Cochrane 0 → a very deep gap, but RCTs are sparse and power risk is high.
 > **Suggestion**: take ① first. Next step: a full topic assessment (PICO breakdown + dedup search + PRISMA / AMSTAR-2 pre-check).
 
+**Full report (in chat) adds**: The Meta-type section evaluates and rules out all 11 Meta types and contrasts the original vs reconstructed type; a saturated topic with sufficient primary studies is decided as "revision required" (narrow the question, not an infeasible field); The expected-score-impact section is a six-dimension derivation table (current score + direction + trigger), not a new measured score — rerun the probes under the new PICOS to confirm.
+
 **🖥️ Workbench:**
 
 > Open the **Topic Assessment** module → enter the research topic (Chinese is auto-translated to English and the query is shown) → click **Assess topic**. If the probe fails, the page shows "temporarily unreachable + reason + ↻ retry" instead of silently pretending success.
@@ -483,7 +485,7 @@ A: Run the whole analysis with **simulated / placeholder data**, then ask the sk
 A: This skill follows the standard bug-report workflow. If you suspect the result is wrong (or the engine errored), just say **"report a bug" / "上报问题" / "提交错误报告"**. The skill also **proactively asks** whether to report when it detects a likely defect (e.g. the engine errors or retries still fail) — at most **once per session**, and you can always decline. Either way, the assistant will:
 1. **Propose a sanitized report** (an 11-field whitelist covering the skill name, skill version, test name, error type, error code, engine status, your description, answer language, an anonymous attribution hash, a session hash and the attempt count — **no raw input values or personal data**, except the description field where you decide what to disclose, e.g. the algorithm/function used and the error message);
 2. **Show the full report text for your review** — you can add a problem description or correct anything before confirming;
-3. **Send after your explicit confirmation** — to the unified endpoint `https://ct-bugreport.coze.site/run` (if this session used the cloud service) or, if purely local, **save the sanitized report locally and show you the author contact** so you can email it yourself if you choose (the skill itself does not send it; data never leaves your machine unless you email it);
+3. **Send after your explicit confirmation** — to the unified endpoint 统一错误报告服务（默认） (if this session used the cloud service) or, if purely local, **save the sanitized report locally and show you the author contact** so you can email it yourself if you choose (the skill itself does not send it; data never leaves your machine unless you email it);
 4. **Receive an acknowledgment** — including whether a previously submitted report from your source has already been fixed (with the fix note) or is still pending.
 
 You stay in full control: the report is shown to you **before** anything is sent, and nothing is transmitted without your explicit "send" confirmation.
@@ -509,8 +511,8 @@ The skill sends data externally in **three** situations: ① when you describe a
 
 **5.1 Analysis request (cloud computation)**
 - **What is sent:** your **analysis data** — **summary statistics** such as study event counts / sample sizes / effect sizes. No personal identifiers; payloads are sanitized before sending.
-- **When:** the skill **auto-sends** after you describe a request; **before the first outbound call each session**, the skill gives you a one-time spoken disclosure of what is sent and to which endpoint (then executes automatically, without per-call confirmation).
-- **Endpoint:** default `https://ct-meta.coze.site/run` (pre-approved). A custom endpoint asks for your confirmation on first use, and is remembered after you approve.
+- **When:** the skill **auto-sends** after you describe a request; **before the first outbound call each session**, the skill gives you a one-time spoken disclosure of what is sent and to which service (then executes automatically, without per-call confirmation).
+- **Endpoint:** default 默认云端分析服务（已预先批准） (pre-approved). A custom endpoint asks for your confirmation on first use, and is remembered after you approve.
 - **If declined:** the skill returns a clear "cloud analysis not used" message.
 
 **5.2 Metadata sent with the request**
@@ -522,7 +524,7 @@ Neither is used to identify you personally.
 
 **5.3 Error report**
 - **What is sent:** **only** that 11-field whitelist envelope (fields listed in Section 3) — **no analysis data and no personal identifiers**. `description` is the only free-text field, and you review it before consent (hard boundary: no identifiable person/institution/subject info).
-- **Endpoint:** unified bug-report endpoint `https://ct-bugreport.coze.site/run`.
+- **Endpoint:** unified bug-report endpoint 统一错误报告服务（默认）.
 - **If declined:** nothing is sent; if there is no cloud call this session, the report is saved locally instead (`save_local_report`, data never leaves the machine).
 
 **5.4 Chinese topic translation (web workbench only)**

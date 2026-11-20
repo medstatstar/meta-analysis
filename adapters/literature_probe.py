@@ -136,42 +136,19 @@ def _ensure_ct_lit():
         return _CT_LIT
     _CT_LIT_PROBED = True
 
-    here = os.path.dirname(os.path.abspath(__file__))
-    cands = [os.path.join(os.path.dirname(here), "ct-literature")]
+    # 2026-11-20 上移 ct-base：跨技能加载逻辑 + sys.modules['adapters'] 命名空间修复
+    # 收敛到单一真源 cross_skill_loader（原约 50 行内联实现删除）。
     try:
-        import coze_client as _cc
-        cands.append(_cc.resolve_skill_dir("~/.workbuddy/skills/ct-literature"))
-    except Exception:  # noqa: BLE001 - coze_client 缺失不影响探针
-        pass
-    _b = _bundled_skill_dir("ct-literature")
-    if _b:
-        cands.append(_b)
-
-    _inserted = []
-    try:
-        for root in cands:
-            if not root or not os.path.isdir(os.path.join(root, "adapters")):
-                continue
-            _root_abs = os.path.abspath(root)
-            if _root_abs not in [os.path.abspath(p) for p in sys.path if p]:
-                sys.path.insert(0, root)
-                _inserted.append(root)
-            try:
-                from adapters import fetch_europepmc as _fe  # noqa: F401
-                from adapters import fetch_pubmed as _fp      # noqa: F401
-            except Exception as e:  # noqa: BLE001 - 换下一个候选根
-                print("[WARN] ct-literature 执行器加载失败（%s）：%s" % (root, e))
-                continue
-            if not os.path.abspath(getattr(_fe, "__file__", "")).startswith(_root_abs):
-                # 拿到的不是本候选根的模块 → `adapters` 被别的根占用，放弃归一
-                print("[WARN] ct-literature 执行器命名空间被占用，跳过归一（root=%s）" % root)
-                continue
+        from cross_skill_loader import load_modules
+        _b = _bundled_skill_dir("ct-literature")
+        _fe, _fp = load_modules(
+            "ct-literature", ["fetch_europepmc", "fetch_pubmed"],
+            caller_file=__file__, label="文献检索",
+            bundled_dirs=[_b] if _b else None)
+        if _fe is not None and _fp is not None:
             _CT_LIT = (_fe, _fp)
-            print("[INFO] 文献检索执行层已归一到 ct-literature：%s" % _root_abs)
-            break
-    finally:
-        # 无论成功/失败/异常，都必须把临时插入的兄弟根移除（见 _drop_tmp_syspath）
-        _drop_tmp_syspath(_inserted)
+    except Exception as _e:  # noqa: BLE001 - 加载器不可用 → 走本地兜底
+        print("[WARN] cross_skill_loader 不可用，文献检索走本地兜底：%s" % _e)
     return _CT_LIT
 
 
@@ -380,6 +357,71 @@ def _extract(rec):
     }
 
 
+# 维度内并列项的识别：显式 or / 或 / 分号 / 顿号，以及括号里的逗号枚举。
+_PICOS_OR_SPLIT = re.compile(r"\s+or\s+|\s*或\s*|[;；、]", re.I)
+
+
+def _split_alternatives(text):
+    """把一个 PICOS 维度值拆成「并列候选」列表（维度内 OR）。
+
+    2026-11-19 实测 bug：`I = "SGLT2 inhibitors (dapagliflozin, empagliflozin,
+    canagliflozin)"` 被整串按词 AND 进检索式 → `dapagliflozin AND empagliflozin
+    AND canagliflozin`，要求同一篇文献同时含三种药，SGLT2i-CKD 的同类 SR/MA
+    严格口径被压到 0 篇（真实应有数十篇），可行性维度随之从 3 误判为「范式需自建」。
+    正确语义：同一维度内的枚举是「任一即可」（OR），不同维度之间才是 AND。
+
+    例：``SGLT2 inhibitors (dapa, empa)`` → ``["SGLT2 inhibitors", "dapa", "empa"]``；
+    ``placebo or standard care`` → ``["placebo", "standard care"]``。
+    """
+    s = str(text or "").strip()
+    if not s:
+        return []
+    items = []
+    m = re.search(r"[（(]([^（()）]+)[)）]", s)
+    if m:
+        outer = (s[:m.start()] + " " + s[m.end():]).strip(" ,，;；")
+        if outer:
+            items.append(outer)
+        items.extend([x.strip() for x in re.split(r"[,，]", m.group(1)) if x.strip()])
+    else:
+        items.append(s)
+    out = []
+    for it in items:
+        out.extend([x.strip() for x in _PICOS_OR_SPLIT.split(it) if x.strip()])
+    seen, uniq = set(), []
+    for x in out:
+        k = x.lower()
+        if k and k not in seen:
+            seen.add(k)
+            uniq.append(x)
+    return uniq
+
+
+def _picos_scope(text, scope_fn):
+    """维度内并列 → OR；单值 → 与旧行为一致（词间 AND）。
+
+    2026-11-19 F5 关键修复：每个 scope_fn 结果必须**各自加括号**再 OR。
+    旧写法 `"(" + " OR ".join(scope_fn(i) ...) + ")"` 会产出
+    `(A AND B OR C OR D)`，检索器按优先级解析为 `(A AND B) OR C OR D` ——
+    人群限定（A AND B = SGLT2 inhibitors）被 OR 短路，只要提到 dapagliflozin
+    就算命中，P 维度形同失效（实测 SGLT2i 命中虚高）。
+    """
+    items = _split_alternatives(text)
+    if len(items) <= 1:
+        return scope_fn(text)
+    return "(" + " OR ".join(
+        "(" + scope_fn(i) + ")" for i in items if i.strip()) + ")"
+
+
+# 2026-11-20 审计修复：启发式推断出的占位 C（如「（疑似含对照，待确认）」）不是
+# 可用检索词。若翻译进检索式会变成必选 AND 的 "control group"，把检索式无意义
+# 收窄甚至归零。含以下标记的值一律跳过（不翻译、不进检索式）。
+_PICOS_PLACEHOLDER_MARKERS = (
+    "待填", "疑似", "待确认", "待定", "tbd",
+    "to be confirmed", "to fill", "to be filled",
+)
+
+
 def _picos_en_terms(picos):
     """提取 PICOS 中用于**检索限定**的英文检索词（I/C 维度优先）。
 
@@ -389,6 +431,8 @@ def _picos_en_terms(picos):
       SR/MA 出版类型过滤覆盖。
     - 中文维度自动翻译（复用主题翻译 topic_translate，带磁盘缓存）；
       翻译失败或维度缺失 → 跳过该维度（退回主题检索，不阻断）。
+    - 2026-11-20：含「待填/疑似/待确认/to be confirmed/(to fill)」等占位标记的
+      维度直接跳过，避免启发式 C 被译成 "control group" 成为必选 AND 词。
     - 返回 list[str]，每项已带括号，可直接 `AND` 进检索式。
     """
     if not isinstance(picos, dict):
@@ -397,6 +441,9 @@ def _picos_en_terms(picos):
     for dim in ("I", "C"):
         v = str(picos.get(dim) or "").strip()
         if not v:
+            continue
+        _v_low = v.lower()
+        if any(_m in _v_low for _m in _PICOS_PLACEHOLDER_MARKERS):
             continue
         if _has_cjk(v):
             try:
@@ -471,15 +518,131 @@ def _epmc_term(text):
     return " AND ".join(words) if words else str(text).strip()
 
 
+def boolean_to_pico_terms(expr):
+    """把云端给的成品布尔检索式转成**干净 PICO 关键词串**，供 _build_query 标准路径用。
+
+    2026-11-20 修复：候选方向此前用 `query_override` 把布尔式裸送 EPMC 全文检索，
+    命中被放大到 1599/84（正常应 ~63/7，差 25 倍）。根因是布尔式含 AND 研究设计词、
+    且绕过字段限定。本函数：
+      - 拆掉 AND / OR / 括号，只留叶子词；
+      - 过滤研究设计词（randomized/controlled/trial/conference/abstract/
+        unpublished/real world/study 等——这些由 review_type 过滤覆盖，不进主题词）；
+      - 返回空格连接的关键词串，走标准 _build_query（字段限定 + MeSH + review_type）。
+    与原题 gap 探针同口径，候选与原题才可比。
+    """
+    import re as _re
+    txt = _re.sub(r"[\(\)]", " ", str(expr or ""))
+    txt = _re.sub(r"\b(AND|OR|NOT)\b", " ", txt, flags=_re.I)
+    txt = _re.sub(r"[^0-9A-Za-z\s\-/]", " ", txt)
+    _design = {
+        "randomized", "randomised", "controlled", "trial", "trials", "study",
+        "studies", "conference", "abstract", "abstracts", "unpublished", "published",
+        "real", "world", "evidence", "supplementary", "data", "meta", "analysis",
+        "systematic", "review", "cohort", "observational", "prospective", "retrospective",
+        "and", "or", "not", "the", "of", "in", "on", "for", "with", "a", "an",
+    }
+    out = []
+    for _w in txt.split():
+        _wl = _w.lower().strip("-/")
+        if not _wl or _wl in _design or len(_wl) < 3:
+            continue
+        if _wl not in [o.lower() for o in out]:
+            out.append(_w.strip("-/"))
+    return " ".join(out)
+
+
+def _field_scoped_terms(text):
+    """把英文主题拆成核心词，每个词包成字段限定表达式（共用词表规则）。
+
+    2026-11-19 用户裁定：检索一律限定在 TITLE / ABSTRACT / KEYWORDS 三字段，
+    杜绝全文自由词假阳性（实测 EPMC 全文 3–14 倍放大、40–90% 假阳性）。
+    EPMC 与 NCBI 共用本函数拆词，只在语法映射上各自转换（见 _epmc_field_scope /
+    _ncbi_field_scope），保证两源口径一致。
+    """
+    t = re.sub(r"[()]", " ", str(text or "").strip())
+    t = re.sub(r"[^0-9A-Za-z\s-]", " ", t)
+    words = []
+    for w in t.split():
+        wl = w.lower()
+        if wl in _EPMC_STOPWORDS:
+            continue
+        if len(w) < 2 and not w.isdigit():
+            continue
+        words.append('"%s"' % w if "-" in w else w)
+    return words
+
+
+def _mesh_synonyms(words):
+    """对每个核心词取 MeSH 同义词（离线词表 → MeSH exact API → 人工缩写表）。
+
+    2026-11-19 用户裁定：优先 MeSH API 自动扩展，查不到再人工运维；
+    离线词表（ct-literature 33 条精选词）作为零网络快速路径。
+    失败静默降级——扩展器任何异常都不阻断检索。
+    """
+    try:
+        from mesh_expand import expand_query
+        return expand_query(words, enabled=True)
+    except Exception:  # noqa: BLE001 - 扩展器不可用 → 原词继续
+        return words
+
+
+def _epmc_field_scope(text):
+    """EPMC 字段限定 + MeSH 同义词扩展。
+
+    每词（可能扩展为 OR 组）→ 对每个变体包 (TITLE:x OR ABSTRACT:x OR KEYWORDS:x)，
+    组间 OR；不同核心词之间 AND。
+    """
+    words = _field_scoped_terms(text)
+    if not words:
+        return str(text or "").strip()
+    expanded = _mesh_synonyms(words)
+    groups = []
+    for item in expanded:
+        # item 可能是原词 "SGLT2" 或 OR 组 '(SGLT2 OR "sodium...")'
+        s = item.strip()
+        if s.startswith("(") and s.endswith(")"):
+            inner = s[1:-1]
+            # 按 OR 拆变体（词组带引号，简单 split(' OR ') 安全）
+            variants = [v.strip() for v in inner.split(" OR ") if v.strip()]
+        else:
+            variants = [s]
+        groups.append("(" + " OR ".join(
+            "(TITLE:{0} OR ABSTRACT:{0} OR KEYWORDS:{0})".format(v)
+            for v in variants) + ")")
+    return " AND ".join(groups)
+
+
+def _ncbi_field_scope(text):
+    """NCBI 字段限定 + MeSH 同义词扩展（[ti]/[ab]/[ot]）。"""
+    words = [w.strip('"') for w in _field_scoped_terms(text)]
+    if not words:
+        return str(text or "").strip()
+    expanded = _mesh_synonyms([w.strip('"') for w in words])
+    groups = []
+    for item in expanded:
+        s = item.strip()
+        if s.startswith("(") and s.endswith(")"):
+            variants = [v.strip().strip('"') for v in s[1:-1].split(" OR ") if v.strip()]
+        else:
+            variants = [s.strip('"')]
+        # 多词变体加引号（PubMed 多词无引号会 AND 拆词 → 假阳性/语法异常）
+        def _q(v):
+            return ('"%s"' % v) if (" " in v or "-" in v) else v
+        groups.append("(" + " OR ".join(
+            "({0}[ti] OR {0}[ab] OR {0}[ot])".format(_q(v)) for v in variants) + ")")
+    return " AND ".join(groups)
+
+
 def _build_query(topic, review_type, year_from, year_to, cochrane_only, picos=None):
-    # 2026-11-03：主题与 PICOS 检索词统一走 _epmc_term()，消除 Europe PMC 的
-    # 连字符 AND 拆词过召回（详见 _EPMC_STOPWORDS 上方注释）。
-    parts = [_epmc_term(topic)]
+    # 2026-11-19 用户裁定：主题与 PICOS 检索词统一走字段限定（TITLE/ABSTRACT/
+    # KEYWORDS），替代旧版全文自由词 _epmc_term()——后者实测 3–14 倍放大。
+    parts = [_epmc_field_scope(topic)]
     for term in _picos_en_terms(picos):
         inner = term.strip()
         if inner.startswith("(") and inner.endswith(")"):
             inner = inner[1:-1]
-        parts.append(_epmc_term(inner))
+        # 维度内枚举 = OR（同一篇不必同时含所有药）；维度之间才 AND
+        parts.append(_picos_scope(inner, _epmc_field_scope))
     q = " AND ".join([p for p in parts if p]) or str(topic or "").strip()
     if cochrane_only:
         q += " AND " + COCHRANE_JOURNAL_FILTER
@@ -510,12 +673,14 @@ def _build_strict_query(topic, year_from, year_to, picos=None):
     拆词，与宽松口径修复后的数字严重不一致）；PICOS 收窄与宽松口径保持一致，
     否则同一面板里两个数一个随 PICOS 变、一个不变，用户会困惑。
     """
-    parts = [_epmc_term(topic)]
+    # 2026-11-19 用户裁定：字段限定（与 _build_query 同源）
+    parts = [_epmc_field_scope(topic)]
     for term in _picos_en_terms(picos):
         inner = term.strip()
         if inner.startswith("(") and inner.endswith(")"):
             inner = inner[1:-1]
-        parts.append(_epmc_term(inner))
+        # 维度内枚举 = OR（同一篇不必同时含所有药）；维度之间才 AND
+        parts.append(_picos_scope(inner, _epmc_field_scope))
     q = " AND ".join([p for p in parts if p]) or str(topic or "").strip()
     q += (' AND (PUB_TYPE:"Systematic Review" OR PUB_TYPE:"Meta Analysis")')
     if year_from or year_to:
@@ -551,10 +716,18 @@ def _ncbi_get_json(url, timeout=10, max_retries=1, backoff=1.0):
 
 
 def _ncbi_query(topic, review_type, year_from, year_to, cochrane_only, picos=None):
-    """构建 NCBI PubMed 检索式（字段语法与 Europe PMC 不同）。"""
-    q = topic
+    """构建 NCBI PubMed 检索式（2026-11-19 字段限定版）。
+
+    用户裁定「一起改」：与 EPMC 统一为 TITLE/ABSTRACT/KEYWORDS 三字段限定。
+    PubMed 映射 [ti]/[ab]/[ot]。实测无召回损失（缩写字段限定反而多 1 篇，
+    因 PubMed 标引把缩写写进 ti/ab），且 NCBI 本来就没有全文放大问题。
+    """
+    q = _ncbi_field_scope(topic)
     for term in _picos_en_terms(picos):
-        q += " AND " + term
+        inner = term.strip()
+        if inner.startswith("(") and inner.endswith(")"):
+            inner = inner[1:-1]
+        q += " AND " + _picos_scope(inner, _ncbi_field_scope)
     if cochrane_only:
         q += ' AND "The Cochrane database of systematic reviews"[jour]'
     else:
@@ -570,10 +743,13 @@ def _ncbi_query(topic, review_type, year_from, year_to, cochrane_only, picos=Non
 
 
 def _ncbi_strict_query(topic, year_from, year_to, picos=None):
-    """NCBI 严格口径：系统评价 / Meta 分析（出版类型 pt 过滤）。"""
-    q = topic
+    """NCBI 严格口径：系统评价 / Meta 分析（出版类型 pt 过滤 + 字段限定）。"""
+    q = _ncbi_field_scope(topic)
     for term in _picos_en_terms(picos):
-        q += " AND " + term
+        inner = term.strip()
+        if inner.startswith("(") and inner.endswith(")"):
+            inner = inner[1:-1]
+        q += " AND " + _picos_scope(inner, _ncbi_field_scope)
     q += " AND (systematic review[pt] OR meta-analysis[pt])"
     if year_from or year_to:
         q += " AND %s:%s[dp]" % (year_from or 1900, year_to or 3000)
@@ -729,7 +905,7 @@ def _build_ct_handoff(topic, layer, year_from=None, year_to=None):
 
 def probe(topic, layer="pubmed", review_type="systematic-review",
           year_from=None, year_to=None, max_results=10, topic_en=None,
-          picos=None):
+          picos=None, query_override=None):
     """Probe one dedup layer against Europe PMC.
 
     Args:
@@ -745,6 +921,9 @@ def probe(topic, layer="pubmed", review_type="systematic-review",
            Europe PMC 索引英文摘要，中文主题直送几乎必 0 命中，故英文优先。
         picos: 人工确认的 PICOS（可选）。提供时其 I/C 维度（英文，中文自动翻译）
            以 AND 收窄检索式——2026-11-03 用户需求「改 PICOS 后检索数量要变」。
+        query_override: 成品布尔检索式（可选）。提供时跳过 _build_query 的字段限定
+           与 review_type 过滤，直送原式（仅追加年份窗口）；用于云端重建给出的
+           候选方向 query 已是完整检索式的场景。普通调用不要传。
 
     Returns:
         dict with keys: layer, query, hit_count (int|None), cochrane_count (int),
@@ -755,11 +934,27 @@ def probe(topic, layer="pubmed", review_type="systematic-review",
     cochrane_only = (layer == "cochrane")
     # 英文检索词优先；缺失则退回原始主题（中文主题会命中极低，由调用方警示）
     q_topic = (topic_en or "").strip() or topic
-    q = _build_query(q_topic, review_type, year_from, year_to, cochrane_only,
-                     picos=picos)
-    # 严格口径只在 pubmed 层取（Cochrane 层本身已是期刊过滤，无需再叠加 pt）。
-    strict_q = (_build_strict_query(q_topic, year_from, year_to, picos=picos)
-                if layer == "pubmed" else None)
+    if query_override:
+        # 2026-11-20：候选方向由云端给出**成品布尔检索式**（含 AND/OR/括号 +
+        # 自带 RCT/SR 限定）。此类 query 不能再经 _build_query 的字段限定与
+        # review_type 过滤二次加工（会条件叠加、命中被压到 0/1）。直送原式，
+        # 仅保留全局年份窗口（与其它探针口径一致）；picos 也不再叠加，因为
+        # 成品式已含 PICO 语义。严格口径 = 原式 + 出版类型过滤。
+        q = str(query_override).strip()
+        if year_from or year_to:
+            q += " AND (PUB_YEAR:[%s TO %s])" % (year_from or 1900, year_to or 3000)
+        strict_q = None
+        if layer == "pubmed":
+            strict_q = str(query_override).strip()
+            strict_q += ' AND (PUB_TYPE:"Systematic Review" OR PUB_TYPE:"Meta Analysis")'
+            if year_from or year_to:
+                strict_q += " AND (PUB_YEAR:[%s TO %s])" % (year_from or 1900, year_to or 3000)
+    else:
+        q = _build_query(q_topic, review_type, year_from, year_to, cochrane_only,
+                         picos=picos)
+        # 严格口径只在 pubmed 层取（Cochrane 层本身已是期刊过滤，无需再叠加 pt）。
+        strict_q = (_build_strict_query(q_topic, year_from, year_to, picos=picos)
+                    if layer == "pubmed" else None)
 
     engine = "local"
     hit_count = None
@@ -910,13 +1105,60 @@ def _probe_cache_put(key, value, ttl=_PROBE_CACHE_TTL):
 
 def _dedup_cache_key(topic_en, year_from, year_to, max_results,
                      cochrane_window_years, picos):
-    _picos = frozenset((k, str(v)) for k, v in (picos or {}).items() if v)
-    return ("dedup", (topic_en or "").strip().lower(), year_from, year_to,
+    # 2026-11-20 审计修复：SR/MA 检索式只用 I/C（见 _picos_en_terms），P/O/S
+    # 从不进检索串。故缓存指纹只纳入 I/C——P/O/S 改动不再触发无意义缓存失效。
+    _picos = frozenset((k, str(v)) for k, v in (picos or {}).items()
+                       if k in ("I", "C") and v)
+    # v3（2026-11-20）：指纹从「全部五维」收窄为「仅 I/C」，语义变化必须升版本，
+    # 否则会命中 v2 按五维缓存的旧结果。
+    # v2（2026-11-19 F5）：_picos_scope 给每个 OR 项补括号（修 `A AND B OR C` 的
+    # 优先级错误），检索式变了但 topic/picos 没变 → 必须升版本，否则命中旧缓存。
+    return ("dedup-v3", (topic_en or "").strip().lower(), year_from, year_to,
             max_results, cochrane_window_years, _picos)
 
 
 def _rct_cache_key(q_topic, year_from, year_to, max_results):
-    return ("rct", (q_topic or "").strip().lower(), year_from, year_to, max_results)
+    # v5（2026-11-19）：窄口径主路径改走 PICOS 的 P AND I，传入的 q_topic 已是
+    # 实际检索式；版本号必须升，否则会命中 v4 按题名缓存的旧结果（104 篇那批）。
+    # v4 曾增加 total_broad（宽窄双口径）；v3 改为 TITLE/ABSTRACT/KEYWORDS 字段限定。
+    return ("rct-v6", (q_topic or "").strip().lower(), year_from, year_to, max_results)
+
+
+_ALLTIME_CACHE_TTL = 30 * 24 * 3600   # 全年份 SR 数按主题缓存 30 天（用户裁定 2026-11-19）
+
+
+def _alltime_sr_probe(topic_en, picos=None):
+    """查 EPMC 严格口径 SR/MA 的**全年份**命中数（N2 趋势信号的分母）。
+
+    用户裁定（2026-11-19）：实现 A 方案——额外跑一路全年份检索，但按主题缓存
+    30 天，避免每次评估都打外网（EPMC 当日频繁超时重试）。
+
+    只取 EPMC strict（与近5年 broad_n 的 PubMed strict 部分同口径），不加
+    PUB_YEAR 过滤。失败返回 None，绝不阻断主流程。
+    """
+    q_topic = (topic_en or "").strip()
+    if not q_topic or _has_cjk(q_topic):
+        return None
+    # 2026-11-20：与 _dedup_cache_key 同口径——全年份 SR 检索也只用 I/C，
+    # 指纹只纳入实际参与检索的 I/C（P/O/S 改动不该让 30 天缓存失效）。
+    key = ("alltime-sr-v2", q_topic.lower(),
+           tuple(sorted((k, str(v)) for k, v in (picos or {}).items()
+                        if k in ("I", "C") and v)))
+    hit = _probe_cache_get(key)
+    if hit is not None:
+        return hit
+    try:
+        q = _build_strict_query(q_topic, None, None, picos=picos)  # 无年份 → 全年份
+        url = BASE + "?" + urllib.parse.urlencode(
+            {"query": q, "format": "json", "pageSize": 1, "page": 1})
+        j = _get_json(url, timeout=45, max_retries=2)
+        n = j.get("hitCount") if isinstance(j, dict) else None
+        n = int(n) if n is not None else None
+        if n is not None:
+            _probe_cache_put(key, n, ttl=_ALLTIME_CACHE_TTL)
+        return n
+    except Exception:
+        return None
 
 
 def dedup_probe(topic, year_from=None, year_to=None, max_results=8,
@@ -943,9 +1185,14 @@ def dedup_probe(topic, year_from=None, year_to=None, max_results=8,
     """
     if year_from is None and year_to is None:
         year_from = datetime.date.today().year - 5
-    c_year_from = None
+    # 2026-11-19 用户裁定方案 B：SR/MA 两层统一时间窗——Cochrane 层与 PubMed 层
+    # 都用同一个 year_from（默认近5年），消除「PubMed 近5年 / Cochrane 全年份」
+    # 混两个时间尺度的口径不一致。
+    # cochrane_window_years 仍兼容：显式传 >0 时用它覆盖（可自定义 Cochrane 专属窗）。
     if cochrane_window_years and cochrane_window_years > 0:
         c_year_from = datetime.date.today().year - cochrane_window_years
+    else:
+        c_year_from = year_from
 
     # 中文主题 + 无英文检索词 → 自动翻译（2026-09-22 用户纠正）。
     # 技能（Agent）上下文里 LLM 在场、翻译是天然能力；网页端服务是独立进程、
@@ -1044,38 +1291,48 @@ def dedup_probe(topic, year_from=None, year_to=None, max_results=8,
                           max_results, topic_en, picos)
         return _nc, _np
 
-    _ex = ThreadPoolExecutor(max_workers=3)
+    def _run_alltime():
+        # N2：全年份 SR 数（30 天缓存；失败返回 None 不阻断）
+        return _alltime_sr_probe(topic_en, picos)
+
+    _ex = ThreadPoolExecutor(max_workers=4)
     try:
         f_c = _ex.submit(_run_cochrane)
         f_p = _ex.submit(_run_pubmed)
         f_n = _ex.submit(_run_ncbi_pair)
+        f_a = _ex.submit(_run_alltime)
         cochrane = f_c.result()
         pubmed = f_p.result()
         ncbi_cochrane, ncbi_pubmed = f_n.result()
+        alltime_sr = f_a.result()
     finally:
         _ex.shutdown(wait=False)
 
     parts = []
-    # 2026-11-03：以 NCBI（PubMed 官方）为**主口径**，Europe PMC 降为对照源。
-    # 依据：Europe PMC 对英文长句做 OR 拆词检索（实测同主题 66608 命中 vs NCBI 2202，
-    # 差 30 倍；抽样混入肾癌/卵巢癌/霍奇金淋巴瘤等完全不相关文献），且其 PUB_TYPE
-    # 部分来自自动抽取；PubMed 的出版类型由 NLM 标引员人工标注、且有 ATM 精确映射，
-    # 权威性与准确性都更高。Europe PMC 的独有价值是非 MEDLINE 覆盖（实测 SRC:MED
-    # 过滤后 1276→1271，医学领域独有覆盖极小），故只作交叉对照。
+    # 2026-11-19 裁定回滚：以 Europe PMC PUB_TYPE 严格口径为**主口径**，NCBI 为对照。
+    # （上轮 2026-11-03 曾定为 NCBI 主，但用户 11-19 裁定统一为 EPMC 主，
+    #   _extract_dedup_counts / _novelty_counts / 前端标签均已同步；此处 summary
+    #   文案此前遗漏，现补齐，避免展示与判定口径打架。）
+    # 理由：judge_gap 的 broad_n 取自 EPMC 严格口径（_novelty_counts），判定与展示
+    # 必须同源；PubMed [pt] 人工标引仍作权威对照，双源并列供人工核对。
     _nc = ncbi_cochrane.get("hit_count")
     _np = ncbi_pubmed.get("hit_count")
     _nps = ncbi_pubmed.get("strict_hit_count")
+    # 2026-11-19：EPMC 主 / NCBI 对照（与 judge_gap broad_n 判定源一致）
+    _ep_strict = (pubmed.get("strict_hit_count") or {}).get("hit_count") if isinstance(pubmed.get("strict_hit_count"), dict) else pubmed.get("strict_hit_count")
+    if cochrane.get("hit_count") is not None or _ep_strict is not None:
+        parts.append("Europe PMC (primary): Cochrane %s / PubMed SR-MA strict %s"
+                     % (cochrane.get("hit_count") if cochrane.get("hit_count") is not None else "unavailable",
+                        _ep_strict if _ep_strict is not None else "unavailable"))
+    else:
+        parts.append("Europe PMC (primary): probe unavailable")
     if _nc is not None or _np is not None:
-        parts.append("NCBI PubMed (primary): Cochrane %s / PubMed SR-MA %s (loose %s)"
+        parts.append("NCBI PubMed (cross-check): Cochrane %s / PubMed SR-MA %s (loose %s)"
                      % (_nc if _nc is not None else "unavailable",
                         _nps if _nps is not None else "unavailable",
                         _np if _np is not None else "unavailable"))
     else:
-        parts.append("NCBI PubMed (primary): probe unavailable")
-    if cochrane.get("hit_count") is not None:
-        parts.append("Europe PMC (cross-check): Cochrane %s" % cochrane["hit_count"])
-    else:
-        parts.append("Europe PMC (cross-check): probe unavailable")
+        parts.append("NCBI PubMed (cross-check): probe unavailable")
     if pubmed.get("hit_count") is not None:
         # 2026-10-30 口径标注：PubMed 层是自由词宽松匹配（词出现在标题/摘要任意位置
         # 即计入，含普通文献），非严格 SR 出版类型统计——有意宁高勿低作去重威胁估计。
@@ -1105,6 +1362,8 @@ def dedup_probe(topic, year_from=None, year_to=None, max_results=8,
                    # 2026-11-03：NCBI E-utilities 并列对照源（Europe PMC 故障时仍可用）
                    "ncbi_cochrane": ncbi_cochrane, "ncbi_pubmed": ncbi_pubmed},
         "summary": summary,
+        # 2026-11-19 N2：全年份严格口径 SR 数（30 天缓存），供 novelty 趋势信号用
+        "alltime_sr_count": alltime_sr,
         "any_error": bool(cochrane.get("error") or pubmed.get("error")),
         # 2026-11-03：PICOS 是否参与检索式（I/C 限定），供前端提示。
         "picos_applied": bool(_picos_terms),
@@ -1358,7 +1617,196 @@ def search_evidence(topic, n_primary=12, n_synthesis=5, year_from=None):
     }
 
 
-def rct_probe(topic, topic_en=None, max_results=1, year_from=None, year_to=None):
+# 2026-11-19 P1 修复 C7（第二次裁定：字段限定）：RCT 检索式必须限定在
+# TITLE/ABSTRACT/KEYWORDS 字段，**不能用全文自由词**。
+# 用户裁定原话：「可用文献的检索应该限制在 title keywords abstract 这些范围内，
+# 否则必然假阳性很高」。实测佐证（布洛芬/紧张型头痛）：
+#   · 全文自由词 ibuprofen AND "tension-type" AND headache → 53 篇，前 12 篇摘要仅 2 篇真含 ibuprofen；
+#   · TITLE/ABSTRACT 字段限定 → 13 篇，前 12 篇 12/12 真含药且含主题（与 NCBI RCT[pt] 15 篇互相印证）。
+# 因此本探针的每个核心词都包成 (TITLE:x OR ABSTRACT:x OR KEYWORDS:x)。
+_REGISTRATION_RE = re.compile(
+    r"\b(?:NCT\d{8}|ISRCTN\d{8}|ChiCTR\w+|EudraCT\d{10}|"
+    r"clinicaltrials\.gov|registered|registration)\b", re.I)
+
+
+def _project_rct_sample(works):
+    """把 RCT 富记录投影成评分所需精简元数据（2026-11-19）。
+
+    只保留：年份 / OA 状态 / 注册信号 / DOI / 标题（截断），供 reproducibility
+    的注册率+OA率、clinical 的临床关注度代理使用。绝不发明字段——注册信号
+    来自摘要/全文的关键词匹配，标注为弱信号。
+    """
+    out = []
+    for w in (works or [])[:12]:
+        if not isinstance(w, dict):
+            continue
+        abstract = str(w.get("abstract") or "")
+        out.append({
+            "year": w.get("year"),
+            "is_open_access": bool(w.get("is_open_access")),
+            "registered_hint": bool(_REGISTRATION_RE.search(abstract)),
+            "doi": w.get("doi") or "",
+            "title": str(w.get("title") or "")[:90],
+        })
+    return out
+
+
+_RCT_DESIGN_WORDS = frozenset({
+    # 研究设计词：已由 PUB_TYPE:"Randomized Controlled Trial" 过滤覆盖，不进自由词
+    "randomized", "randomised", "random", "controlled", "control", "trial", "trials",
+    "study", "studies", "double", "blind", "blinded", "comparison", "compare",
+    # 人群/评价泛化词：字段限定下作为独立必选词会把召回压到 0（实测 adults+
+    # analgesia 同时必选 → 0 篇），且表达不统一（adult / adults / adult patients）。
+    "adults", "adult", "patients", "patient", "participants", "participant",
+    "analgesia", "analgesic", "efficacy", "effect", "effects",
+    "novel", "new", "different", "various",
+})
+
+# 2026-11-19 修：chronic / disease / inhibitors / outcome / treatment / therapy
+# 曾被误列入上面这张「泛化词」表。它们是 P（人群）与 I（干预）的**限定语**，
+# 剔掉等于丢掉维度限定——「SGLT2 inhibitors chronic kidney disease」会塌缩成
+# 「SGLT2 AND kidney」，把心衰、透析、肾移植等非 CKD 试验一起数进来；反之题名
+# 多写一个词又会骤降（实测同一题目 2 词 104 篇 / 3 词 42 篇 / 4 词 22 篇）。
+# 现在主路径改走 PICO（见 _rct_pico_query），这几个词在裸串兜底时保留；
+# 宽口径（全文自由词）仍按旧口径剔除，避免两个口径同时变动、无法归因。
+_BROAD_FILLER_WORDS = frozenset({
+    "chronic", "disease", "inhibitors", "inhibitor", "outcome", "outcomes",
+    "treatment", "therapy",
+})
+
+
+
+def _rct_topic_terms(text):
+    """把英文主题转成「字段限定」的 Europe PMC 检索式（供 rct_probe 使用）。
+
+    规则（2026-11-19 用户裁定）：
+      1. 每个核心词 → `(TITLE:x OR ABSTRACT:x OR KEYWORDS:x)`，杜绝全文假阳性；
+      2. 连字符词用引号（`"tension-type"`），避免 AND 拆词；
+      3. 只剔除研究设计词（PUB_TYPE 已覆盖）+ 通用停用词；
+         **保留** P/O 维度词（adults/analgesia 等）——字段限定下它们不会造成全文假阳性，
+         且是 PICOS 的有意义检索维度（topic-selection.md:193）。
+      4. 相邻核心词若可组成短语（如 tension + headache），保留各自独立限定即可，
+         实测字段限定下召回已足够（12/12 真相关）。
+
+    返回可直接 AND 进 PUB_TYPE 过滤的检索式字符串。
+    """
+    t = re.sub(r"[()]", " ", str(text or "").strip())
+    t = re.sub(r"[^0-9A-Za-z\s-]", " ", t)
+    terms = []
+    for w in t.split():
+        wl = w.lower().strip('"')
+        if wl in _EPMC_STOPWORDS or wl in _RCT_DESIGN_WORDS:
+            continue
+        if len(w) < 2 and not w.isdigit():
+            continue
+        token = ('"%s"' % w) if "-" in w else w
+        terms.append("(TITLE:%s OR ABSTRACT:%s OR KEYWORDS:%s)" % (token, token, token))
+    if not terms:
+        return str(text or "").strip()
+    return " AND ".join(terms)
+
+
+def _dim_en(value):
+    """PICOS 某维度转英文（中文维度走翻译缓存；失败返回空串，该维度不参与）。"""
+    v = str(value or "").strip()
+    if not v:
+        return ""
+    if not _has_cjk(v):
+        return v
+    try:
+        from topic_translate import translate_to_english
+        return (translate_to_english(v) or "").strip()
+    except Exception:  # noqa: BLE001 - 翻译不可用则该维度不参与限定
+        return ""
+
+
+# 2026-11-19 F5：PICOS 维度里的**通用人群/评价词**不得作为字段限定必选词。
+# 实测（布洛芬 - 紧张型头痛）：P = "adults with tension-type headache" 走字段限定
+# 后变成 `adults AND "tension-type" AND headache AND ibuprofen`（PUB_TYPE:RCT），
+# 命中只有 1 篇；把 adults 剔掉后同一检索式命中 15 篇（且 15 篇全是 RCT）。
+# 原因：这类词在题名/摘要里表达极不统一（adult / adults / adult patients / 直接省略），
+# 作为 AND 的独立必选维度会把召回压到近乎 0，进而把「数据不足」误判成方法学缺陷，
+# 甚至触发 veto:heterogeneity（k<2）。它们不是 PICO 的限定语，而是默认人群。
+# 注意：chronic / disease / inhibitors 等**真限定语**不在此表（见 _BROAD_FILLER_WORDS
+# 的反向说明），剔掉会丢掉人群/干预边界。
+_RCT_PICO_GENERIC_WORDS = frozenset({
+    "adults", "adult", "patients", "patient", "participants", "participant",
+    "subjects", "subject", "people", "persons", "humans", "human",
+    "individuals", "individual", "population", "populations",
+    "men", "women", "male", "female", "elderly", "older",
+    "efficacy", "effectiveness", "effect", "effects", "analgesia", "analgesic",
+    "management", "treatment", "therapy",
+})
+
+
+def _pico_core_text(text):
+    """剔除 PICOS 维度里的通用人群/评价词，只留真正的检索限定语。
+
+    返回剔除后的串；若剔除后无实质内容（整维都是通用词，如 P="adults"），返回原串
+    —— 宁可少剔，也不能把维度剔空导致该维度失效。
+    """
+    t = str(text or "").strip()
+    if not t:
+        return ""
+    # 括号枚举先按项处理，避免 "adults or children" 剔完变成 " or " 残渣
+    items = _split_alternatives(t)
+    kept = []
+    for it in items:
+        words = [w for w in re.split(r"[\s,;/]+", it.strip()) if w]
+        core = [w for w in words if w.strip('"').lower() not in _RCT_PICO_GENERIC_WORDS]
+        if core:
+            kept.append(" ".join(core))
+    return " or ".join(kept) if kept else t
+
+
+def _rct_pico_query(picos, scope_fn=None):
+    """RCT 探针检索式：P AND I（维度内 OR、维度间 AND），与 SR 探针同源。
+
+    WHY（2026-11-19 用户裁定）：原口径只吃英文题名裸串，且 `_RCT_DESIGN_WORDS`
+    曾把 chronic / disease / inhibitors 等限定词当泛化词剔除，检索式塌缩成
+    「SGLT2 AND kidney」。后果是**同一道题只因英文题名写得长短不同**，命中在
+    22 / 42 / 104 之间跳（2 词 104、3 词 42、4 词 22），评分随之可能在阈值
+    边界跳档——这不是网络抖动，是口径不可复现。
+
+    现改为从 PICOS 的 P（人群）与 I（干预）生成：维度内枚举用 OR（三种 SGLT2i
+    不是三种药同时必选），维度间 AND；字段限定与 MeSH 同源扩展沿用
+    `_epmc_field_scope`，与 dedup/SR 探针完全一致。
+
+    scope_fn：限定函数。窄口径传 None（默认 `_epmc_field_scope`，字段限定）；
+    宽口径传 `_epmc_term`（全文自由词），使宽/窄两个数字**同源可比**——旧实现
+    宽口径用题名裸串、窄口径用 PICOS，两个数字不同源，比值没有意义。
+
+    返回 (query, dims)；picos 无可用 P/I 时返回 (None, "")，由调用方回退裸串。
+    """
+    if not isinstance(picos, dict):
+        return None, ""
+    # 必须先有人群（P）维度：只有 I（如「SGLT2 inhibitors」）时检索式等于不限
+    # 人群，实测 SGLT2i 单 I 维度全文命中 2242 篇，会把 data 维度直接顶到满分。
+    # 此时回退题名裸串（已保留 chronic/disease/inhibitors 等限定语）反而更准。
+    if not _dim_en(picos.get("P")):
+        return None, ""
+    _scope = scope_fn or _epmc_field_scope
+    parts, used = [], []
+    for dim in ("P", "I"):
+        v = _dim_en(picos.get(dim))
+        if not v:
+            continue
+        # 通用人群/评价词（adults / patients / treatment …）不进 AND：它们不是
+        # PICO 限定语而是默认人群，作为必选词会把召回压到 0-1 篇（见上方
+        # _RCT_PICO_GENERIC_WORDS 的实测说明）。
+        v = _pico_core_text(v)
+        scoped = _picos_scope(v, _scope)
+        if not scoped:
+            continue
+        parts.append(scoped)
+        used.append(dim)
+    if not parts:
+        return None, ""
+    return " AND ".join(parts), "+".join(used)
+
+
+def rct_probe(topic, topic_en=None, max_results=1, year_from=None, year_to=None,
+              picos=None):
     """查「已发表 RCT 原始研究」数（Europe PMC PUB_TYPE:"Randomized Controlled Trial"）。
 
     WHY（2026-10-30 修复）：选题评估此前用 ClinicalTrials.gov 注册库计数充当
@@ -1383,26 +1831,90 @@ def rct_probe(topic, topic_en=None, max_results=1, year_from=None, year_to=None)
                 "note": "无英文检索词（或仍为中文），无法查已发表 RCT；"
                         "请在「英文题名」填写英文表达后重试。",
                 "query": None, "sample": []}
-    # 2026-11-06 止血③：按「已解析英文 + 年份」命中缓存，重新评估不再打外网
-    _rck = _rct_cache_key(q_topic, year_from, year_to, max_results)
+    # 2026-11-19 用户裁定：RCT 原始研究**不设时间窗**——时间窗仅用于 SR/MA 综述
+    # 检索（dedup_probe）。原始研究是 meta 的纳入对象，经典 RCT 常发表于 5 年前，
+    # 限窗会严重漏检（实测布洛芬近5年 1 篇 vs 全年份 15 篇 → 误判 veto:data）。
+    # 此处强制清空年份，无论调用方传什么都不生效（签名保留仅为向后兼容）。
+    year_from = year_to = None
+    # 2026-11-19：主路径改用 PICO 的 P AND I，消除「英文题名写得长短不同 → 命中
+    # 22/42/104 跳变」的口径不可复现问题。PICO 不可用时回退题名裸串。
+    _pico_q, _pico_dims = _rct_pico_query(picos)
+    # 2026-11-06 止血③：按「解析后的检索式 + 年份」命中缓存，重新评估不再打外网。
+    # 缓存键必须含实际检索式指纹，否则改 PICOS 后会命中旧题名的结果。
+    _rck = _rct_cache_key(_pico_q or q_topic, year_from, year_to, max_results)
     _rcached = _probe_cache_get(_rck)
     if _rcached is not None:
         return copy.deepcopy(_rcached)
     try:
-        q = to_search_query(q_topic) or q_topic
-        _, query, hits, err = _search_once(q, "rct", max_results, year_from, year_to)
+        # 2026-11-19 用户裁定：RCT 同时提供宽窄两个口径。
+        #   窄（total，参与评级）：TITLE/ABSTRACT/KEYWORDS 字段限定，精准但可能过严；
+        #   宽（total_broad，仅供展示/核对）：全文自由词，召回高但假阳性多。
+        # 评级仍以窄结果为准（用户裁定），但 note/锚点如实注明窄可能过严。
+        q_narrow = (_pico_q or _rct_topic_terms(q_topic)
+                    or to_search_query(q_topic) or q_topic)
+        # 2026-11-19：放开样本元数据（R1 注册率 / R2 OA率 / C1 临床关注度用）。
+        # 取 min(12, max_results) 条，避免响应体膨胀；只保留评分所需精简字段。
+        _want = max(6, min(12, max_results)) if max_results and max_results > 1 else 8
+        works, query, hits, err = _search_once(q_narrow, "rct", _want, year_from, year_to)
     except Exception as e:  # noqa: BLE401 - 降级，不中断选题
-        return {"status": "error", "total": None, "note": "已发表 RCT 探针失败: %s" % e,
-                "query": None, "sample": []}
+        return {"status": "error", "total": None, "total_broad": None,
+                "note": "已发表 RCT 探针失败: %s" % e,
+                "query": None, "query_broad": None, "sample": []}
     if err:
-        return {"status": "error", "total": None, "note": "已发表 RCT 探针失败: %s" % err,
-                "query": query, "sample": []}
+        return {"status": "error", "total": None, "total_broad": None,
+                "note": "已发表 RCT 探针失败: %s" % err,
+                "query": query, "query_broad": None, "sample": []}
     if hits is None:
-        return {"status": "partial", "total": None,
+        return {"status": "partial", "total": None, "total_broad": None,
                 "note": "已发表 RCT 探针未返回计数（响应异常）。", "query": query,
-                "sample": []}
-    note = "已发表 RCT（Europe PMC）%d 篇。" % hits
-    _rout = {"status": "ok", "total": hits, "note": note, "query": query, "sample": []}
+                "query_broad": None, "sample": []}
+
+    # 宽口径：全文自由词（不加字段限定）——独立一路，失败不影响窄结果
+    # 2026-11-19：改用**同一 PICOS**（P AND I）去字段限定的版本，与窄口径同源，
+    # 两个数字才可比。旧实现宽口径取题名裸串、窄口径取 PICOS，比值（如 1164/35）
+    # 反映的是两套口径的差别而非题目本身的宽窄，护栏据此判「失真」并不成立。
+    # PICOS 不可用时回退旧题名裸串逻辑（剔除泛化词），保持行为不变。
+    broad_hits, query_broad = None, None
+    try:
+        _pico_broad, _ = _rct_pico_query(picos, scope_fn=_epmc_term)
+        if _pico_broad:
+            _q_broad = _pico_broad
+        else:
+            _skip = _RCT_DESIGN_WORDS | _BROAD_FILLER_WORDS
+            _words = [w for w in q_topic.split()
+                      if w.lower().strip('"') not in _EPMC_STOPWORDS
+                      and w.lower().strip('"') not in _skip
+                      and (len(w) >= 2 or w.isdigit())]
+            _q_broad = (" AND ".join('"%s"' % w if "-" in w else w for w in _words)
+                        or q_topic)
+        _, query_broad, broad_hits, _ = _search_once(
+            _q_broad, "rct", max_results, year_from, year_to)
+    except Exception:
+        pass  # 宽口径只是展示辅助，失败静默
+
+    # 2026-11-19 护栏：宽口径是同一 PICOS 去掉字段限定（全文自由词），必然混入
+    # 大量非本 PICO 的文献（实测 SGLT2-CKD 窄 35 / 宽 334，9.5 倍）。该数只作
+    # 展示辅助，一旦失真就**不展示**——否则锚点出现「宽口径 334 篇」，读者会
+    # 据此高估可纳入研究量。
+    _broad_suspect = (isinstance(broad_hits, int) and isinstance(hits, int)
+                      and hits > 0 and broad_hits / hits > 5)
+    if _broad_suspect:
+        broad_hits = None
+    _wide_note = ("（宽口径全文 %s 篇，仅供核对；评级以 PICOS 限定窄口径为准，"
+                  "窄口径可能因缩写/同义词未覆盖而偏严）"
+                  % (broad_hits if broad_hits is not None else "N/A")) if not _broad_suspect \
+        else "（宽口径全文命中含大量非本 PICO 文献，差异过大，已不展示，请勿引用）"
+    note = "已发表 RCT（Europe PMC，%s）%d 篇%s。" % (
+        ("PICOS 的 %s 维度限定" % _pico_dims) if _pico_q else "主题字段限定",
+        hits, _wide_note)
+    _sample = _project_rct_sample(works)
+    _rout = {"status": "ok", "total": hits, "total_broad": broad_hits,
+             # 2026-11-20：宽口径被护栏隐藏时带标志，评分端可据此给出
+             # 「可纳入数不确定」提示（此前只有数值比，隐藏后该提示永远不触发）
+             "broad_suspect": bool(_broad_suspect),
+             "note": note, "query": query, "query_broad": query_broad,
+             "query_dims": _pico_dims,
+             "sample": _sample}
     _probe_cache_put(_rck, _rout)
     return _rout
 

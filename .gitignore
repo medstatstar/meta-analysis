@@ -192,3 +192,8 @@ probe_*.py
 *readmebak*
 *.orig
 *.orig_bak*
+
+# 2026-11-20 发布整洁：运行时缓存不进版本库
+config/.log_session.json
+config/.meta_dedup_cache.json
+config/mesh_cache.json

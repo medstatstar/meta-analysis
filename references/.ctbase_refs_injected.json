@@ -1,17 +1,22 @@
 {
   "generated_by": "ct-base/scripts/inject_references_shared.py",
-  "ct_base": "C:\\Users\\Wintone\\.workbuddy\\skills\\ct-base",
+  "ct_base": "C:\\Users\\WintoneFileSrv\\.workbuddy\\skills\\ct-base",
   "skill": "meta-analysis",
   "files": [
     "language_policy.md",
-    "report_template.md"
+    "report_template.md",
+    "xlsx_delivery.md"
   ],
   "backups": [
-    "C:\\Users\\Wintone\\.workbuddy\\skills\\meta-analysis\\references\\language_policy.md.ctbase_bak_20261113-180636",
-    "C:\\Users\\Wintone\\.workbuddy\\skills\\meta-analysis\\references\\report_template.md.ctbase_bak_20261113-180636"
+    "C:\\Users\\WintoneFileSrv\\.workbuddy\\skills\\meta-analysis\\references\\language_policy.md.ctbase_bak_20261120-101831"
   ],
-  "unchanged": [],
+  "unchanged": [
+    "report_template.md",
+    "xlsx_delivery.md"
+  ],
   "skipped_exempt": [],
-  "skipped_not_referenced": [],
-  "timestamp": "2026-11-13T18:06:36.652001"
+  "skipped_not_referenced": [
+    "writing_quality.md"
+  ],
+  "timestamp": "2026-11-20T10:18:31.085718"
 }

@@ -209,7 +209,7 @@ CheckMate-9LA,0.68,0.54,0.86
 
 1. **数值列不得用 `NR` 占位**（`NR` 只用于协变量无法定位的既有场景）；未报告事实一律记入 `not_reported`。
 2. `support_refs` 引用的片段须标证据性质分级（`原文` / `推导` / `读数观察` / `推测`，**推测默认关闭**）
-   ——口径见 `ct-base/references/writing_quality.md` §3；PDF 段落引用见
+   ——口径见 本技能 `references/manuscript_quality.md` §3；PDF 段落引用见
    `ct-literature` 的 `references/pdf_citation.md`。
 3. **综合判断不得超出支持文献的表述**：`读数观察` 只支持「报告了 X」，不支持因果断言。
 

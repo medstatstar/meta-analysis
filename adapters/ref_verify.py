@@ -430,46 +430,18 @@ def _ensure_ct_lit_verify():
     if _CT_LIT_VERIFY_PROBED:
         return _CT_LIT_VERIFY
     _CT_LIT_VERIFY_PROBED = True
-    roots = []
-    _b = _bundled_skill_dir("ct-literature")
-    if _b:
-        roots.append(_b)
-    roots.append(os.path.join(os.path.expanduser("~"), ".workbuddy", "skills", "ct-literature"))
+    # 2026-11-20 上移 ct-base：统一走 cross_skill_loader（含 sys.modules 命名空间修复，
+    # 旧实现漏了这步 → 归一恒失败走兜底）。原内联实现删除。
     try:
-        import coze_client as _cc
-        roots.append(_cc.resolve_skill_dir("~/.workbuddy/skills/ct-literature"))
-    except Exception:
-        pass
-    _inserted = []
-    try:
-        for root in roots:
-            if not root or not os.path.isdir(root):
-                continue
-            _root_abs = os.path.abspath(root)
-            if _root_abs not in [os.path.abspath(p) for p in sys.path if p]:
-                sys.path.insert(0, root)
-                _inserted.append(root)
-            try:
-                from adapters import verify_citations as _vc
-            except Exception:
-                continue
-            if not os.path.abspath(getattr(_vc, "__file__", "")).startswith(_root_abs):
-                print("[WARN] ct-literature 引文核验执行器命名空间被占用，跳过归一（root=%s）" % root)
-                continue
+        from cross_skill_loader import load_modules
+        _b = _bundled_skill_dir("ct-literature")
+        (_vc,) = load_modules(
+            "ct-literature", ["verify_citations"], caller_file=__file__,
+            label="引文核验", bundled_dirs=[_b] if _b else None)
+        if _vc is not None:
             _CT_LIT_VERIFY = _vc
-            break
-    finally:
-        # 临时插入的兄弟技能根必须移除，否则 `workbench` 命名空间包会被污染
-        # （见 literature_probe._drop_tmp_syspath 的说明）
-        try:
-            from literature_probe import _drop_tmp_syspath as _drop_sp
-            _drop_sp(_inserted)
-        except Exception:  # noqa: BLE001 - 兜底：内联移除，绝不因清理失败影响主流程
-            for _p in _inserted:
-                try:
-                    sys.path.remove(_p)
-                except ValueError:
-                    pass
+    except Exception as _e:  # noqa: BLE001 - 加载器不可用 → 走本地兜底
+        print("[WARN] cross_skill_loader 不可用，引文核验走本地兜底：%s" % _e)
     return _CT_LIT_VERIFY
 
 

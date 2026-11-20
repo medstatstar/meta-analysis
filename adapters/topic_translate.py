@@ -33,25 +33,18 @@ import time
 import urllib.error
 import urllib.request
 
-# 候选模型梯队（本地开发：models.json 里按「快 + 稳定 + 便宜」排序）。实测 2026-09-22：
-# 三者均能给出完全一致的高质量英文检索式；deepseek-v4-flash 最快（~1.3s）。
-# 注意：部分模型是 reasoning 模型，max_tokens 太小会把预算耗在思考上导致
-# content 为空 —— 故 _MAX_TOKENS 必须留足（见下）。
-# ⚠️ 发布为应用时（云端 sandbox 无 models.json）改走 ct-base §12 的 LongCat-2.5 兜底
-#    （见 _longcat_candidate），家族统一收敛到该模型 + 共享混淆 key。
+# 2026-11-19 用户裁定：翻译候选**固定为 LongCat-2.5 + hy4-flash**，其余全部废弃。
+# 背景：实测 13 个候选中 11 个处于坏状态（402 额度 / 429 限流 / 410 弃用 /
+# 403 拒绝 / 502 本地服务坏 / 4 个 Ollama ctx 变体超时），可用率仅 2/13，
+# 导致「全部 12 个翻译候选失败」且日志只显示末尾 3 个坏端点、诊断误导。
+# 固定这两个后：不再逐个打坏端点，翻译路径稳定且快。
+# 注：环境变量 META_WB_TRANSLATE_* / LLM_* 仍是最高优先的应急覆盖通道（见 _candidates）。
+_PINNED_TRANSLATE_MODELS = ("LongCat-2.5", "hy4-flash")
+
+
 def _candidate_ids():
-    """本地 models.json 快源候选：家族模型 id 从动态配置取，升级后不会漏匹配。"""
-    try:
-        from llm_config import resolve_llm_config
-        m = resolve_llm_config(skill="meta-analysis")["model"]
-    except Exception:
-        # 解析器不可用（发布包必含 llm_config，极罕见）：回落其内置 _FALLBACK，调用点不写死模型名
-        try:
-            from llm_config import _FALLBACK as _fb
-        except Exception:
-            _fb = {"model": "LongCat-2.5"}
-        m = _fb["model"]
-    return ("deepseek-v4-flash", "qwen3.8-max", m)
+    """固定翻译候选 id（用户裁定 2026-11-19）。保留此函数供外部/测试查询。"""
+    return _PINNED_TRANSLATE_MODELS
 _MAX_TOKENS = 512          # 不是 80：reasoning 模型会先吃掉预算，80 会返回空串
 _TIMEOUT = 25
 _MAX_INPUT = 600           # 超长主题不翻（保护 token / 属异常输入）
@@ -181,9 +174,13 @@ def _endpoint_of(m):
 
 
 def _candidates():
-    """按优先级返回候选端点 [(base, key, model_id), ...]。"""
+    """按优先级返回候选端点 [(base, key, model_id), ...]。
+
+    2026-11-19 用户裁定：固定只用 LongCat-2.5 + hy4-flash，其余 11 个候选废弃。
+    环境变量覆盖通道保留（最高优先、应急用，当前未设置）。
+    """
     out = []
-    # 1) 环境变量显式指定（最高优先）
+    # 1) 环境变量显式指定（最高优先，应急覆盖）
     env_base = os.environ.get("META_WB_TRANSLATE_BASE_URL") or os.environ.get("LLM_BASE_URL") \
         or os.environ.get("OPENAI_BASE_URL")
     env_key = os.environ.get("META_WB_TRANSLATE_API_KEY") or os.environ.get("LLM_API_KEY") \
@@ -192,24 +189,24 @@ def _candidates():
     if env_base and env_model:
         b = env_base if env_base.endswith("/chat/completions") else env_base.rstrip("/") + "/chat/completions"
         out.append((b, env_key or "", env_model))
-    # 2) models.json：先按候选梯队，再补充其余有 url 的模型
+    # 2) models.json：只取固定的两个候选（严格按 _PINNED_TRANSLATE_MODELS 顺序）
+    #    2026-11-19：删除原先「补充其余有 url 的模型」——那一段把 11 个坏端点
+    #    （402/429/410/403/502/超时）全塞进队列，是「全部候选失败」的根因。
     ms = _models()
     by_id = {}
     for m in ms:
         ep = _endpoint_of(m)
         if ep:
             by_id[m.get("id") or m.get("name")] = ep
-    for mid in _candidate_ids():
+    for mid in _PINNED_TRANSLATE_MODELS:
         if mid in by_id:
-            out.append(by_id.pop(mid))
-    for mid, ep in by_id.items():
-        out.append(ep)
-    # 3) ct-base §12：LongCat-2.5 兜底候选 —— 排在最后，本地（models.json 命中更快源）
-    #    行为不变；但发布为应用后 sandbox 无 models.json，models.json 那两路都空，
-    #    只剩这一个 → 后台翻译自动收敛到 LongCat-2.5（家族统一约定）。
-    _lc = _longcat_candidate()
-    if _lc:
-        out.append(_lc)
+            out.append(by_id[mid])
+    # 3) LongCat 兜底：models.json 里没有 LongCat 条目时，用混淆 key 构造同一候选
+    #    （发布为应用后 sandbox 无 models.json，仍保证至少 LongCat 可用）。
+    if "LongCat-2.5" not in by_id:
+        _lc = _longcat_candidate()
+        if _lc:
+            out.append(_lc)
     # 去重（同 base+model）
     seen, uniq = set(), []
     for base, key, model in out:
@@ -311,12 +308,33 @@ def translate_to_english(text, timeout=_TIMEOUT, use_cache=True, reason_out=None
     if not cands:
         return _fail("无可用翻译端点（环境变量 / models.json / LongCat 兜底均未配置）")
 
-    errors = []          # [(model, "ExcType: msg" 或 "输出不合规"), ...] —— 供诊断
+    errors = []          # [(model, "类别: 错误摘要"), ...] —— 供诊断
+    # 2026-11-19：错误按类别标注（额度/限流/弃用/网络/超时/输出），避免旧版
+    # 只截 errors[-3:] 且都是同一类坏端点、让人误判「全部端点都不可用」。
+    def _classify(exc):
+        msg = str(exc)
+        code = str(getattr(exc, "code", "") or "")
+        if "402" in code or "402" in msg:
+            return "额度不足(402)"
+        if "429" in code or "429" in msg:
+            return "限流(429)"
+        if "403" in code or "403" in msg:
+            return "拒绝(403)"
+        if "410" in code or "410" in msg:
+            return "已弃用(410)"
+        if "502" in code or "502" in msg or "Bad Gateway" in msg:
+            return "网关错误(502)"
+        if type(exc).__name__ in ("TimeoutError", "socket.timeout"):
+            return "超时"
+        if "HTTPError" in type(exc).__name__:
+            return "HTTP %s" % (code or "?")
+        return "%s" % type(exc).__name__
+
     for base, key, model in cands:
         try:
             out = _call(base, key, model, t, timeout=timeout)
         except Exception as e:  # noqa: BLE001 - 逐个候选降级，绝不抛错
-            errors.append((model, "%s: %s" % (type(e).__name__, str(e)[:80])))
+            errors.append((model, "%s: %s" % (_classify(e), str(e)[:60])))
             continue
         if _looks_english(out):
             _MEM_CACHE[ck] = out
@@ -326,8 +344,9 @@ def translate_to_english(text, timeout=_TIMEOUT, use_cache=True, reason_out=None
                 _save_cache(cache)
             return out
         errors.append((model, "输出不合规：%r" % (out or "")[:60]))
-    _tail = "；".join("%s → %s" % (m, e) for m, e in errors[-3:])
-    return _fail("全部 %d 个翻译候选失败（%s）" % (len(errors), _tail))
+    # 候选已固定为 2 个，全部列出即可（不再截断末尾 3 条造成误导）
+    _detail = "；".join("%s → %s" % (m, e) for m, e in errors)
+    return _fail("全部 %d 个翻译候选失败（%s）" % (len(errors), _detail))
 
 
 # ---------------------------------------------------------------------------

@@ -145,7 +145,6 @@ y_i ~ Normal(θ_i, σ_i²)
 meta-analysis/
 ├── SKILL.md                       # Main skill definition (English body, ct-base aligned)
 ├── AGENTS.md                      # Self-improvement + agent rules (English)
-├── CHANGELOG.md                   # Version / fix log
 ├── README.md                      # English user guide (top switch to README_zh-CN.md)
 ├── README_zh-CN.md                # Chinese user guide (top switch to README.md)
 ├── LICENSE                        # MIT

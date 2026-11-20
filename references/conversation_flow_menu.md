@@ -6,8 +6,7 @@
 > `flow_menu_widget.py` 降级为开发者 CLI 工具，状态机本身不变。**本文仅作设计归档保留**，
 > 供日后重新启用时参考——不得在当前聊天行为中执行。见 SKILL.md §2.4 CCM DISABLED 横幅。
 >
-> **状态（历史）：已实现（2026-09-10）。** 设计与决策过程归档在 `references/design/ccm/`
-> （`10_A_stage_menu_spec_v1.0.md` 是设计稿；**本文是落地后的规范版**，二者冲突以本文为准）。
+> **状态（历史）：已实现（2026-09-10）。** 本文是落地后的规范版（原设计过程归档已清理）。
 > **代码**：`scripts/flow_menu.py` · **回归**：`tests/test_flow_menu.py`（175 PASS / 0 FAIL）。
 > **范围**：全流程轨道的 `A1 → A2〔文献集：检索+初筛〕 → A4 →[交接]→ B1`，以及 11 节点导航条；
 > B/C 节点走同一套投影（`nodes` 子命令），逐节点的对话菜单细节后续按需补。
@@ -333,8 +332,5 @@ CCM **只做投影**，同一节点渲染是否可信取决于会话数据是不
 
 | 文档 | 用途 |
 |---|---|
-| `references/design/ccm/README.md` | 设计归档索引（框架 v0.1–v0.4 + A 阶段设计稿） |
-| `references/design/ccm/01_framework_v0.2_draft.md` | 三层菜单 + 操作四策略（原生迁移 / 降级简化 / 文件交接 / 跳过转出）+ 四问判定 |
-| `references/HANDOFF_2026-09-10.md` | A 阶段契约、18 项改动、静默失败模式、陷阱 A–H |
 | `references/systematic_review_fullflow.md` | 全流程轨道 playbook（Stage 3 文件交接 / Stage 4 按清单直下） |
 | `workbench/` | 工作台（同一套 schema 的 GUI 投影 + `/workbench` 逃生门） |

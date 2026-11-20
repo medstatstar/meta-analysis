@@ -156,12 +156,10 @@ def _try_coze_topic_assessment(topic, picos, missing, assess_draft, registry_pro
             "missing_picos": missing,
             "evidence": {
                 "dedup": {"cochrane_hits": cochrane_hits, "pubmed_sr_ma_hits": pubmed_hits},
-                "registry": {"status": (registry_probe or {}).get("status"),
-                             "total": (registry_probe or {}).get("total")},
+                # CT.gov 注册试验已从选题链路移除（用户裁定：只登记临床试验，与 Meta 选题无关）
                 "prospero": {"status": (prospero or {}).get("status"),
                              "error": (prospero or {}).get("error")},
-                # 2026-10-30：已发表 RCT 计数（Europe PMC）——k 估算的优先数据源，
-                # 让 coze LLM 看到「可纳入原始研究」的真实体量而非仅注册试验数。
+                # 已发表 RCT 计数（Europe PMC）——可纳入原始研究数的主要文献源。
                 "rct": {"status": (rct_probe or {}).get("status"),
                         "total": (rct_probe or {}).get("total")},
             },
@@ -184,12 +182,313 @@ def _try_coze_topic_assessment(topic, picos, missing, assess_draft, registry_pro
         clin = res.get("clinical") or {}
         if "score" not in clin:
             return None
-        out = {"clinical": {"score": clin.get("score"), "rationale": clin.get("rationale")}}
+        # 2026-11-20 审计修复：云端偶发返回 -1/9/"high" 等非法分数。原实现只检查
+        # 键存在就当 override 注入，污染 total / verdict / direction。范围校验不过
+        # 则丢弃整个 override，让后续 fallback（默认中值 / LLM 评估）接管。
+        try:
+            _score = int(clin.get("score"))
+        except (TypeError, ValueError):
+            return None
+        if not 0 <= _score <= 5:
+            return None
+        out = {"clinical": {"score": _score, "rationale": clin.get("rationale")}}
         if isinstance(res.get("curation"), dict):
             out["curation"] = res["curation"]
         return out
     except Exception:  # noqa: BLE001 -- coze 不可达/未授权/节点缺 -> 降级
         return None
+
+
+def _enrich_candidate_landscape(semantic, topic_en=None, picos=None, lang="zh"):
+    """把 Coze 给的候选**语义**补成完整 candidate_landscape（2026-11-20）。
+
+    职责边界：label/query/disposition 只来自云端 LLM；本函数只做两件事——
+      1. 用 literature_probe 真跑 Cochrane + PubMed SR/MA 取命中数；
+      2. 判定（verdict / broad_n）统一走 topic_assess.judge_gap()（云端单一真源）。
+    不写任何自造分数/命中数；探针拿不到数则该字段留空（渲染层不显示）。
+
+    2026-11-20 提速：候选之间、每候选的两路探针之间均并行（ThreadPoolExecutor）。
+    串行时 3 候选 × 2 探针 ≈ 3×40s；并行后取最慢一路 ≈ 40s。probe() 的
+    _PROBE_CACHE_LOCK 保证线程安全，judge_gap 为无共享状态的云端调用。
+    """
+    if not isinstance(semantic, list) or not semantic:
+        return []
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _one(c):
+        if not isinstance(c, dict):
+            return None
+        query = str(c.get("query") or "").strip()
+        if not query:
+            return None
+        # 2026-11-20 修复：云端 candidate.query 是成品布尔式（含 AND RCT 等），
+        # 裸送 EPMC 全文检索命中被放大 25 倍（1599/84 vs 正常 63/7）。
+        # 正解：转成干净 PICO 关键词串，走标准 _build_query（字段限定+MeSH+
+        # review_type 过滤），与原题 gap 探针同口径，候选与原题才可比。
+        pico_terms = _literature_probe.boolean_to_pico_terms(query)
+        if not pico_terms:
+            return None
+        try:
+            # 两路探针彼此无依赖，并行
+            with ThreadPoolExecutor(max_workers=2) as _ex:
+                f_co = _ex.submit(_literature_probe.probe, pico_terms, layer="cochrane",
+                                  max_results=1, topic_en=pico_terms, picos=picos)
+                f_pm = _ex.submit(_literature_probe.probe, pico_terms, layer="pubmed",
+                                  review_type="meta-analysis", max_results=1,
+                                  topic_en=pico_terms, picos=picos)
+                co, pm = f_co.result(), f_pm.result()
+            dedup_like = {"layers": {"cochrane": co, "pubmed_meta": pm}}
+            gap = topic_assess.judge_gap(dedup_like, None, topic=query)
+        except Exception:  # noqa: BLE001 - 单候选失败跳过，不阻断其它候选
+            return None
+        if not isinstance(gap, dict) or gap.get("verdict") in (None, "unverified"):
+            return None
+        _n = gap.get("narrow") or {}
+        return {
+            "label": str(c.get("label") or query)[:80],
+            "broad_n": gap.get("broad_n"),
+            "narrow_pubmed": _n.get("pubmed"),
+            "ratio": gap.get("ratio_narrow_over_broad"),
+            # 2026-11-20 修复：旧版取 gap["cochrane_hits"]（那是 Cochrane+PROSPERO
+            # 折算的「精确下限总数」，常为 None），导致 Cochrane 列恒空。纯 Cochrane
+            # 探针数在 gap["narrow"]["cochrane"]，取它（真实 0 也要显示，不空）。
+            "cochrane": _n.get("cochrane"),
+            "verdict": gap.get("verdict"),
+            "disposition": str(c.get("disposition") or "")[:80],
+        }
+
+    cands = [c for c in semantic[:3] if isinstance(c, dict) and str(c.get("query") or "").strip()]
+    out = []
+    if cands:
+        with ThreadPoolExecutor(max_workers=len(cands)) as _ex:
+            for _r in _ex.map(_one, cands):
+                if _r is not None:
+                    out.append(_r)
+    out.sort(key=lambda r: (r.get("broad_n") if isinstance(r.get("broad_n"), int) else 10**9))
+    return out
+
+
+def meta_type_hint_and_candidates(picos=None, gap_broad_n=None, rct_n=None,
+                                  outcome=None, topic=None):
+    """按 PICOS 与证据面推「原题 Meta 类型」+「需 LLM 逐一评判的候选类型」。
+
+    2026-11-20 用户核查：Part Two 提示词此前完全没有 Meta 类型判断，只按 pairwise
+    写分析，网络 Meta / IPD / 剂量反应 / umbrella 等优化方向从未进入 LLM 视野。
+    本函数只做确定性的候选提示（不给结论），最终类型由云端 LLM 在全部候选里选择
+    并说明排除理由。
+    """
+    p = {k: str(v or "") for k, v in (picos or {}).items() if k in ("P", "I", "C", "O", "S")}
+    iv, ctrl = p.get("I", ""), p.get("C", "")
+    txt = " ".join((p.get("O", ""), str(outcome or ""), str(topic or ""))).lower()
+    arms = [x for x in _literature_probe._split_alternatives(iv) if x.strip()]
+    # 2026-11-20 审计：I="SGLT2 inhibitors (dapagliflozin, empagliflozin, canagliflozin)"
+    # 会被拆成「类目名 + 3 个单药」共 4 项；真正可比的单药是括号里的 3 个。
+    # 有括号枚举时只数括号内成员，避免把「1 类药 + 3 个例子」记成 4 个独立干预臂。
+    _m = re.search(r"\(([^)]*[,，][^)]*)\)", iv)
+    if _m:
+        _inner = [x.strip() for x in _m.group(1).replace("，", ",").split(",") if x.strip()]
+        if len(_inner) >= 2:
+            arms = _inner
+    if len(arms) >= 3:
+        hint = "pairwise 或 NMA（I 维度含 %d 个干预/单药，存在间接比较需求）" % len(arms)
+    elif ctrl:
+        hint = "pairwise（单一干预 vs 对照）"
+    else:
+        hint = "pairwise / 单臂率合并（未给出对照）"
+
+    cands = []
+    if len(arms) >= 3:
+        cands.append("NMA 网络 Meta（间接比较、一致性检验 node-splitting / design-by-treatment、"
+                     "排序 SUCRA/P-score、多臂研究处理）")
+    cands.append("pairwise 二臂直接比较（保持 ≤2 干预臂约束）")
+    if any(k in txt for k in ("剂量", "dose", "mg/", "mg ", "剂量反应")):
+        cands.append("剂量-反应 Meta（以剂量梯度为自变量拟合趋势）")
+    if not ctrl:
+        cands.append("单臂率/患病率合并（无对照或对照不可得时使用）")
+    if any(k in txt for k in ("诊断", "diagnos", "sensitivity", "specificity", "sroc")):
+        cands.append("诊断准确性 Meta（SROC/HSROC、合并敏感度/特异度）")
+    if any(k in txt for k in ("死亡", "生存", "mortality", "survival", "death",
+                              "事件", "进展", "复发", "time-to-event")):
+        cands.append("时间-事件/预后 Meta（HR；注意比例风险假设）")
+    try:
+        if rct_n is not None and int(rct_n) < 2:
+            cands.append("定性/叙事综合（k<2，不得强行合并效应量）")
+    except (TypeError, ValueError):
+        pass
+    try:
+        if gap_broad_n is not None and int(gap_broad_n) >= 20:
+            cands.append("Umbrella review / overview of reviews（同类 SR 已多，"
+                         "改为对已有综述的再评价而非再做一次 pairwise）")
+    except (TypeError, ValueError):
+        pass
+    cands += ["IPD-MA / 两阶段 Meta（需个体患者数据，可做个体水平亚组）",
+              "多变量/多结局 Meta（相关结局联合建模，避免多重比较）",
+              "Living review / 动态更新（证据快速累积时维持结论时效）"]
+    return hint, cands
+
+
+def _try_coze_reconstruction(assess, topic, outcome=None, lang="zh",
+                             dedup_probe=None, rct_probe=None, picos=None):
+    """调用云端 LLM 节点生成报告 Part Two 重构路径全部文字内容。
+
+    2026-11-18 用户裁定：Part Two 改进方向等文字判断评估内容**全部上移**云端大模型，
+    方向校验也在云端 prompt 内完成；本地不做模板改写、不做方向纠偏。
+
+    2026-11-19（用户反馈 §6/§7 空泛）：额外透传证据面——原题 PICOS、可比题录、
+    Cochrane/PROSPERO/RCT 计数。没有这些数字，模型只能写「已饱和、得分低」，
+    写了也等于没写。
+
+    开关：`META_TOPIC_RECONSTRUCTION=1`（默认关闭，未部署云端节点时不影响现有流程）。
+    失败策略（用户裁定）：返回 None → 本地 `reconstruction` 不注入 → 报告整块不渲染 Part Two，
+    **不降级本地模板**。
+    """
+    if not os.environ.get("META_TOPIC_RECONSTRUCTION"):
+        return None
+    try:
+        scores = (assess or {}).get("scores") or {}
+        anchors = (assess or {}).get("score_anchors") or {}
+        # 2026-11-19 P0：方向判定收敛到唯一源 topic_assess.assess_direction()。
+        # 此前此处用 clinical-first 的 dims + min()，与文档 data-first 优先级相反，
+        # 且与 generate_topic_report._weakest_dimension 各算一遍（并列时给出相反方向）。
+        # assess() 已把 direction 挂到顶层；缺失时（旧调用/手填输入）现场补算。
+        _dir = (assess or {}).get("direction")
+        if not isinstance(_dir, dict):
+            _dir = topic_assess.assess_direction(scores)
+        weak = _dir.get("weakest_dimension")
+        direction = _dir.get("direction") or "other"
+
+        # ---- 证据面：题录 + 各库计数（全部来自本次探针，不新增请求）----
+        _gap = (assess or {}).get("gap") or {}
+        _reviews = []
+        _layers = ((dedup_probe or {}).get("layers") or {}) if isinstance(dedup_probe, dict) else {}
+        for _ln in ("pubmed_meta", "cochrane", "pubmed", "ncbi_pubmed"):
+            for _w in (((_layers.get(_ln) or {}).get("works")) or []):
+                if isinstance(_w, dict) and _w.get("title"):
+                    # 按词边界截断：硬切会切出「a meta-analysis of r」这种半截词，
+                    # Part Two 的 ② 覆盖缺口 / 差异定位会照着抄进报告（2026-11-19 实测）
+                    _t = " ".join(str(_w["title"]).split())
+                    if len(_t) > 120:
+                        _cut = _t[:120].rfind(" ")
+                        _t = (_t[:_cut] if _cut > 72 else _t[:120]).rstrip(" ,;:.") + "…"
+                    _reviews.append({"title": _t,
+                                     "year": str(_w.get("year") or "")})
+            if len(_reviews) >= 5:
+                break
+        _rct_n = _rct_b = None
+        if isinstance(rct_probe, dict):
+            _rct_n = rct_probe.get("total")
+            _rct_b = rct_probe.get("total_broad")
+        if _rct_n is None:
+            # 探针结构不在手边时，从「约 N 项已发表 RCT」里回收（同一数字，不另算）
+            import re as _re
+            _m = _re.search(r"(\d+)\s*项", str((assess or {}).get("expected_studies") or ""))
+            if _m:
+                _rct_n = int(_m.group(1))
+
+        data = {
+            "topic": topic or "",
+            "outcome": outcome or "",
+            "scores": scores,
+            "score_anchors": anchors,
+            "gap_label": _gap.get("label") or "",
+            "gap_broad_n": _gap.get("broad_n"),
+            "weakest_dimension": weak or "",
+            "direction": direction,
+            # 2026-11-19：缺项压分时，把补 PICOS 的指令透传给 Part Two prompt
+            "picos_gap_hint": _dir.get("picos_gap_hint") or "",
+            "missing_picos": _dir.get("missing_picos") or [],
+            # 2026-11-20 修复：assess() 的返回结构里**没有 picos 字段**（见
+            # scoring_engine.assess 的 assessment dict），旧版从这里取值恒为 {}，
+            # Part Two prompt 一直显示「（未提供）」。PICOS 必须由调用方（A1 已合并
+            # picos_override 的本地值）显式传入。
+            "picos": picos or {},
+            "cochrane_n": _gap.get("cochrane_hits"),
+            # 2026-11-20 审计修复：gap 的 PROSPERO 命中键是 `pros_pero_hits`（双 p），
+            # 旧写 `prospero_hits` 恒为 None → prompt 的「PROSPERO 已注册方案」
+            # 永远显示「未取到」，模型据此写过「未检索到」，是假证据。
+            "prospero_n": _gap.get("pros_pero_hits"),
+            "rct_narrow": _rct_n,
+            "rct_broad": _rct_b,
+            "existing_reviews": _reviews[:5],
+        }
+        # 2026-11-20：Meta 类型必须进入 LLM 评判范围（网络 Meta / IPD / 剂量反应 /
+        # umbrella / 单臂率 / 诊断 / 预后 / 多结局 / living / 定性综合）。
+        # 这里只给确定性的「原题类型 + 候选清单」，选型与排除理由由云端的 meta_type 字段输出。
+        _mt_hint, _mt_cands = meta_type_hint_and_candidates(
+            picos=picos or {}, gap_broad_n=_gap.get("broad_n"),
+            rct_n=_rct_n, outcome=outcome, topic=topic)
+        data["meta_type_hint"] = _mt_hint
+        data["meta_type_candidates"] = _mt_cands
+        # 2026-11-20 修复：prompt 里的「系统给出的增量切口」此前没有任何调用方赋值，
+        # 恒定为空 → 模型只能凭空想增量。用与 §5 相同的三类切口（人群/结局/设计），
+        # 由已确认的 PICOS 拼出，供模型采纳或反驳（不得编造文献）。
+        _pa = data["picos"]
+        _inc = []
+        if str(_pa.get("P") or "").strip():
+            _inc.append("人群：在「%s」内找已有综述未单列的亚组"
+                        % str(_pa["P"]).strip())
+        if str(_pa.get("O") or "").strip():
+            _inc.append("结局：在「%s」之外补入已有综述未合并的结局"
+                        % str(_pa["O"]).strip())
+        if str(_pa.get("I") or "").strip():
+            _inc.append("设计/干预：限定更严格的设计或特定剂量/给药方案（%s）"
+                        % str(_pa["I"]).strip())
+        if str(_pa.get("S") or "").strip():
+            _inc.append("设计：以「%s」为基线，核对是否有更合适的研究设计"
+                        % str(_pa["S"]).strip())
+        data["increment_angles"] = _inc
+        res = cc.run_meta("topic_reconstruction", data=data,
+                          params={"user_language": lang}, timeout=60,
+                          query="%s reconstruction" % (topic or ""))
+        if not isinstance(res, dict):
+            return None
+        # 云节点输出封装在 result JSON 字符串里（topic_finalize 同模式）
+        payload = res.get("result")
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except Exception:  # noqa: BLE001
+                return None
+        if not isinstance(payload, dict):
+            payload = res
+        rec = payload.get("reconstruction")
+        return rec if isinstance(rec, dict) else None
+    except Exception:  # noqa: BLE001 -- 云端不可用 → 不注入 → 整块不渲染
+        return None
+
+
+def _clinical_cache_key(topic, picos=None, scores=None):
+    """临床价值评估磁盘缓存 key（2026-11-20 审计修复）。
+
+    原 key 只按 topic，跨 PICOS / 证据状态复用旧 rationale——用户改 PICOS 后仍
+    看到旧评估结论。现按「topic + 非空 picos 规范化 JSON + deterministic_scores
+    指纹」生成；无 picos 时沿用旧 topic-only key 以兼容历史缓存。
+
+    Returns: (key, fallback_keys)。picos 存在时不给 fallback，确保改 PICOS /
+    证据状态后必定重新评估。
+    """
+    _topic = "%s" % (topic,)
+    _nonempty = {}
+    for _k, _v in (picos or {}).items():
+        _s = str(_v or "").strip()
+        if _s:
+            _nonempty[str(_k)] = _s
+    _scores = scores or {}
+    _fp = json.dumps({
+        "method": _scores.get("feasibility"),
+        "data": _scores.get("data"),
+        "novelty": _scores.get("novelty"),
+    }, sort_keys=True, ensure_ascii=False, default=str)
+    if _nonempty:
+        _key = hashlib.sha1(("%s|%s|%s" % (
+            _topic, json.dumps(_nonempty, sort_keys=True, ensure_ascii=False), _fp
+        )).encode("utf-8")).hexdigest()
+        return _key, []
+    # 无 picos：保留 legacy topic-only key；再兼容旧 topic|picos key。
+    _legacy = hashlib.sha1(_topic.encode("utf-8")).hexdigest()
+    _old = hashlib.sha1(("%s|%s" % (_topic, json.dumps(
+        picos or {}, sort_keys=True, ensure_ascii=False))).encode("utf-8")).hexdigest()
+    return _legacy, ([_old] if _old != _legacy else [])
 
 
 def _llm_clinical_fallback(topic, picos, missing, draft):
@@ -200,9 +499,9 @@ def _llm_clinical_fallback(topic, picos, missing, draft):
     同款端点梯队（本地 models.json 快源优先；云端唯一候选 = LongCat-2.5 混淆 key），
     产 {score, rationale} 作 clinical_override。任何失败返回 None，维持原中值降级。
 
-    磁盘缓存按 topic 指纹（2026-11-03 改；原按 topic+picos）：临床价值主要看选题本身，
-    PICOS 细节影响有限；原 key 含 PICOS 导致「确认 PICOS 并重新评估」每次未命中、
-    同步调 LLM ~90s。返回值带 cache_hit 标记供前端区分秒回/新评估。
+    磁盘缓存 key 见 _clinical_cache_key（2026-11-20 审计修复）：topic + 非空 picos
+    规范化 JSON + deterministic_scores 指纹。无 picos 时沿用旧 topic-only key。
+    返回值带 cache_hit 标记供前端区分秒回/新评估。
     """
     import time as _time
     try:
@@ -210,13 +509,8 @@ def _llm_clinical_fallback(topic, picos, missing, draft):
         cands = _tt._candidates()
         if not cands:
             return None
-        # 2026-11-03：缓存 key 改为只按 topic —— 临床价值评估主要看选题本身（是否回应
-        # 临床决策需求），PICOS 细节影响有限；且 PICOS 进 key 会导致「确认 PICOS 并
-        # 重新评估」每次未命中、同步调 LLM ~90s（用户报告的性能回归）。
-        # 兼容旧 key（topic+picos）：先查新 key，未命中再查旧 key，避免历史缓存失效。
-        key = hashlib.sha1(("%s" % (topic,)).encode("utf-8")).hexdigest()
-        legacy_key = hashlib.sha1(("%s|%s" % (topic, json.dumps(
-            picos, sort_keys=True, ensure_ascii=False))).encode("utf-8")).hexdigest()
+        sc = draft.get("scores") or {}
+        key, fallback_keys = _clinical_cache_key(topic, picos, sc)
         cache_p = os.path.join(_tt._local_dir(), "clinical_cache.json")
         try:
             with open(cache_p, "r", encoding="utf-8") as f:
@@ -227,11 +521,14 @@ def _llm_clinical_fallback(topic, picos, missing, draft):
             cache = {}
         hit = cache.get(key)
         if not (isinstance(hit, dict) and isinstance(hit.get("score"), int)):
-            hit = cache.get(legacy_key)
+            for _fk in fallback_keys:
+                _h = cache.get(_fk)
+                if isinstance(_h, dict) and isinstance(_h.get("score"), int):
+                    hit = _h
+                    break
         if isinstance(hit, dict) and isinstance(hit.get("score"), int):
             return {"score": hit["score"], "rationale": hit.get("rationale") or None,
                     "cache_hit": True}
-        sc = draft.get("scores") or {}
         sys_prompt = (
             "你是临床试验方法学与临床价值评估专家。对给定的系统综述/Meta 分析选题，"
             "评估其**临床价值**维度（0-5 分：是否回应真实临床决策需求——药物、剂量、"
@@ -273,7 +570,13 @@ def _llm_clinical_fallback(topic, picos, missing, draft):
         return None
 
 
-def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_assessment=True, topic_en=None, picos_override=None, lang="zh", rct_probe=None, picos_cleared=None):
+def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_assessment=True, topic_en=None, picos_override=None, lang="zh", rct_probe=None, picos_cleared=None, gate_decision=None):
+    # 2026-11-20 上下文提示词交互审计：对话态确认门的 ready 断言需要落点。
+    # 工作台不传 gate_decision（已有 A1 人工确认面板），保持原行为；
+    # 对话态传 picos_confirm_gate 的决策载荷后，未确认即在此处硬停。
+    if gate_decision is not None:
+        if not isinstance(gate_decision, dict) or not gate_decision.get("ready"):
+            raise RuntimeError("PICOS 未确认：禁止跑探针或生成报告（gate_decision.ready=False）")
     _en = str(lang or "zh").lower().startswith("en")
 
     def _tr(zh, en):
@@ -322,31 +625,43 @@ def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_a
         # None=未走 LLM 评估）。前端据此区分「秒回」与「首次评估约 1–2 分钟」。
         "clinical_cache_hit": None,
     }
-    # 2026-09-24：registry_probe 为 None 时本地直连 ClinicalTrials.gov 取真实注册数
-    if registry_probe is None:
-        try:
-            # 2026-10-25 修（用户报「结论自相矛盾」）：此前用原始 topic（多为中文）查
-            # ClinicalTrials.gov —— 英文库遇中文检索词恒 0 命中，于是「文献库 778 篇同类
-            # SR/MA（已饱和）」和「注册库 0 项，属空白/新兴方向」同时出现在结论里。
-            # 与 PROSPERO 探针保持一致：优先用英文检索词。
-            registry_probe = _registry_probe.probe_local(topic_en or topic)
-        except Exception as _e:  # noqa: BLE001
-            registry_probe = {"status": "error", "total": None, "returned": None,
-                              "sample": [], "note": f"本地 registry 探针失败: {_e}"}
+    # 2026-11-20 审计修复：把 PICOS 英文翻译提前。PROSPERO 是英文注册库，
+    # prospero_probe.probe 会跳过非 ASCII 的 I/C 值——此前传原始中文 picos
+    # 导致中文 I/C 完全失效。先翻译一次（磁盘缓存，重复调用不额外花钱），
+    # 结果同时供 report.picos_en 回显与 PROSPERO 检索式使用。
+    try:
+        from topic_translate import translate_picos as _translate_picos
+        report["picos_en"] = _translate_picos(picos)
+    except Exception as _pte:  # noqa: BLE001 - 翻译不可用 → 回落中文，PROSPERO 优雅降级
+        report["picos_en"] = {}
+    _picos_for_prospero = dict(picos or {})
+    for _k in ("I", "C"):
+        _en = (report.get("picos_en") or {}).get(_k)
+        if isinstance(_en, str) and _en.strip():
+            _picos_for_prospero[_k] = _en
+    # 2026-11-18：CT.gov 注册试验探针已从选题链路移除——它只登记临床试验，
+    # 与「可纳入 Meta 的原始研究可得性」不是一回事（用户明确要求报告不再出现）。
+    # 参数 registry_probe 保留仅为兼容旧调用，不再触发任何检索。
+    registry_probe = None
     # 2026-09-24：PROSPERO 自动检索探针（真实尝试 + 优雅降级，上游故障时标 unavailable）
     # 2026-09-25：优先用英文检索词（PROSPERO 是英文注册库，中文 topic 检索≈0 命中）
     try:
         # 2026-11-03：传入 picos（含用户确认的 I/C），使 PROSPERO 检索数量随 PICOS 变化。
+        # 2026-11-20：改传英文 PICOS（_picos_for_prospero）——prospero_probe 只认英文
+        # I/C，原始中文值会被其 _clean_words 直接丢弃，中文 I/C 完全失效。
         # ⚠️ 此处的 _prospero 会作为 prospero= 传给 topic_assess.assess，故 assess 内
         #    的 probe 兜底分支不会执行——PICOS 参数必须加在这里（2026-11-03 实测修复）。
-        _prospero = _prospero_probe.probe(topic_en or topic, picos=picos)
+        _prospero = _prospero_probe.probe(topic_en or topic, picos=_picos_for_prospero)
     except Exception as _pe:  # noqa: BLE001
         _prospero = {"status": "unavailable", "hit_count": None, "sample": [],
                      "error": f"PROSPERO 探针失败: {_pe}", "manual_url": None, "note": ""}
     # 2026-10-30：rct_probe 为 None 时本地直连 Europe PMC 取已发表 RCT 数
+    # 2026-11-19：必须传 picos——窄口径按 PICOS 的 P AND I 生成检索式，否则
+    # 只吃题名裸串，同一题目会因英文写得长短而命中 22/42/104 跳变。
     if rct_probe is None:
         try:
-            rct_probe = _literature_probe.rct_probe(topic_en or topic)
+            rct_probe = _literature_probe.rct_probe(
+                topic_en or topic, picos=picos)
         except Exception as _re:  # noqa: BLE001
             rct_probe = {"status": "error", "total": None, "note": "本地 rct 探针失败: %s" % _re}
     # 2026-10-30：统一「可纳入原始研究数」代理——已发表 RCT 文献数优先，交叉
@@ -356,18 +671,12 @@ def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_a
         _rt = int(_rt) if _rt is not None else None
     except (TypeError, ValueError):
         _rt = None
-    _reg = registry_probe.get("total") if isinstance(registry_probe, dict) else None
-    try:
-        _reg = int(_reg) if _reg is not None else None
-    except (TypeError, ValueError):
-        _reg = None
+    # 2026-11-18：CT.gov 注册数已从选题链路移除，primary_total 只用文献源
+    # （已发表 RCT 数；无 RCT 时为 None，由 assess 内部按 SR/PubMed 文献派生）。
     if _rt is not None:
         primary_total, primary_src = _rt, _tr("已发表 RCT", "published RCT")
-    elif _reg is not None:
-        primary_total, primary_src = _reg, _tr("注册试验", "registered trials")
     else:
         primary_total, primary_src = None, None
-
     if registry_probe:
         report["registry_probe"] = registry_probe
     # 拥挤度/风险预警改用 primary_total（已发表 RCT 优先）
@@ -375,42 +684,10 @@ def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_a
         _co_n, _pm_n = topic_assess._extract_dedup_counts(dedup_probe)
     except Exception:  # noqa: BLE001
         _co_n, _pm_n = None, None
-    _sr_total = (_co_n or 0) + (_pm_n or 0)
-    if primary_total is not None:
-        if primary_total == 0 and _sr_total >= 20:
-            # 矛盾态：原始研究探针 0 命中但文献库大量 SR/MA → 探针未命中，待核实
-            report["feasibility"]["crowding"] = "unknown"
-            report["feasibility"]["expected_studies"] = None
-            report["feasibility"]["risk_alert"] = _tr(
-                "⚠️ 原始研究探针 0 命中，但文献库已有 %d 篇同类 SR/MA —— "
-                "两者矛盾，按「探针未命中」处理（多为检索词/语言与库不匹配），"
-                "不据此判定为空白方向；原始研究数建议人工核查。" % _sr_total,
-                "⚠️ The primary-study probe returned 0 hits, but the literature already contains %d similar SR/MA — "
-                "the two conflict, so this is treated as a probe miss (usually a query/language mismatch) "
-                "rather than a blank direction; verify the primary-study count manually." % _sr_total)
-        elif primary_total == 0:
-            report["scope_warning"] = (report["scope_warning"] or "") + _tr(
-                " 原始研究探针未检索到相关 RCT，属空白/新兴方向。",
-                " No related RCTs were found — a blank/emerging direction.")
-            report["feasibility"]["crowding"] = "empty"
-            report["feasibility"]["risk_alert"] = _tr(
-                "⚠️ 方向空白，可能原始研究极少，预期可纳入研究数量不足（meta 至少 k≥2）。",
-                "⚠️ Blank direction — primary studies may be very scarce, so the expected number of includable studies may be insufficient (a meta-analysis needs at least k≥2).")
-        elif primary_total < 5:
-            report["feasibility"]["crowding"] = "low"
-            report["feasibility"]["expected_studies"] = primary_total
-            report["feasibility"]["risk_alert"] = _tr(
-                f"⚠️ {primary_src}仅 {primary_total} 项，预期可纳入研究较少，meta 分析效能可能不足（已用已发表 RCT 校正注册库偏窄）。",
-                f"⚠️ Only {primary_total} {primary_src} records — few expected includable studies; the meta-analysis may be under-powered (registry narrowness corrected by published RCTs).")
-        elif primary_total >= 200:
-            report["scope_warning"] = (report["scope_warning"] or "") + _tr(
-                f" {primary_src}已检索到 {primary_total} 项相关研究，方向可能已较拥挤，建议明确差异化角度。",
-                f" {primary_total} related studies found — the direction may already be crowded; define a clear differentiation.")
-            report["feasibility"]["crowding"] = "high"
-            report["feasibility"]["expected_studies"] = primary_total
-        else:
-            report["feasibility"]["crowding"] = "moderate"
-            report["feasibility"]["expected_studies"] = primary_total
+    # 2026-11-19 方案 B：拥挤度/风险预警判定（含 0/5/20/200 阈值）已上移云端评分
+    # 节点（scoring_engine._feasibility_panel），随 adapters/coze/ 被发布排除。
+    # 本地不再保留任何阈值——只在 assess() 返回后读取 feasibility_panel 展示。
+    _co_n = _pm_n = None  # 保留变量以兼容下方潜在引用（判定逻辑已云化）
 
     # 2026-09-24：本地确定性选题评分（6 维 + R1-R7 + PRISMA/AMSTAR-2 预检 + real-gap）
     if run_local_assessment:
@@ -420,6 +697,17 @@ def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_a
                 dedup=dedup_probe, registry=registry_probe, prospero=_prospero,
                 rct=rct_probe, topic_en=topic_en, lang=lang,
             )
+            # 2026-11-19 方案 B：拥挤度/风险预警从云端 feasibility_panel 读取（本地无阈值）
+            _panel = (_assess or {}).get("feasibility_panel") or {}
+            if _panel:
+                report["feasibility"].update({
+                    "crowding": _panel.get("crowding", "unknown"),
+                    "expected_studies": _panel.get("expected_studies"),
+                    "risk_alert": _panel.get("risk_alert"),
+                })
+                if _panel.get("scope_warning"):
+                    report["scope_warning"] = (
+                        report.get("scope_warning") or "") + _panel["scope_warning"]
             # 2026-09-24：coze 临床价值判断 + 选题策展（P1 结构就位，默认关；
             # META_TOPIC_COZE=1 且 coze 节点就绪后启用；失败自动降级默认中值）
             _coze = _try_coze_topic_assessment(
@@ -432,20 +720,56 @@ def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_a
             if _coze:
                 _clinical = _coze.get("clinical")
                 _curation = _coze.get("curation")
-            if not _clinical:
-                _clinical = _llm_clinical_fallback(topic, picos, missing, _assess)
-                if _clinical:
-                    report["clinical_cache_hit"] = _clinical.get("cache_hit")
-            if _clinical:
+            # 2026-11-20：云端 topic_scoring 已上移临床 LLM 判断（coze v149，engine=cloud+llm），
+            # assess 返回的 evidence_tags.clinical="llm" 即表示云端已用 LLM 判过分。
+            # 此时**跳过本地 _llm_clinical_fallback**，避免二次覆盖云端结果（双重 LLM 调用
+            # 且本地分会盖掉云端分，导致 v149 白部署）。旧云端仍标 "judgment"，保持原覆盖行为。
+            _cloud_clinical = ((_assess or {}).get("evidence_tags") or {}).get("clinical") == "llm"
+            if not _cloud_clinical:
+                if not _clinical:
+                    _clinical = _llm_clinical_fallback(topic, picos, missing, _assess)
+                    if _clinical:
+                        report["clinical_cache_hit"] = _clinical.get("cache_hit")
+            else:
+                report["clinical_engine"] = "cloud+llm"   # 溯源：临床分来自云端 LLM
+            if _clinical and not _cloud_clinical:
                 _assess = topic_assess.assess(
                     topic=topic, picos=picos, missing=missing,
                     dedup=dedup_probe, registry=registry_probe, prospero=_prospero,
                     clinical_override=_clinical, curation=_curation, lang=lang,
-                    rct=rct_probe,
+                    rct=rct_probe, topic_en=topic_en,
                 )
+            # 2026-11-18：Part Two 重构路径**全部上移云端大模型**（方向校验在云上完成）。
+            # 云端不可用/未启用 → 不注入 → 渲染层整块不渲染 Part Two（不降级本地模板）。
+            # 2026-11-20 修复：outcome 此前恒为 None → prompt 永远写「原题主要结局（未指定）」，
+            # 与 §12 表格「第一个 O 作主要结局」矛盾；picos 此前来自 assess()（不存在该键）
+            # → 恒为空。两者都改为从 A1 已确认的本地 picos 传入。
+            _primary_o = ""
+            _o_raw = str((picos or {}).get("O") or "").strip()
+            if _o_raw:
+                _parts = [x.strip() for x in _literature_probe._split_alternatives(_o_raw) if x.strip()]
+                _primary_o = _parts[0] if _parts else _o_raw
+            _recon = _try_coze_reconstruction(
+                _assess, topic, outcome=_primary_o, lang=lang,
+                dedup_probe=dedup_probe, rct_probe=rct_probe, picos=picos)
+            if _recon:
+                _assess["reconstruction"] = _recon
+                report["reconstruction_engine"] = "llm_cloud"
+                # 2026-11-20：§5 候选方向全景——语义（label/query/disposition）由
+                # Coze 重构节点给；命中数由**真实探针**取，缺口判定统一走云端
+                # judge_gap()（单一真源）。本地只编排，不算分、不自己判缺口。
+                # 云端未部署 v18（无该字段）时整块跳过，不回退、不臆造。
+                try:
+                    _cl = _enrich_candidate_landscape(
+                        _recon.get("candidate_landscape"), topic_en=topic_en,
+                        picos=picos, lang=lang)
+                    if _cl:
+                        _assess["candidate_landscape"] = _cl
+                except Exception as _ce:  # noqa: BLE001 - 探针失败不阻断报告
+                    report["candidate_landscape_error"] = str(_ce)[:200]
             report["topic_analysis"] = _assess
         except Exception as _ae:  # noqa: BLE001
-            report["topic_analysis"] = {"error": f"本地评分失败: {_ae}"}
+            report["topic_analysis"] = {"error": f"评分服务不可用: {_ae}"}
 
     # 供工作台 A1 面板「PICOS 报告」文本框预填（editable_payload.report 的源）
     # —— 对齐 EDITABLE_KEYS["A1.topic_selection"]=["report"]，避免文本框空白。
@@ -460,14 +784,29 @@ def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_a
     for _k in ("I", "C", "O", "S"):
         _rep.append(f"| {_k} | {picos.get(_k) or '（待填）'} |")
     report["report"] = "\n".join(_rep)
-    # 2026-11-03：PICOS 英文对照（结果区面板「中文原文 + 英文」双语显示）。
-    # translate_picos 带磁盘缓存（相同中文 → 相同英文，不重复调 LLM）；已是英文的维度原样返回。
-    # 翻译失败时该维度不出现在 picos_en 里，前端回落中文原文（绝不静默用半翻的串）。
-    try:
-        from topic_translate import translate_picos as _translate_picos
-        report["picos_en"] = _translate_picos(picos)
-    except Exception as _pte:  # noqa: BLE001
-        report["picos_en"] = {}
+    # 2026-11-20：picos_en 已在函数前段提前生成（供 PROSPERO 用英文检索），
+    # 此处不再重复翻译（避免二次 LLM 调用 / 缓存覆盖）。
+    # 2026-11-19 用户实测：报告 §11 的 PICOS 表四格全空、§5「已有覆盖」无题录。
+    # 根因是 topic_analysis（assess 输出）只有评分侧字段，没有原选题侧字段。
+    # 此处把 PICOS / 英文检索词 / 探针题录并入，供生成器渲染，不参与任何评分。
+    _ta_dict = report.get("topic_analysis")
+    if isinstance(_ta_dict, dict) and not _ta_dict.get("error"):
+        _ta_dict.setdefault("picos", picos)
+        if report.get("picos_en"):
+            _ta_dict.setdefault("picos_en", report["picos_en"])
+        _layers = (dedup_probe or {}).get("layers") if isinstance(dedup_probe, dict) else None
+        if isinstance(_layers, dict):
+            _ta_dict.setdefault("dedup_layers", {
+                _k: {"hit_count": (_v or {}).get("hit_count"),
+                     "works": (_v or {}).get("works") or []}
+                for _k, _v in _layers.items() if isinstance(_v, dict)})
+    # 2026-11-20 审计修复：把真实探针结果显式挂到 report 顶层，供渲染层回显
+    # 实际生效的检索式（query）而不是模板文案——此前 rct_probe / dedup_layers
+    # 只散落在 topic_analysis 内，报告 §5/§11 拿不到真实 query。
+    report["rct_probe"] = rct_probe
+    if "dedup_layers" not in report:
+        _layers = (dedup_probe or {}).get("layers") if isinstance(dedup_probe, dict) else None
+        report["dedup_layers"] = dict(_layers) if isinstance(_layers, dict) else {}
     nha = {
         "type": "confirm",
         "prompt": f"选题闸门（本地启发式）{'+ ct-registry 查重' if registry_probe else ''}：{topic}。"
@@ -3525,24 +3864,14 @@ def run_block_a(topic, max_results=50, year_from=None, debug=False,
                 a4_only = True
 
     if not a4_only and start_stage != "A2":
-        # A1 — 本地启发式选题 + 真实 ct-registry 查重探针（不阻塞，失败优雅降级）
+        # A1 — 本地启发式选题（2026-11-19 P0 修复 C2：移除 CT.gov 注册库探针）
         # 文献准备从 A2 起步（2026-10-21 用户裁定）：A1 选题闸门仅在「选题评估」内运行，
-        # 「文献准备」直接进 A2 检索，跳过 A1 选题启发式与 ct-registry 查重探针。
-        # 回退复用：同一会话内 topic 未变 → 上一轮探针仍是有效的「拥挤度快照」，
-        # 直接复用跳过联网（该探针 timeout 180s，是回退进 A 块的一大块纯等待）。
-        _probe_reuse = (((_reuse_src or {}).get("a1") or {}).get("stage_result") or {}).get(
-            "registry_probe")
-        if _probe_reuse:
-            reg_probe = _probe_reuse
-            if on_line:
-                on_line("[A1] 复用上次 ct-registry 查重探针（跳过联网）")
-        else:
-            try:
-                reg_probe = a1_registry_check(topic, max_results=min(max_results, 20))
-            except Exception as e:  # noqa: BLE001
-                reg_probe = {"status": "error", "total": None, "returned": None,
-                             "sample": [], "note": f"registry 探针异常: {type(e).__name__}: {e}"}
-        rep1, nha1 = a1_topic_selection(topic, registry_probe=reg_probe, topic_en=topic_en)
+        # 「文献准备」直接进 A2 检索，跳过 A1 选题启发式与注册库探针。
+        # 2026-11-19：ClinicalTrials.gov 注册试验数已从选题链路彻底移除（注册≠发表，
+        # 与「可纳入 Meta 的原始研究」不是一回事，references/topic-selection.md:115-116）。
+        # 旧版此处跑 a1_registry_check（timeout 180s）后结果被 a1_topic_selection:384
+        # 强制置 None 丢弃 —— 纯白跑 + 拖慢回退；现直接不跑，registry_probe 保持 None。
+        rep1, nha1 = a1_topic_selection(topic, registry_probe=None, topic_en=topic_en)
         # A1 页面「纳入综述」开关初值 = 本次 A 块配置（A1 revision 可随后覆盖）
         rep1["include_reviews"] = bool(include_reviews)
         # A1 页面「检索数据源」初值 = 本次 A 块配置（A1 revision 可随后增减）。

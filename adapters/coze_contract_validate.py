@@ -46,6 +46,11 @@ VALID_TASKS = frozenset({
     "grade",
     # P1 架构：选题评估（不经 R 引擎，data 为上下文信封而非 rows；见 §13）
     "topic_assessment",
+    # 2026-11-18：Part Two 重构路径（LLM 节点，data 为评分/缺口上下文信封，非 R 任务）
+    "topic_reconstruction",
+    # 2026-11-19 方案 B：云端确定性评分（非 LLM、非 R 任务；data 为探针原始计数信封，
+    # 判定规则在云端 scoring_engine，本地包不含阈值——IP 保护）
+    "topic_scoring",
     # 2026-11-12：批量任务（一次 Rscript 内跑多个子分析，见 run_task.R::.run_batch）
     "batch",
 })
@@ -583,6 +588,28 @@ def _check_topic_assessment(env: dict, issues: list) -> None:
                             "deterministic_scores 应为对象 {method,data,novelty}。", ""))
 
 
+def _check_topic_reconstruction(env: dict, issues: list) -> None:
+    """topic_reconstruction 轻量结构校验（LLM 节点，data 为评分/缺口上下文信封）。
+
+    非 R 任务，跳过 rows 校验；只确保方向/最弱维度等关键字段类型正确。
+    缺失给 warning 不阻断——coze 端 prompt 有兜底，且失败时 reconstruction=None
+    会让本地整块不渲染 Part Two（用户裁定）。
+    """
+    data = env.get("data")
+    if not isinstance(data, dict):
+        issues.append(Issue("W20_RECON_DATA", "warning",
+                            "topic_reconstruction 的 data 应为对象（含 scores/"
+                            "weakest_dimension/direction 等）。",
+                            "把评分上下文放进 data 对象。"))
+        return
+    if data.get("scores") is not None and not isinstance(data.get("scores"), dict):
+        issues.append(Issue("W21_RECON_SCORES", "warning",
+                            "scores 应为对象 {维度: 0-5}。", ""))
+    if data.get("direction") not in (None, "add", "subtract", "other"):
+        issues.append(Issue("W22_RECON_DIRECTION", "warning",
+                            "direction 应为 add / subtract / other。", ""))
+
+
 def _check_contract(env: dict, issues: list) -> None:
     task = env.get("task")
     if not task or not isinstance(task, str):
@@ -601,6 +628,20 @@ def _check_contract(env: dict, issues: list) -> None:
     # 非 rows 数组，跳过 R 任务的 data.rows / 单研究 / 完备性校验，仅做轻量结构校验。
     if task == "topic_assessment":
         _check_topic_assessment(env, issues)
+        return
+    if task == "topic_reconstruction":
+        _check_topic_reconstruction(env, issues)
+        return
+    if task == "topic_scoring":
+        # 方案 B：data 为探针原始计数信封（dedup/rct/...），非 R 的 rows 数组。
+        # 轻量校验：必须是对象且含 topic，避免无主题请求打到云端。
+        _d = env.get("data")
+        if not isinstance(_d, dict):
+            issues.append(Issue("E30_SCORING_DATA", "fatal",
+                                "topic_scoring 的 data 应为对象（含 topic/dedup/rct）。", ""))
+        elif not isinstance(_d.get("topic"), str) or not str(_d.get("topic") or "").strip():
+            issues.append(Issue("E31_SCORING_TOPIC", "fatal",
+                                "topic_scoring 缺 topic（选题文本）。", ""))
         return
     if task == "batch":
         _check_batch(env, issues)

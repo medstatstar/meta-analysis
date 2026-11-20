@@ -1,4 +1,4 @@
-# AGENTS.md — meta-analysis v2.33.0 (R-based Meta-Analysis Skill)
+# AGENTS.md — meta-analysis v2.34.0 (R-based Meta-Analysis Skill)
 
 > This skill is a published skill (A-tier equivalent). Its AGENTS.md is **English-only** (SKILL.md body + references + AGENTS.md are English-only for published skills). Compute is delegated to a coze workflow (coze-only); no local R engine is shipped or advertised.
 
@@ -122,7 +122,6 @@ SVG editing guide → `references/svg_editing.md`.
 meta-analysis/
 ├── SKILL.md                       # Frontmatter + English body (published skill)
 ├── AGENTS.md                      # This file (self-improvement + agent rules, English)
-├── CHANGELOG.md                   # Version / fix log
 ├── README.md                      # English (top switch to README_zh-CN.md)
 ├── README_zh-CN.md                # Chinese (top switch to README.md)
 ├── LICENSE                        # MIT
@@ -239,4 +238,4 @@ meta-analysis uses the ctqa framework's W0 + P3 two-layer automated tests as the
 
 ## Changelog Sync / 变更日志同步
 
-All version bumps and fixes must be recorded in `CHANGELOG.md`. Security-related fixes are mandatory entries.
+Version history is kept in the in-package `CHANGELOG.md` **and** the published release notes (SkillHub / ClawHub / GitHub). The in-package file was restored on 2026-11-20 to satisfy ct-base F11/F13 hard gates; the earlier "3 MB unpacked limit" note was a working-tree-only rationale with no traceable gate or spec in this repo, and is therefore superseded. All version bumps must still bump `SKILL.md::version`; security-related fixes are mandatory release-note entries.

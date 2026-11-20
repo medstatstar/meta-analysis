@@ -8,6 +8,23 @@
 
 ## 登记册
 
+### 2026-11-05 · clinical 技能及其附属技能对 ct-protocol 的参考价值评估（内部参考·跨技能吸收）
+- **来源**：`clinical/SKILL.md` 全文（102 行，知识参考型，无脚本/评分/模板）+ 三场真实评阅会话实证（TGRX-678 向 CDE 咨询问题回答、AP4/AP9 批注版文档、Asciminib 样本量复核）+ 附属技能调用链（`word-reader`/`pdf`/`ct-samplesize`/`docx`/`skill-creator`/`docx-comment-annotation`）。全链可溯源。
+- **主题**：识别 ct-protocol 三个 🔴 缺口——① **疾病领域专属知识**（肿瘤/CML 疗效指标 CHR/MaHR/CCyR/MMR/CMR、数据处理规则、剂量调整与毒性谱）；② **批注版 Word 输出**（U7 仅出 MD/JSON，无 docx 能力；用户明确要求「带批注的修订版文件」）；③ **立论依据/逻辑链评阅维度**（`risk_rubric` D1–D8 无对应维度；TGRX-678 实证「稳态游离谷浓度 37.77 < IC90 92.07 逻辑自相矛盾」式跨数据点校验）。另识别**评阅输出模式差异**：clinical 会话按 P0/P1/P2 + 核心风险 + CDE 监管视角组织，ct-protocol 按 D1–D8 + 🔴🟠⚪ 组织——同一批 findings 的两种视图。
+- **最相关技能**：ct-protocol（高，评估主目标）/ ct-base（高，规范层评阅输出标准）/ ct-advisor（中，评阅路由）/ ct-samplesize（低，已覆盖）
+- **结论**（高·精读+会话实证）：**有明确参考价值，但价值集中在三个缺口；clinical 不应被合并，应作为「领域知识素材」与「输出形态参考」被吸收。** ct-protocol 已有的 U1–U12 工作流、D1–D8 评分（评估时点口径，本条落地后已扩为 D1–D9）、`diff_risk.py`/`propagate_change.py`/`section_applicability.py`、参考采集层、文献永久库是 clinical 完全不具备的核心资产，不应被替代。红线校验 5 项全过（出站脱敏 / AI 生成标识 / 发布检查 / 反幻觉 / B 档不出域）。
+- **落地改进（本次已执行，2026-11-05）**：
+  - **方案 A（规范层）**：新增 `ct-protocol/references/review_output_standard.md`（评阅类输出统一标准：P0/P1/P2 口径 + 风险导向 + 可溯源最小字段 + AI 生成标识 + 维度/优先级双视图 + 输出形态）；`SKILL.md` Features 增 C8/C9/C10、Outputs 改优先级视图并新增批注版 Word 条目；`units.md` U2/U3/U4/U5/U7 同步
+  - **B1**：`ct-protocol/references/disease_area/oncar-cml.md`（首个领域知识插件，7 节含疗效指标/数据处理规则/剂量调整/统计方法/评阅检查清单映射 D1–D9，标注来源与「置信度中须官方核实」）
+  - **B2**：`risk_rubric.md` 新增 **D9 立论依据与逻辑一致性**（权重重平衡 D1–D9 合计仍 100）+ `score_risk.py` DIM_MARKERS + `finding_schema.py` DEFAULT_DIM_WEIGHTS/LABELS/KEYWORD_RISK_CATEGORY 三处同步
+  - **B3**：`ct-protocol/scripts/annotate_docx.py`（纯标准库 zipfile+OOXML 批注注入；`<w:commentRangeStart/End>` 作 `<w:p>` 直接子元素；批注携带 `[P0 D5] 问题 建议 (finding_id)`；已实测注入 2 条、跳过 1 条、XML 有效）
+  - **B4**：`references/steps/02_review_gap.md`（输入类型自动识别 full_protocol/section/regulatory_response + 立论审查维度表 + priority 输出）、`references/steps/03_review_persona.md`（新增 Rationale Reviewer 第 4 persona）
+  - **B5**：`ct-protocol/references/statistical_method_checklist.md`（分析人群/主要分析方法/样本量依据/敏感性/多重性/E9(R1) 联动 + U5 十项清单 + D 维度映射）
+  - **B6**：`ct-protocol/references/report_template.local.md` 评阅类报告专属章节 §9（9.1 优先级视图 / 9.2 监管风险说明 / 9.3 维度视图；2026-11-13 从 `report_template.md` 抽离为 sidecar，主文件回归 ct-base 通用真源）
+  - **B7**：ct-advisor 方案评阅路由——`ct-advisor` v1.3.39 落地：`route_tool.py` 弱触发词 + `_TOOL_DESC` + 咨询护栏例外，方案评阅意图在答案末尾软建议 `ct-protocol`（仅建议不自动调用；自测 37/37、13/13 全绿）
+  - **验证（已完成）**：py_compile 全过；`tests/test_iit_mode.py` 13/13（含 `test_weights_sum_100`）、`tests/test_reflib.py` 通过；D9 端到端（无立论扣 10 / 有立论不扣）+ `diff_risk.py` 跨版本报告含 D9 无回归；`annotate_docx.py` 注入 2 跳过 1；`route_tool.py --self-test` 37/37 + 13/13 + 6/6
+- **不照搬**：clinical 的「知识参考」形态（无脚本/无评分/无模板，不直接合并，插件化引用）；肿瘤知识作为通用内容（仅一个领域，须放 `disease_area/` 按需加载）；ct-advisor 的 Coze 云端评阅模式（用户已反馈「输出笼统」，方案评阅走 ct-protocol 结构化框架）；clinical 会话中的「介绍技能」用法（查询非评阅，不构成参考）
+
 ### 2026-10-19 · PharmaSUG 2026 AI-201 独立 QC 框架 + GxP-Agent 验收实证 + MIRROR / VALIDATE / LLM 靶向 QA / RAG 合规检索 / ClinAgent（情报周报第 4 轮）
 - **来源**：微信公众号「林少楠 GCP」《那些探索AI临床试验的人们》（2026-10-08，搜狗深读）+「AI药研新社」《AI正在重做药企的工作：从找资料，到交付结果》（2026-10-15，搜狗验证码降级 WebSearch 取全文）+ PharmaSUG 2026 官方 proceedings PDF（AI-201 官方原文）+ 论文通道 4 query 120 条去重 + OA 深读（medRxiv / arXiv / BMJ Open / npj Breast Cancer(nature 页被 Cloudflare 拦，WebSearch 降级补全)）。全链可溯源。
 - **主题**（最核心为前两组）：① **PharmaSUG 2026 AI-201**（Yan & Zhang, Merck）——用**操作隔离的双 AI 实例**从规格独立生成 QC 程序：QC Trace Tree（生成前可审计推理树）+ Decision Router（按复杂度路由）+ 领域 Agent Skills + 自动 Code Review 引擎；CDISC CDISCPilot01（254 受试者/5 ADaM 域）**变量级匹配率 97.1%–100%、138 节点/51,294 记录、13 项断言全过；ADSL 因复杂度路由至加强审核；自动审查 7 类 SOP 207 项发现含 1 高危数据泄漏；残余不一致全溯源到规格歧义**。QC 编程占总编程量 30–50%。② **GxP-Agent**（arXiv:2608.16890）——ADSL 生成 DAG 拆 15 节点；Sonnet×3+Opus×1 运行 **100% 结构匹配但列级值匹配率平均仅 73.7%**。③ CAVE-Onc（PLOS ONE）——20 类已知注入矛盾全检出，规则冻结后新增 5 类仅检出 3 类。④ MIRROR（npj Breast Cancer, DOI `10.1038/s41523-026-01060-6`）——AI 从 EHR 抽取 vs 人工 eCRF（113 例/11 试验），每变量回链原文引用，多数变量 ≥80% 有效，非结构化是短板。⑤ VALIDATE（BMJ Open, DOI `10.1136/bmjopen-2026-120511`）——锁定模型影子模式 + 四阈值 go/no-go（SUS≥68/失败率≤10%/时钟窗≤25min/AUROC≥0.75）。⑥ LLM 靶向 QA（medRxiv, DOI `10.64898/2026.09.22.26363595`）——用分歧度排序替代随机抽 <10%（ER 1.67%/Ki-67 9.18%/PSA 17.28%），记录 model/prompt/pipeline 版本。⑦ Waikar et al. RAG 合规检索（CPT:PSP, DOI `10.1002/psp4.70201`）——**漏掉方案主要终点、带入不适用要求**。⑧ ClinAgent（Biol Methods Protoc, DOI `10.1093/biomethods/bpag032`，超窗口溯源所得）——确定性层零假阳性 vs 规格生成 72.1%（复杂域 <55%）。
@@ -101,6 +118,6 @@
 
 ## 统计
 
-- 已评估：6 项（4 篇论文 + 1 个验证引擎逆向分析 + 1 个竞赛开源投稿源码深挖；全部高置信，其中 2 篇已精读原文 PDF、1 个已 clone 读源码）
-- 已落地改进：ct-base §5+§6.9 红线；ct-tlf v0.4.0 模块 H + v0.5.0 源完整性闸门；ct-adam AI 生成 ADaM 草稿；ct-base P0 黑名单扫描 + P1 Prompt Tips + 定点修复纪律；**ct-base §17.3 CT 可扩展性二分 + ct-sdtm ct_codelists.json extensibility 块 + term_check.py 严重级分流 + core_rules_cache.json 新增 publisher_id/scope/算子化 check_type（2026-10-14，源自 P21 引擎逆向）**；**ct-base §22 AI 生成资产治理全规范（2026-10-18，源自 CDISC 2026 AI 挑战开源投稿源码深挖）+ 可复用资产 audit_event.schema.json / artifact_version_pin.schema.json + 七叶子技能 §22 适配段落 + 参考文献 cdisc2026_ai_challenge.md 入 publish_inject 白名单**
+- 已评估：7 项（4 篇论文 + 1 个验证引擎逆向分析 + 1 个竞赛开源投稿源码深挖 + 1 次跨技能参考价值评估；全部高置信，其中 2 篇已精读原文 PDF、1 个已 clone 读源码、1 次已精读技能全文+会话实证）
+- 已落地改进：ct-base §5+§6.9 红线；ct-tlf v0.4.0 模块 H + v0.5.0 源完整性闸门；ct-adam AI 生成 ADaM 草稿；ct-base P0 黑名单扫描 + P1 Prompt Tips + 定点修复纪律；**ct-base §17.3 CT 可扩展性二分 + ct-sdtm ct_codelists.json extensibility 块 + term_check.py 严重级分流 + core_rules_cache.json 新增 publisher_id/scope/算子化 check_type（2026-10-14，源自 P21 引擎逆向）**；**ct-base §22 AI 生成资产治理全规范（2026-10-18，源自 CDISC 2026 AI 挑战开源投稿源码深挖）+ 可复用资产 audit_event.schema.json / artifact_version_pin.schema.json + 七叶子技能 §22 适配段落 + 参考文献 cdisc2026_ai_challenge.md 入 publish_inject 白名单**；**ct-protocol 评阅能力补缺 A+B1–B7（2026-11-05，源自 clinical 技能及附属技能参考价值评估）**：新增 `review_output_standard.md` 评阅输出标准 + `disease_area/oncar-cml.md` 领域插件 + D9 立论维度（risk_rubric/score_risk/finding_schema 三处同步）+ `scripts/annotate_docx.py` 批注版输出 + `statistical_method_checklist.md` + report_template §9 优先级视图 + steps 02/03 非完整方案评阅；**B7** ct-advisor v1.3.39 方案评阅软路由（仅建议不自动调用）
 - 误判撤回：1 次（AI201 延伸阅读标题误当论文内容，10-05 已撤回）

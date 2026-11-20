@@ -14,7 +14,7 @@ Design constraints:
   * Takes explicit inputs (never reaches into global state) so the Markdown
     renderer (generate_topic_report.py) and the HTML renderer stay in lock-step.
   * Derives every item from the real run payload (gap / dedup / compliance /
-    evidence_tags / cross_checks / registry) — no fabricated counts.
+    evidence_tags / cross_checks) — no fabricated counts.
 
 Data contract (topic_assess.py output → generate_topic_report.py input):
   - gap          {verdict, label, probe_used, narrow, broad, ratio_narrow_over_broad, summary}
@@ -24,10 +24,24 @@ Data contract (topic_assess.py output → generate_topic_report.py input):
   - evidence_tags {clinical, feasibility, data, novelty, heterogeneity, reproducibility}
   - cross_checks [{rule, triggered, note}]
   - scores       {clinical, feasibility, data, novelty, heterogeneity, reproducibility, total, total_max}
-  - registry     {total, ...} (ClinicalTrials.gov probe result)
   - meta         {topic, year_from, year_to, safety, ...}
 """
 SKILL_VERSION = "2.25.0"
+
+
+def _pub_error(err):
+    """面向用户的错误串：剥掉内部平台/端点名（ct-base §6），保留失败语义。
+
+    本模块是纯渲染层（不 import adapters），故自带一份等价脱敏逻辑。
+    """
+    import re as _re
+    s = str(err or "").strip()
+    if not s:
+        return ""
+    s = _re.sub(r"(?i)\bcoze\b", "", s)
+    s = s.replace("扣子", "")
+    s = _re.sub(r"\s+", " ", s).strip(" ：:;；")
+    return s or "上游服务故障"
 
 
 def _lang(lang):
@@ -46,7 +60,7 @@ def build_uncovered(d, lang="auto"):
     """§15 — explicit 「未覆盖项」 (uncovered items).
 
     Meta-analysis 的选题评估不是多源检索，而是真实探针驱动（Cochrane/PubMed/
-    ClinicalTrials.gov/PROSPERO）。未覆盖项由以下维度推导：
+    PROSPERO）。未覆盖项由以下维度推导：
       - gap 探针不可用（probe_used=False）
       - compliance 未完成的 PRISMA/AMSTAR-2 条目
       - evidence_tags 标记为 unverified / judgment 的维度
@@ -66,11 +80,10 @@ def build_uncovered(d, lang="auto"):
             "compliance_risk": "合规风险：%s（%s）— 须在方案阶段前解决",
             "evidence_unverified": "「%s」维度未由真实探针验证（evidence_tag=%s），评分不可靠",
             "evidence_judgment": "「%s」维度为判断项（默认中值），建议人工/LLM 确认",
-            "prospero_fail": "PROSPERO 自动检索不可用 — 已回退至手动核查链接，注册库未确认",
-            "prospero_unavailable": "PROSPERO 自动检索不可用（%s）— 手动核查未完成",
+            "prospero_fail": "PROSPERO 自动检索不可用 — 已回退至手动核查链接，方案注册未确认",
+            "prospero_unavailable": "PROSPERO 自动检索不可用 — 手动核查未完成",
             "non_english": "非英文库（中文/日文等）未覆盖 — 如需中文覆盖须手动补库",
-            "registry_uncovered": "ClinicalTrials.gov 注册库未检索 — 预期研究数 k 未经注册库核实，仅有文献代理",
-            "cochrane_zero": "Cochrane 命中 0 — 原始研究可能不足，需警惕 k<2",
+            "cochrane_zero": "已检索但 0 命中（结果为空的来源；覆盖以 PubMed/Europe PMC 为准）",
             "pubmed_zero": "PubMed SR/MA 命中 0 — 方向可能空白，需确认原始研究数",
         },
         "en": {
@@ -80,10 +93,9 @@ def build_uncovered(d, lang="auto"):
             "evidence_unverified": "'%s' dimension NOT verified by real probe (evidence_tag=%s), score unreliable",
             "evidence_judgment": "'%s' dimension is a judgment item (default mid), suggest human/LLM confirmation",
             "prospero_fail": "PROSPERO auto-probe unavailable — fell back to manual check link, registry not confirmed",
-            "prospero_unavailable": "PROSPERO auto-probe unavailable (%s) — manual check incomplete",
+            "prospero_unavailable": "PROSPERO auto-probe unavailable — manual check incomplete",
             "non_english": "Non-English databases (Chinese/Japanese/etc.) NOT covered — manual supplementation required if Chinese coverage needed",
-            "registry_uncovered": "ClinicalTrials.gov registry NOT searched — expected study count k not verified against the registry (literature proxy only)",
-            "cochrane_zero": "Cochrane hits = 0 — primary studies may be insufficient, watch for k<2",
+            "cochrane_zero": "Searched but 0 hits (empty-result source; coverage relies on PubMed/Europe PMC)",
             "pubmed_zero": "PubMed SR/MA hits = 0 — direction may be blank, confirm primary study count",
         },
     }[L]
@@ -95,9 +107,10 @@ def build_uncovered(d, lang="auto"):
     evidence_tags = d.get("evidence_tags") or {}
 
     # 1) Gap probe status
-    if gap.get("probe_used") is False:
-        items.append({"item": "真实缺口 / Real-gap", "reason": T["gap_unverified"]})
-    elif gap.get("verdict") == "unverified":
+    # 2026-11-20 审计：原先用 `is False`，gap 缺失/旧输入没有 probe_used 键时
+    # 静默当作「已验证」→ 漏报未覆盖项。改为「不是明确 True 就报告未验证」。
+    if (not gap or gap.get("probe_used") is not True
+            or gap.get("verdict") == "unverified"):
         items.append({"item": "真实缺口 / Real-gap", "reason": T["gap_unverified"]})
 
     # 2) Compliance gaps
@@ -106,9 +119,24 @@ def build_uncovered(d, lang="auto"):
     gap_items = [p for p in prisma if p.get("status") == "gap"]
     gap_items += [a for a in amstar if a.get("status") in ("gap", "pending")]
     if gap_items:
+        # 2026-11-19 用户实测：「PRISMA #9 项待补」看不懂第九项是什么。
+        # 未覆盖项里必须给出条目名，用户才知道要补什么。
+        _prisma_names = {
+            "5": "纳入排除标准", "9": "资料收集过程", "10": "数据条目",
+            "11": "研究偏倚风险评估", "12": "效应量指标", "13": "合并方法",
+            "16": "偏倚风险结果", "18": "合并结果",
+        }
+        _amstar_names = {
+            "protocol": "方案预注册", "search": "检索充分性",
+            "risk_of_bias": "偏倚风险评估", "meta_method": "合并方法恰当",
+            "publication_bias": "发表偏倚评估", "conflict": "利益冲突",
+        }
         item_names = "; ".join(
-            ("PRISMA #%s" % p.get("item", "?")) if "item" in p
-            else ("AMSTAR-2 %s" % p.get("domain", "?"))
+            ("PRISMA #%s %s" % (p.get("item", "?"),
+                                _prisma_names.get(str(p.get("item", "")), ""))).strip()
+            if "item" in p
+            else ("AMSTAR-2 %s" % _amstar_names.get(str(p.get("domain", "")),
+                                                     p.get("domain", "?")))
             for p in gap_items
         )
         items.append({"item": "合规预检 / Compliance pre-check",
@@ -132,18 +160,14 @@ def build_uncovered(d, lang="auto"):
 
     # 4) PROSPERO
     if prospero.get("status") == "unavailable":
-        err = prospero.get("error") or "upstream failure"
-        items.append({"item": "PROSPERO / PROSPERO", "reason": T["prospero_unavailable"] % err})
+        # 2026-11-18 用户反馈：只说「自动检索不可用」即可，不拼接 error 标记
+        # （旧版会把 synthetic-off 这类内部标记写进用户可见的治理块）。
+        items.append({"item": "PROSPERO / PROSPERO", "reason": T["prospero_unavailable"]})
     elif prospero.get("manual_url") and not prospero.get("hit_count"):
         items.append({"item": "PROSPERO / PROSPERO", "reason": T["prospero_fail"]})
 
-    # 5) ClinicalTrials.gov registry not probed
-    registry = d.get("registry") or {}
-    _reg_total = registry.get("total") if isinstance(registry, dict) else None
-    if not isinstance(_reg_total, int):
-        items.append({"item": "注册库 / Registry", "reason": T["registry_uncovered"]})
-
-    # 6) Non-English
+    # 5) 2026-11-18：CT.gov 注册试验已从选题链路移除（用户裁定：与 Meta 选题无关），
+    #    不再作为「未覆盖项」检查。下面是 PROSPERO 之后的第 6 项。
     items.append({"item": "语种 / Language", "reason": T["non_english"]})
 
     # 7) Zero hits warnings

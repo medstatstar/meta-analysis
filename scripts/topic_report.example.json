@@ -45,7 +45,7 @@
     {"rule": "R4", "triggered": false, "note": "I2>50% trigger pre-set, subgroup plan exists"},
     {"rule": "R5", "triggered": false, "note": "OS/PFS→HR, ORR→RR aligned"},
     {"rule": "R6", "triggered": false, "note": "PROSPERO in next actions"},
-    {"rule": "R7", "triggered": false, "note": "候选方向按 ratio 升序（0.1 → 0.8），饱和方向未列为首选"}
+    {"rule": "R7", "triggered": false, "note": "候选方向按同类 SR/MA 严格口径数（judge_gap 统一判定）从缺口到饱和排序，饱和方向未列为首选；窄/宽比仅作展示附注、不参与判定"}
   ],
   "dedup": {
     "prospero": "2 registered reviews found (CRD4202xxxxxx, CRD4202yyyyyy): same PICO — exact-dup risk for the OS endpoint",

@@ -1,87 +1,35 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-prospero_probe.py — PROSPERO 国际系统评价前瞻性注册库 自动检索探针。
+prospero_probe.py — PROSPERO 注册库选题查重探针（**Coze 唯一执行路径 · 薄客户端**）。
 
-零依赖（仅标准库 urllib），用于本地选题评估时自动核查「是否已有同类
-已注册/已发表系统评价方案」，作为去重与新颖性判断的第三类真实证据
-（另两类为 Europe PMC 的 Cochrane/PubMed SR-MA 命中、ClinicalTrials.gov 注册试验数）。
+架构（2026-11-18 终态，用户明确要求：不允许 Coze 与本地回退两套重复建设）：
+  · **执行层** = ct-registry Coze 工作流的 ``prospero`` 节点（HTTP POST / 鉴权头 /
+    重试 / 错误信封识别 / 字段映射 / hitCount 提取）。本文件**不做**任何直接 HTTP。
+  · **本文件只做** = 检索式构造（``_clean_words`` / ``_strict_term``：全部核心词显式 AND）+ 调用 ``ctsearch_client.coze_run`` +
+    判读（fail-closed、0 命中如实报告、manual_url 手动核查链接）。
 
-## 执行层归一（P2，2026-11-03）
+为什么只剩一条路径：
+  旧实现有「归一 ct-literature fetch → 本地 HTTP → SPA 兜底」多级回退。线上静态站点
+  没有本地技能树，归一拿到服务端预装的**旧版** fetch（不认 raw_query）→ TypeError
+  被报成「暂不可用（上游接口异常）」。Coze 节点与本地执行器是同一语义、实测命中数
+  完全一致（985/985、2806/2806），故彻底删除本地执行层，只留 Coze 一条路。
 
-检索**执行**层（HTTP / 重试 / 解析 / hitCount）复用 ct-literature 的
-`fetch_prospero`（公开检索路径 POST + 自造 token 头，由本模块反向移植过去并实测：
-PD-1 主题 1479 条）。本模块只保留**检索式构造**（`_candidate_terms` /
-`_clean_words` / PICOS 前置 / 中文翻译）与**判读**（探活 / 错误信封 / SPA 兜底 /
-降级口径）。ct-literature 不可用时回落本模块 `_search`（末位兜底，§20.19.7
-红线 2：不取消本地引擎）。新增返回字段 `engine`（`ct-literature` | `local`）
-供诊断归一是否生效。
+检索语义（实测，PROSPERO 公开 API）：
+  · 空格分隔 = 短语精确匹配，长主题原样丢进去必 0 命中 → 多概念必须显式 ``AND``。
+  · 不支持字段/类型限定（``TITLE:`` 报错、``[Title]`` 当字面词命中 0），
+    无法像 PubMed ``[pt]`` / Cochrane ``[jour]`` 那样结构化严格化 → 统一用全部
+    核心词 AND 的全文命中数（含跨癌种方案，不可与 Cochrane 期刊数直接比较）。
+  · 0 命中就是 0，**不替用户放宽检索式**（用户 2026-11-18 裁定）。
 
-## 接口变更史（2026-10-25 重新实测 + 2026-10-26 故障记录）
-
-2026-10-26 观察：站点首页（GET /prospero/）可访问（~1s，200），但检索 API
-POST /PROSPERO/api/search 响应 ~43s 且返回嵌套错误信封
-`{"note":{"status":"error","errormessage":{"errorcode":20000,
-"errormessage":"connect ETIMEDOUT 86.188.140.222:9200"}}}` —— 即 PROSPERO 自己的
-后端 Elasticsearch 连接超时（服务端基础设施故障），并非本 skill 鉴权 bug 复发。
-探针已：① 识别嵌套错误信封（避免把「后端挂了」误报成「0 命中」）；
-② 失败前探活官网首页，把「服务端故障」与「本机网络/代理限制」区分开并准确文案。
-PROSPERO 恢复后（ES 重连）检索会自行恢复正常，无需再改代码。
-
-2026-10-25 重新实测：
-
-2026-09-24 记录的旧契约：
-    GET https://www.crd.york.ac.uk/prospero/api/PROSPERO/search?q=<topic>
-    → 恒定返回 {"status":"error","errormessage":"Error code: header value undefined"}
-
-2026-10-25 定位到真正原因（不是「服务端故障」，是**接口改版**）：
-  1. PROSPERO 官网已升级为 React SPA（bundle `main.<hash>.js`，env 版本 2.0.40），
-     检索改走 **POST /PROSPERO/api/search**（JSON body），旧的 GET 端点仅剩一个
-     空壳路由，任何参数都返回上面那句错误。
-  2. 所有请求必须带鉴权头（由前端 axios 拦截器统一注入）：
-         prospero-auth-token: base64(<毫秒时间戳>)      ← 公开检索只需这一个
-         prospero-access-token: <登录 token>            ← 仅登录态接口需要
-     缺 `prospero-auth-token` 时，服务端中间件读不到值，就报
-     "Error code: header value undefined" —— 这正是旧版看到的「接口坏了」。
-  3. 新接口参数（从前端 Nd() 反解）：
-         {term, actual, line, page, nperpage, sort, sortorder, filters:[], download}
-     `filters` 必须是**数组**（传 {} 会报 actual.trim is not a function 一类类型错）。
-  4. 检索式语义：空格分隔 = 短语精确匹配（实测 "omega-3 depression" → 0 命中）；
-     多概念必须显式写 `AND`（"omega-3 AND depression" → 236 命中）。
-
-## 实测（2026-10-25）
-    statin                      → 1796
-    depression                  → 46326
-    fish oil                    → 505
-    omega-3 AND depression      → 236
-    depression AND fish oil     → 46
-
-## 返回结构
-    [{"linenumber":1,"term":"fish oil","hits":505,
-      "retvals":{"aggs":{...},"hits":{"total":{"value":505,"relation":"eq"},
-        "hits":[{"_source":{"accessionnumber":"CRD42…","title":"…"}}]}}}]
+返回 dict：status / hit_count / sample / query_used / error / source / engine /
+          manual_url / note。Coze 失败 fail-closed（不伪装 0 命中、不降级本地）。
 """
-import base64
 import json
-import os
 import re
-import sys
-import time
-import urllib.error
 import urllib.parse
-import urllib.request
 
-# 新契约（2026-10-25 起）；旧 GET 端点已废弃，保留常量仅供排查历史问题
-API = "https://www.crd.york.ac.uk/PROSPERO/api/search"
-LEGACY_API = "https://www.crd.york.ac.uk/prospero/api/PROSPERO/search"
-WEB = "https://www.crd.york.ac.uk/prospero/search"
-UA = "Mozilla/5.0 (meta-analysis skill probe)"
-
-# 一次多取的样本池大小：服务端 sort 字段无效（见 _search 文档），
-# 需要本地按注册年份倒序截前 N，池子太小会漏掉最新方案。上限受服务端 50 约束。
-_SAMPLE_POOL = 50
-
-# 检索式构造时丢弃的词：通用方法学词汇会把检索式拉得过宽，反而命中一堆无关综述
+# 检索式构造时丢弃的通用词（方法学术语会把 AND 检索拉得过宽）
 _STOP = {
     "the", "a", "an", "of", "and", "or", "in", "on", "for", "to", "with", "by",
     "vs", "versus", "among", "between", "after", "before",
@@ -90,55 +38,9 @@ _STOP = {
     "randomized", "randomised", "controlled", "rct", "patients", "adults",
 }
 
-
 def manual_url(topic):
     """构造 PROSPERO 高级检索一键深链（手动核查用）。"""
     return "https://www.crd.york.ac.uk/prospero/#searchadvanced?search=" + urllib.parse.quote(topic)
-
-
-def _auth_headers():
-    """鉴权头：base64(毫秒时间戳)。公开检索无需登录，但缺这个头服务端会直接报错。"""
-    ts = str(int(time.time() * 1000))
-    return {
-        "Content-Type": "application/json",
-        "prospero-auth-token": base64.b64encode(ts.encode("utf-8")).decode("ascii"),
-        "User-Agent": UA,
-        "Accept": "application/json",
-    }
-
-
-def _reachable(timeout=8):
-    """快速探活：PROSPERO 官网首页是否可达（与检索 API 无关，只判断网络/代理层）。
-
-    用于故障降级时给出**诚实**结论：
-      · 首页可达但检索接口超时 → 是 PROSPERO 服务端故障（如后端 ES 挂了），不是我们代码回归；
-      · 首页也连不上          → 本机网络 / 代理限制，与 PROSPERO 服务端无关。
-    2026-10-26：此前直接把「接口超时」笼统报成「上游接口异常」，用户误以为是之前修过的
-    鉴权 bug 又复发；加上探活后可明确区分。
-    """
-    try:
-        req = urllib.request.Request(WEB, headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status == 200
-    except Exception:
-        return False
-
-
-def _is_error_envelope(node):
-    """PROSPERO 新版接口在后端异常时返回嵌套错误信封（非顶层），例如：
-        {"note":{"status":"error","errormessage":{"errorcode":20000,
-         "errormessage":"connect ETIMEDOUT 86.188.140.222:9200"}}, "hits":0, ...}
-    必须把这种「后端挂了」与真正的「0 命中」区分开，否则会误报成「无同类综述」。
-    """
-    note = (node or {}).get("note")
-    if not isinstance(note, dict):
-        return None
-    if note.get("status") == "error" or "errormessage" in note:
-        msg = note.get("errormessage")
-        if isinstance(msg, dict):
-            msg = msg.get("errormessage") or msg.get("errorcode") or json.dumps(msg, ensure_ascii=False)
-        return str(msg or "unknown upstream error")
-    return None
 
 
 def _clean_words(text):
@@ -150,240 +52,67 @@ def _clean_words(text):
     return [w for w in words if re.fullmatch(r"[a-z0-9\-]+", w)]
 
 
-def _candidate_terms(topic, picos=None):
-    """把主题拆成若干候选检索式，从精确到宽松（全部显式 AND）。
+def _strict_term(topic):
+    """构造 PROSPERO 严口径检索式 = **全部核心词 AND**（API 直接返回准确命中数）。
 
-    空格分隔在 PROSPERO 里是短语精确匹配，长主题原样丢进去几乎必然 0 命中
-    （实测 "omega-3 DHA supplementation depression" → 0）。故这里：
-      ① 前 4 个实词 AND（最精确）
-      ② 前 2 个实词 AND（放宽）
-    不再继续降到单词 —— 单词（如 omega-3 单独 1881 命中）会把无关综述全拉进来，
-    高估去重命中数比「查不到」更危险。
+    宽口径用前 4 个核心词（如 `pd-1 AND pd-l1 AND inhibitors AND monotherapy` → 985），
+    漏掉末尾疾病词，导致摘要提及即命中、大幅高估。严口径把全部核心词都 AND 起来
+    （`... AND nsclc` → 229），让服务端直接给出同 PICO 的准确数——不再用样本外推。
 
-    2026-11-03（用户要求「改 PICOS 后 PROSPERO 数量也要变」）：PICOS 的 I/C
-    候选**排在最前**（更精准，用户明确干预/对照后优先按它检），中文维度自动
-    翻译（复用 topic_translate，带缓存）；PICOS 候选 0 命中时自动退回主题候选。
+    实测：
+      PD-1 NSCLC     宽 985 → 严 229（5 词）
+      SGLT2 心衰      宽 1518 → 严 1518（4 词，无更多限定词）
+      omega-3 抑郁    宽 55 → 严 55（4 词）
+    核心词越多越严；词已用尽时宽严相同（诚实反映「无从进一步收窄」）。
     """
-    cands = []
-    # ① PICOS I/C 候选（精准，优先）
-    if isinstance(picos, dict):
-        for dim in ("I", "C"):
-            v = str(picos.get(dim) or "").strip()
-            if not v:
-                continue
-            # ⚠️ 判断「含中文」而非「含英文」：像 "PD-1 抑制剂" 这种中英混排
-            # 会被 re.search(r"[A-Za-z]") 误判为英文而跳过翻译，导致中文部分
-            # 被 _clean_words 清掉、只剩 "pd-1"（2026-11-03 实测修复）。
-            try:
-                from topic_translate import translate_to_english, has_cjk
-            except Exception:  # noqa: BLE001 - 翻译模块不可用则原样参与
-                has_cjk = lambda _t: False  # noqa: E731
-            if has_cjk(v):
-                try:
-                    v = (translate_to_english(v) or "").strip()
-                except Exception:  # noqa: BLE001 - 翻译不可用则该维度不参与
-                    v = ""
-            if not v:
-                continue
-            words = _clean_words(v)
-            if len(words) >= 2:
-                cands.append(" AND ".join(words[:4]))
-            elif words:
-                cands.append(words[0])
-    # ② 主题候选（原有逻辑）
     words = _clean_words(topic)
-    if words:
-        if len(words) >= 2:
-            cands.append(" AND ".join(words[:4]))
-            if len(words) > 2:
-                cands.append(" AND ".join(words[:2]))
-        else:
-            cands.append(words[0])
-    seen, out = set(), []
-    for c in cands:
-        if c not in seen:
-            seen.add(c)
-            out.append(c)
-    return out
+    if not words:
+        return None
+    return " AND ".join(words)
 
 
-def _search(term, timeout=20, nperpage=5):
-    """调用新版 POST /search，返回 (hit_count, sample, normalized_term)。
+def _coze_prospero_search(term, timeout=60, max_sample=5):
+    """经 ct-search Coze 端点的 ``prospero`` 节点检索（**唯一执行路径**）。
 
-    **末位兜底执行器**（P2 归一后）：主路径已改为 ct-literature 的
-    `fetch_prospero`，本函数仅在 ct-literature 不可用时（技能未安装 / 发布沙箱
-    未 bundled）被 `_prospero_local_search` 调用——不得删除（§20.19.7 红线 2）。
+    2026-11-18：PROSPERO 收敛到 Coze 唯一路径，取消本地 HTTP / ct-literature
+    按路径加载 / SPA 兜底。理由：
 
-    排序（2026-10-25 实测）：服务端**忽略 `sort` 字段** —— `sort=yearfirstpublished`
-    / `recordid` / `_score` / `id` 返回完全相同的记录顺序，只有 `sortorder`（asc/desc）
-    会改变结果。故这里仍按约定下发 `sort=yearfirstpublished&sortorder=desc`
-    （上游将来支持即自动生效），同时多取一批记录在本地按年份倒序截前 N，
-    保证「顶部 5 条」真的是最新注册的 5 条。
+    - 线上静态站点没有本地 ct-literature 技能，旧「归一→本地 fetch」链路在
+      线上必然拿到服务端预装的旧版 fetch（不认 raw_query）→ 报「上游接口异常」。
+    - ct-registry 的 coze 工作流已有 ``prospero`` 节点（纯执行器，POST 公开检索），
+      与本地执行器同语义；实测两端对同一检索式命中数完全一致
+      （PD-1: coze 985 / local 985；宽检索式 2806/2806）。
+
+    调用契约（prospero_node.py 硬边界）：``keyword`` 必须是 JSON 字符串
+    ``{"raw_query": <已构造好的最终检索式>, "max_results": N}``，节点不改检索式。
+    检索式由 ``_strict_term`` 用显式 AND 构造（PROSPERO 空格=短语精确匹配，
+    裸空格多词必 0 命中）——不得在这里重新拼词。
+
+    返回 ``(hit_count, sample, norm, err)``；err 非 None 表示 fail-closed。
     """
-    want = max(1, int(nperpage))
-    pool = min(max(want, _SAMPLE_POOL), 50)      # 一次多取，供本地排序挑选
-    body = json.dumps({
-        "term": term,
-        "actual": term,
-        "line": 0,
-        "page": 1,
-        "nperpage": pool,
-        "sort": "yearfirstpublished",
-        "sortorder": "desc",
-        "filters": [],          # 必须是数组；传 {} 会触发服务端类型错误
-        "download": False,
-    }).encode("utf-8")
-    req = urllib.request.Request(API, data=body, headers=_auth_headers(), method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        data = r.read().decode("utf-8", "replace")
-
-    j = json.loads(data)
-    node = {}
-    if isinstance(j, list) and j:
-        node = j[0] if isinstance(j[0], dict) else {}
-    elif isinstance(j, dict):
-        node = j
-    # 服务端错误信封：① 顶层 {"status":"error","errormessage":…} / {"errormessage":…}；
-    # ② 新版嵌套在 note 里（后端 ES 超时等）—— 必须把「后端挂了」与「0 命中」区分开。
-    if node.get("status") == "error" or ("errormessage" in node and "hits" not in node):
-        msg = node.get("errormessage")
-        if isinstance(msg, dict):
-            msg = msg.get("errormessage") or msg.get("errorcode") or json.dumps(msg, ensure_ascii=False)
-        raise RuntimeError("PROSPERO API error: %s" % (msg or "unknown"))
-    _env = _is_error_envelope(node)
-    if _env:
-        raise RuntimeError("PROSPERO API error (nested): %s" % _env)
-
-    hits = node.get("hits")
-    if not isinstance(hits, int):
-        total = (((node.get("retvals") or {}).get("hits") or {}).get("total") or {})
-        hits = total.get("value") if isinstance(total, dict) else None
+    try:
+        from ctsearch_client import coze_run
+    except Exception as e:  # noqa: BLE001
+        return None, [], None, RuntimeError("Coze 检索客户端不可用: %s" % e)
+    kw = json.dumps({"raw_query": term, "max_results": max_sample}, ensure_ascii=False)
+    pl = coze_run("prospero", {"keyword": kw, "max_results": max_sample},
+                  timeout=max(60, int(timeout or 60)))
+    if not isinstance(pl, dict):
+        return None, [], None, RuntimeError("PROSPERO Coze 端点无有效响应")
+    st = pl.get("status")
+    if st == "error" or pl.get("error"):
+        return None, [], None, RuntimeError("PROSPERO Coze error: %s"
+                                            % (pl.get("error") or st))
+    cnt = pl.get("hit_count")
     sample = []
-    for h in (((node.get("retvals") or {}).get("hits") or {}).get("hits") or []):
-        src = (h or {}).get("_source") or {}
-        rid = src.get("accessionnumber") or src.get("recordid")
-        # PROSPERO 的 title 带 <p> 等富文本标签，剥掉再给前端（否则会原样显示标签）
-        title = re.sub(r"<[^>]+>", "", str(src.get("title") or "")).strip()
-        # 年份给前端列表用（与 Cochrane/PubMed 顶部文献一致：标题 + 年份）
-        year = src.get("yearfirstpublished")
-        try:
-            year = int(str(year)[:4]) if year else None
-        except (TypeError, ValueError):
-            year = None
+    for w in (pl.get("projects") or []):
+        _w = w if isinstance(w, dict) else {}
+        rid = _w.get("id")
+        title = re.sub(r"<[^>]+>", "", str(_w.get("title") or "")).strip()
         if rid or title:
-            sample.append({"id": rid, "title": title, "year": year})
-    # 本地按注册年份倒序，取最新 want 条（服务端 sort 字段无效，只能这里补）。
-    # 同年内保持服务端原顺序（稳定排序）。
+            sample.append({"id": rid, "title": title, "year": _w.get("year")})
     sample.sort(key=lambda x: (x.get("year") or 0), reverse=True)
-    return hits, sample[:want], (node.get("term") or term)
-
-
-def _prospero_local_search(term, timeout=20, nperpage=5):
-    """末位兜底执行器（P2 归一后）：本模块原 `_search` 逻辑。
-
-    仅在 ct-literature 的 fetch_prospero 不可用（技能未安装 / 发布沙箱未 bundled）
-    时被调用——不得删除（§20.19.7 红线 2：不取消本地引擎）。
-    """
-    try:
-        cnt, sample, norm = _search(term, timeout=timeout, nperpage=nperpage)
-        return cnt, sample, norm, None
-    except Exception as e:  # noqa: BLE001
-        return None, [], None, e
-
-
-# ── ct-literature 执行器归一（P2，2026-11-03）────────────────────────────────
-# PROSPERO 检索的「执行」层（HTTP / 重试 / 解析 / hitCount）复用 ct-literature 的
-# `fetch_prospero`（公开检索路径 POST + 自造 token 头，2026-11-03 由本模块反向移植
-# 过去并实测：PD-1 主题 1479 条）。本模块只保留**检索式构造**（`_candidate_terms` /
-# `_clean_words` / PICOS 前置 / 中文翻译）与**判读**（探活 / 错误信封 / SPA 兜底 /
-# 降级口径）。ct-literature 不可用时回落 `_prospero_local_search`（末位兜底）。
-
-_CT_LIT_PROSPERO = None
-_CT_LIT_PROSPERO_PROBED = False
-
-
-def _ensure_ct_lit_prospero():
-    """加载 ct-literature 的 `fetch_prospero` 执行器。
-
-    与 `literature_probe._ensure_ct_lit` 同构，但只取 prospero 一个模块——避免为了
-    一个模块去改动 P1 已验证的二元组返回契约。解析顺序也同源（同级目录 →
-    coze resolve_skill_dir → 载荷 bundled/）。
-    """
-    global _CT_LIT_PROSPERO, _CT_LIT_PROSPERO_PROBED
-    if _CT_LIT_PROSPERO_PROBED:
-        return _CT_LIT_PROSPERO
-    _CT_LIT_PROSPERO_PROBED = True
-    here = os.path.dirname(os.path.abspath(__file__))
-    cands = [os.path.join(os.path.dirname(here), "ct-literature")]
-    try:
-        import coze_client as _cc
-        cands.append(_cc.resolve_skill_dir("~/.workbuddy/skills/ct-literature"))
-    except Exception:
-        pass
-    try:
-        from literature_probe import _bundled_skill_dir as _bsd
-        from literature_probe import _drop_tmp_syspath as _drop_sp
-        _b = _bsd("ct-literature")
-        if _b:
-            cands.append(_b)
-    except Exception:
-        _drop_sp = None
-    _inserted = []
-    try:
-        for root in cands:
-            if not root or not os.path.isdir(os.path.join(root, "adapters")):
-                continue
-            _root_abs = os.path.abspath(root)
-            if _root_abs not in [os.path.abspath(p) for p in sys.path if p]:
-                sys.path.insert(0, root)
-                _inserted.append(root)
-            try:
-                from adapters import fetch_prospero as _fp
-            except Exception as e:  # noqa: BLE001
-                print("[WARN] ct-literature PROSPERO 执行器加载失败（%s）：%s" % (root, e))
-                continue
-            # 命名空间守护：meta 自己也有 adapters 包，若已被占用会拿到错的模块
-            if not os.path.abspath(getattr(_fp, "__file__", "")).startswith(_root_abs):
-                print("[WARN] ct-literature PROSPERO 执行器命名空间被占用，跳过归一（root=%s）" % root)
-                continue
-            if not hasattr(_fp, "fetch"):
-                continue
-            _CT_LIT_PROSPERO = _fp
-            print("[INFO] PROSPERO 检索执行层已归一到 ct-literature：%s" % _root_abs)
-            break
-    finally:
-        # 临时插入的兄弟技能根必须移除，否则 `workbench` 命名空间包会被污染
-        # （见 literature_probe._drop_tmp_syspath 的说明）
-        if _drop_sp is not None:
-            _drop_sp(_inserted)
-        else:
-            for _p in _inserted:
-                try:
-                    sys.path.remove(_p)
-                except ValueError:
-                    pass
-    return _CT_LIT_PROSPERO
-
-
-def _ct_prospero_search(fp, term, timeout=20, nperpage=5):
-    """经 ct-literature 执行器查 PROSPERO。返回 `(hit_count, sample, norm, err)`。
-
-    `norm` 取执行器返回的服务端规范化检索式（`payload["query"]`）——与本模块
-    末位兜底路径的 `node["term"]` 同源，保证 `query_used` 展示口径一致。
-    """
-    pool = min(max(int(nperpage), _SAMPLE_POOL), 50)
-    try:
-        payload = fp.fetch(None, run=True, max_results=pool, raw_query=term)
-    except Exception as e:  # noqa: BLE001
-        return None, [], None, e
-    if not payload:
-        return None, [], None, RuntimeError("no result")
-    sample = [{"id": w.get("id"), "title": w.get("title"), "year": w.get("year")}
-              for w in (payload.get("works") or [])]
-    # 服务端 sort 字段无效（见 _search 文档），本地按注册年份倒序截前 N
-    sample.sort(key=lambda x: (x.get("year") or 0), reverse=True)
-    return (payload.get("hit_count"), sample[:max(1, int(nperpage))],
-            payload.get("query") or term, None)
+    return cnt, sample[:max(1, int(max_sample))], (pl.get("query") or term), None
 
 
 def probe(topic, timeout=20, max_sample=5, picos=None):
@@ -414,6 +143,7 @@ def probe(topic, timeout=20, max_sample=5, picos=None):
         "query_used": None,
         "engine": None,
         "manual_url": manual_url(topic),
+        "picos_added": [],   # 2026-11-19 P1/C3：I/C 实际追加的英文核心词
         "note": "",
     }
     if not topic or not topic.strip():
@@ -427,73 +157,57 @@ def probe(topic, timeout=20, max_sample=5, picos=None):
                        "可点 manual_url 手动核查。")
         return out
 
-    cands = _candidate_terms(topic, picos=picos)
-    if not cands:
+    # 2026-11-18：**唯一执行路径 = ct-search Coze 端点的 prospero 节点**。
+    # 本地 HTTP / ct-literature 按路径加载 / SPA 兜底全部取消——那些链路在
+    # 线上静态站点会拿到服务端预装的旧版 fetch（raw_query 不兼容），是
+    # 「暂不可用（上游接口异常）」的反复根因。Coze 失败即 fail-closed，
+    # 不伪装成 0 命中，也不偷偷降级到本地（本地与线上口径必须一致）。
+    #
+    # **只用全部核心词 AND 一个口径**（用户 2026-11-18 裁定）：
+    # 宽口径（前4词人为截断）会漏掉疾病词、把摘要提及当命中（985 里大量跨癌种
+    # 无关方案），结果没意义。PROSPERO 公开 API 又不支持字段/类型限定，无法
+    # 做 PubMed [pt] 那种结构化严格化——故统一用全部核心词 AND 的准确数。
+    # 2026-11-18：**0 命中就是 0**，不再替用户逐级放宽候选词兜底（会让人误以为
+    # 命中数代表更宽口径）。唯一的检索式就是上面 _strict_term 构造的全核心词 AND。
+    term = _strict_term(topic)
+    if not term:
         out["error"] = "no english query"
-        out["note"] = ("主题中提取不到英文检索词（PROSPERO 为英文注册库）；"
-                       "请在「英文题名」填写本主题英文表达后重试，或点 manual_url 手动核查。")
+        out["note"] = "构造不出英文检索式，无法检索 PROSPERO。"
         return out
 
-    # 2026-10-26：故障降级前先探活官网首页（~1s）。用于把「PROSPERO 服务端故障」
-    # 与「本机网络/代理限制」区分开，避免笼统报「上游接口异常」让用户误以为旧 bug 复发。
-    _host_up = _reachable()
+    # 2026-11-19 P1 修复 C3（用户裁定：修复实现，让 I/C 参与检索）：
+    # 签名与 docstring 自 2026-11-03 起承诺「改 PICOS 后 PROSPERO 数量随之变化」，
+    # 但函数体从未使用 picos。现把人工确认的 I/C 英文核心词 AND 进检索式。
+    # 中文 I/C 值不可直接送英文库（会恒 0），此处仅追加已是英文的词；调用方
+    # （block_a）传的是已翻译的 picos_en，正常情况下即为英文。
+    _picos_added = []
+    if isinstance(picos, dict):
+        for _k in ("I", "C"):
+            _v = picos.get(_k)
+            if not isinstance(_v, str) or not _v.strip():
+                continue
+            if not re.search(r"[A-Za-z]", _v):
+                continue  # 中文维度跳过（调用方应先翻译）
+            _words = _clean_words(_v)
+            for _w in _words:
+                if _w not in term:  # 去重：主题已含的词不重复 AND
+                    term += " AND " + _w
+                    _picos_added.append(_w)
 
-    _ct = _ensure_ct_lit_prospero()
-    _engine = "ct-literature" if _ct is not None else "local"
-
-    last_err = None
-    zero_seen = False
-    for term in cands:
-        if _ct is not None:
-            cnt, sample, norm, err = _ct_prospero_search(
-                _ct, term, timeout=timeout, nperpage=max_sample)
-        else:
-            cnt, sample, norm, err = _prospero_local_search(
-                term, timeout=timeout, nperpage=max_sample)
-        if err is not None:      # 网络/解析失败不阻断 A1
-            last_err = err
-            continue
-        out["query_used"] = norm
-        if cnt is None:
-            continue
-        if cnt > 0:
-            out.update(status="available", hit_count=cnt, sample=sample,
-                       source="api", error=None, engine=_engine,
-                       note="PROSPERO 实时检索（%s）→ %d 条已注册方案。" % (norm, cnt))
-            return out
-        zero_seen = True   # 精确候选 0 命中，继续放宽
-
-    if zero_seen:
-        out.update(status="available", hit_count=0, sample=[], source="api",
-                   error=None, engine=_engine,
-                   note=("PROSPERO 实时检索 0 条（已试检索式：%s）；"
-                         "若主题较窄，建议用 manual_url 复核。" % " / ".join(cands)))
+    cnt, sample, norm, err = _coze_prospero_search(
+        term, timeout=timeout, max_sample=max_sample)
+    if err is not None:
+        out["error"] = "coze: %s" % err
+        out["note"] = ("PROSPERO 经 Coze 检索端点调用失败（%s）；"
+                       "请稍后重试，或使用 manual_url 手动核查。" % err)
         return out
-
-    # 3) 网站 SPA 兜底（通常拿不到服务端结果，仅作最后尝试）
-    try:
-        req = urllib.request.Request(WEB + "?q=" + urllib.parse.quote(topic),
-                                     headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            html = r.read().decode("utf-8", "replace")
-        ids = re.findall(r"CRD\d{6,}", html)
-        if ids:
-            out.update(status="available", hit_count=len(ids), source="web",
-                       sample=[{"id": i} for i in ids[:max_sample]])
-            return out
-    except Exception:
-        pass
-
-    out["error"] = "api: %s" % (last_err or "no result")
-    if _host_up:
-        # 站点可达但检索接口无响应 —— 是 PROSPERO 服务端故障（如后端 ES 超时），
-        # 非本代码回归；明确告知用户稍后重试或手动核查。
-        out["note"] = ("PROSPERO 站点可访问，但检索接口（后端）暂时无响应，疑似服务端故障或维护中；"
-                       "请稍后重试，或使用 manual_url 手动核查。")
-    else:
-        # 站点都连不上 —— 本机网络 / 代理限制，与 PROSPERO 服务端无关。
-        out["note"] = ("无法连接 PROSPERO（本机网络 / 代理限制，站点不可达）；"
-                       "请检查网络后使用 manual_url 手动核查。")
+    out["query_used"] = norm
+    out["picos_added"] = _picos_added  # 2026-11-19：I/C 实际追加的词，便于核对命中口径
+    out.update(status="available", hit_count=cnt, sample=sample,
+               source="coze", error=None, engine="coze",
+               note=("PROSPERO 实时检索（Coze，全部核心词 AND%s）→ %d 条注册方案%s。"
+                     % (("，含 PICOS I/C" if _picos_added else ""), cnt,
+                        "" if cnt > 0 else "；0 命中即如实报告，未放宽检索式")))
     return out
 
 

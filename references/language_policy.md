@@ -21,6 +21,13 @@
    - **图形特殊规则（凡调用 coze 端一律适用）**：远程引擎返回的 SVG **一律英文**，不随 `locale` 变化——服务器 headless 环境无 CJK 字体，服务器端位图含中文必出豆腐块；R 端图形标签硬编码英文。**若 SVG 出现用户输入的中文（如项目名），本地大模型渲染前必须处理中文字体**：检测 SVG 文本节点中的 CJK 字符，为其 `font-family` 追加 CJK 字体族（如 `"Microsoft YaHei"` / `"PingFang SC"` / `"Noto Sans CJK SC"`），保证客户端中文正常显示。
    - **caption 与 SVG 内容区分（2026-08-28 细化：图形名称可双语，SVG 矢量内容一律英文）**：`figures[].caption`（图名字段，供 HTML 报告/卡片展示的标题）**随 locale 双语化**（zh→中文 / en→英文），经引擎字典 `fig.*` 键渲染（如 `sprintf(t("fig.curve"), test)`）；但 **SVG 矢量内容本身**（图内 `main` 标题、轴标签）**保持英文**——服务器无 CJK 字体，否则必豆腐块；中文由本地 HTML 层用中文字体渲染。本规则是对「图形一律英文」的**细化**（不矛盾）：JSON caption 元数据可双语，渲染出的矢量始终英文。
    - 无双语字典的技能默认纯英文输出，由本地呈现层按规则 1–2 照常转换。
+6. **Never expose internal implementation names in user-facing text / 面向用户的文案一律不暴露内部实现名（2026-11-18 定，CT 系列统一文字注解规范）**: All user-visible text — UI labels, tooltips, reports, warning boxes, score rationales, audit notes — MUST NOT mention internal platform or product names such as **Coze / 扣子**, skill codenames, endpoint names, or backend service names. Describe the **nature of the operation** instead, using the user-facing vocabulary below. This rule applies to every ct- skill, and supersedes older labels that embed such names. / 所有面向用户的文本——界面标签、悬停提示、报告、警告框、评分理由、审计说明——**一律不得出现**内部平台或产品名，如 **Coze / 扣子**、技能代号、端点名、后端服务名；改为按**操作的性质**用下列用户词汇表述。本规则适用于全部 ct- 技能，并覆盖以往含此类名称的旧标签。
+   - **Vocabulary mapping / 表述对照**:
+     - 用了大模型生成/判断 → **「大模型判断」/ "LLM judgment"**（不写 "Coze 判断"、"AI 判断"）。/ Do NOT write "Coze judgment" / "AI judgment".
+     - 未用大模型、但经云端接口/工作流计算 → **「云端判断」/ "cloud judgment"**（不写 "Coze 接口"、"扣子接口"）。/ Do NOT write "Coze API" / "扣子接口".
+     - 纯本地规则/探针计算 → **「本地计算」/ "local computation"**（不写技能代号、脚本名）。/ Do NOT write skill codenames or script names.
+   - **Rationale / 理由**: internal names leak implementation details, create inconsistent labels across skills, and mislead users about where a number came from (2026-11-18: a label "Coze 临床判断" was on a value actually computed locally as a default mid-point). / 内部名泄露实现细节、跨技能标签不一致，且会误导用户判断数字来源——2026-11-18 曾出现「Coze 临床判断」标签，实际值却是本地默认中值。
+   - **Scope / 范围**: presentation layer only (UI/report/note text). Code identifiers, config keys, logs for developers, and internal docs are unaffected. / 仅约束呈现层（界面/报告/说明文案）；代码标识符、配置键、开发者日志、内部文档不受此限。
 
 ## Chinese-OS detection method / 中文环境检测方法
 

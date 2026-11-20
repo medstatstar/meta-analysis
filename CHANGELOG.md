@@ -4,6 +4,30 @@ All notable changes to the `meta-analysis` skill are recorded here. Format based
 
 ---
 
+## v2.34.0 — 2026-11-20 · 选题评估云端化 + 全链路一致性收口 + 技能定位更新
+
+- **选题临床评分上移 Coze**：`topic_scoring` 工作流串联 LLM 临床判断节点，新增 `topic_scoring_finalize` 节点用同一评分引擎重算六维/裁决，输出契约保持 `{"assessment":...}`（本地解析零改动）；部署包 `coze_update_clinical_scoring_20261120_v149.zip`。本地 `block_a.a1_topic_selection` 相应去掉 `_llm_clinical_fallback` 二次覆盖（云端已判 `evidence_tags.clinical=llm` 时跳过），避免双重 LLM 调用盖掉云端分；旧云端仍兼容。
+- **选题检索门控统一**：`topic_gate.py` A 路径改为免安装的 in-skill `dedup_probe`（`run_topic_assessment.py`），不再要求安装 ct-literature；ct-literature 检测降为信息展示、本地全编排为可选增强。
+- **Web/对话双侧对齐**：两侧 `dedup_probe` 参数口径统一（topic 原文 + topic_en + picos）；对话侧真跑 `rct_probe` 并改用 `a1_topic_selection`，与 Web 快速结果完全一致（六维 scores/verdict 实测逐项相同）。
+- **技能定位更新**：SKILL.md `summary`/`description` 重写为「系统评价与 Meta 分析全流程技能」，覆盖选题评估、样本量计算、检索与 PDF 下载、meta 分析、统计合并到报告成稿，突出 23 种图形与可复现 R 代码。
+- **发布前合规**：ct-base 官方发布闸门全绿（publish_gate P0/P1=0、spec_lint ERROR=0、deploy_retest --offline/mock/live 各 47/47）；工作台页面已发布至 `https://meta.app.workbuddy.host/`。
+
+---
+
+## v2.33.0 — 2026-11-20 · 选题评估全链路审计 + ct-base 共享件重新对齐（本地未发布）
+
+- **动因**：ct-base v1.4.64 / writing_quality v1.7.0 更新后，共享件一致性闸门与规范扫描对 meta-analysis 报出漂移与硬错误；同期对选题评估模块做了四轮端到端审计。
+- **选题评估 · 信息使用**：修复 Part Two 提示词收不到已确认 PICOS / 原题主要结局 / 增量切口 / PROSPERO 真命中数的问题；临床价值缓存纳入 PICOS 与确定性评分指纹；云端 clinical.score 增加 0–5 校验。
+- **选题评估 · 综合判断**：方向判定跳过被排除否决的维度；缺 1–2 个 PICOS 维度即触发补项提示；`saturated` 且原始研究供给充足时，按用户裁定 A+C 从硬否决降为「须重构」（`reconstruct:novelty`），并统一用户可见文案为「原题须收窄重构后重评，非本方向不能做」。
+- **选题评估 · Meta 类型**：Part Two 输出 `meta_type`，11 类方法（含网络 Meta / IPD / 剂量反应 / Umbrella / 诊断 / 单臂 / 多结局 / 叙事 / Living）进入逐类评判与排除；§7/§8/§11 增加类型判定、专属必备项守卫与原题/重构后类型差异说明。
+- **选题评估 · 报告**：§9 预期分清洗、PRISMA 2020 条目编号补正、§7 主要结局唯一性、§11 检索词回显真实 query、§14 待办与 §13 表格同源、R7 三态计数等文档逻辑问题全部修正。
+- **PICOS 利用**：网页主路径 RCT 探针接入 PICOS；中文 I/C 英译后进 PROSPERO；占位词不再注入检索式；缓存指纹只保留实际参与检索的 I/C；CLI 支持 `--picos`。
+- **共同资产**：按 ct-base 单一真源重新注入 `scripts/kw_localize.py`、`scripts/office_to_md.py`、`references/mesh_terms_mapping.json`、`references/language_policy.md`、`references/xlsx_delivery.md`；`mesh_expand.py` 改读包内 MeSH 副本；README 双语去除端点地址以符合 §13.20/F45。
+- **包内变更日志**：按 ct-base F11/F13 硬闸门恢复包内 `CHANGELOG.md`。此前工作区副本曾按「3 MB 解压上限」理由删除，但该理由未在 git 历史、ct-base 规范或本机发布闸门中找到可核依据；文件在 `HEAD` 中一直存在（576 KB / 4957 行），本次从 `HEAD` 取回并保留全部历史，仅前置新条目。
+- **验收**：全量 312 项测试通过；`shared_sync_check` 漂移 0；`spec_lint --skill meta-analysis` ERROR 0；两份选题评估 HTML 已按真实云端重跑（SGLT2i 25/30、布洛芬 23/30）。
+- **边界**：云端判断端点包 v15 待部署；部署前 C 的条件性裁决只在本地引擎生效，报告仍以契约裁决为准并已补 A 的语义澄清。
+
+
 ## [未发布] — 2026-11-16 · Block C 写作链路本地增强（引入外部技能优秀能力 + 修复过渡缺口）
 
 > **范围声明**：本轮改动**仅在本地技能目录**（`adapters/`、`references/`、`SKILL.md`、本文件）。

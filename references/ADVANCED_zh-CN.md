@@ -144,7 +144,6 @@ y_i ~ Normal(θ_i, σ_i²)
 meta-analysis/
 ├── SKILL.md                       # 技能主定义（英文正文，ct-base 对齐）
 ├── AGENTS.md                      # 自改进约定（英文）
-├── CHANGELOG.md                   # 版本/整改记录
 ├── README.md                      # 英文使用指南（顶部切换 README_zh-CN.md）
 ├── README_zh-CN.md                # 中文使用指南（顶部切换 README.md）
 ├── LICENSE                        # MIT

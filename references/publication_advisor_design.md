@@ -55,7 +55,7 @@ publication_advice = {
 
 ## 返修 tracker 结构（实现时参考 nature-response / Nature Review Studio）
 
-> **来源**：`ct-base/references/writing_quality.md` §4（家族统一真源）；
+> **来源**：本技能 `references/manuscript_quality.md` §4（家族统一真源）；
 > **可复用实现**：`adapters/manuscript_quality.py` 的 `build_revision_tracker()` /
 > `tracker_from_review_hits()`（2026-11-16 已内化，Block C 的 C4 在用）。
 > **参考对象**：公开技能 `nature-response`（文章常称 *Nature Review Studio*）的返修纪律。
