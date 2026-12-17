@@ -57,6 +57,12 @@ import urllib.parse
 import urllib.request
 
 import http_fetch  # P5：共享 HTTP 取数层（末位兜底用，纯 stdlib）
+# 2026-12-14 假 0 修复：结果词剔除以 ct-base/adapters/query_defuser.py 为
+# MASTER，本技能用**逐字节副本**（发布端不保证安装了兄弟技能，禁止跨技能 import）。
+try:
+    from .query_defuser import drop_outcome_phrases as _qd_drop_outcome_phrases
+except ImportError:  # 脚本直跑：adapters 目录已在 sys.path
+    from query_defuser import drop_outcome_phrases as _qd_drop_outcome_phrases
 import copy          # 缓存命中时深拷贝，避免回传对象被调用方 mutate 污染缓存
 import threading     # 缓存表锁
 from concurrent.futures import ThreadPoolExecutor  # 2026-11-06 止血②：子探针并发
@@ -280,6 +286,9 @@ def _rich_from_ct_work(w):
     _authors = w.get("authors") or []
     base = _project_epmc_work(w)
     base.update({
+        # 2026-12-14：首选通道改为 PubMed 后必须保留来源字段——下游按 source
+        # 分组与证据审计都要看它。EPMC 兜底时 w["source"]="EuropePMC" 原样透传。
+        "source": w.get("source") or "PubMed",
         "authors": _parse_authors(", ".join(str(a) for a in _authors)),
         "abstract": w.get("abstract_snippet") or "",
         "study_type": _infer_study_type(base.get("pub_types")),
@@ -288,6 +297,34 @@ def _rich_from_ct_work(w):
     })
     return base
 
+
+
+# 2026-12-13：EN 界面残留修复——ct_handoff 交付说明双语化（离线直出，不依赖 LLM）。
+def _is_en(lang):
+    return str(lang or "zh").lower().startswith("en")
+
+
+def _ct_handoff_note(lang):
+    """选题去重探针 → ct-literature 正式检索的交接说明。"""
+    if _is_en(lang):
+        return ("This probe is only a quick dedup check (live hit counts + a few sample titles), "
+                "not a comprehensive literature search. For a full search (anti-hallucination "
+                "verification / evidence traceability / merge & dedup / Excel+HTML reports / "
+                "PRISMA screening), first use the ct-literature skill: cd into the ct-literature "
+                "skill directory, then run the command above.")
+    return ("本探针只是选题去重的快速检查（真实命中数 + 前几篇标题），并非全面文献检索。"
+            "需要完整检索（反幻觉验证 / 证据溯源 / 合并去重 / Excel+HTML 报告 / PRISMA 筛选）时，"
+            "请先使用 ct-literature 技能——先 cd 到 ct-literature 技能目录再执行上面的命令。")
+
+
+def _ct_handoff_same_filter(lang):
+    if _is_en(lang):
+        return ("Both skills use the same Europe PMC journal-filter string "
+                '`(JOURNAL:"The Cochrane database of systematic reviews")`; '
+                "Cochrane-layer counts match exactly, so the handoff is seamless.")
+    return ("两技能使用同一 Europe PMC 期刊过滤串 "
+            '`(JOURNAL:"The Cochrane database of systematic reviews")`，'
+            "Cochrane 层计数完全一致，可无缝衔接。")
 
 
 def _has_cjk(text):
@@ -300,7 +337,17 @@ def _has_cjk(text):
     return bool(re.search(r"[\u3400-\u9fff\uf900-\ufaff\uff00-\uffef\u3040-\u30ff]", text))
 
 
-def _get_json(url, timeout=8, max_retries=1, backoff=1.0):
+# 2026-12-11：Europe PMC 在本机实测 12–15s（跨境链路），原 8s 超时必然误判
+# 「探针不可用」。改为可配置；后台作业（202+轮询）不受网关 60s 限制。
+# 2026-12-12（需求 A）：默认值收紧为 12s / 1 次重试。原 28s×2 在 V2 超时后
+# 与本地兜底耗时叠加（实测一次选题评估 133s vs 正常 63s）；正常响应 1.5–2.4s，
+# 12s 足够，2 次重试改为 1 次。env 覆盖 META_EPMC_TIMEOUT / META_EPMC_RETRIES
+# 保留，只改默认值，不写死。
+_EPMC_TIMEOUT = int(os.environ.get("META_EPMC_TIMEOUT", "12") or 12)
+_EPMC_RETRIES = int(os.environ.get("META_EPMC_RETRIES", "1") or 1)
+
+
+def _get_json(url, timeout=None, max_retries=None, backoff=1.0):
     """GET `url`, parse JSON, with unified retry/backoff.
 
     **末位兜底执行器**（P1 归一后）：主路径已改用 ct-literature 的
@@ -312,6 +359,8 @@ def _get_json(url, timeout=8, max_retries=1, backoff=1.0):
     拷贝）；行为与归一前逐项等价——429 尊重 Retry-After、5xx 退避、其他 4xx
     立即抛出、网络异常退避、耗尽 RuntimeError。
     """
+    timeout = _EPMC_TIMEOUT if timeout is None else timeout
+    max_retries = _EPMC_RETRIES if max_retries is None else max_retries
     return http_fetch.get_json(url, ua=UA, timeout=timeout,
                                max_retries=max_retries, backoff=backoff,
                                what="Europe PMC request")
@@ -551,6 +600,402 @@ def boolean_to_pico_terms(expr):
     return " ".join(out)
 
 
+# ── 成型布尔检索式 → 通用关键词串（2026-12-10 用户裁定）──────────────────────
+# 背景：用户可能直接粘贴 PubMed / Europe PMC 网页导出的成型检索式，例如
+#   ((TITLE_ABS:DHA) OR (TITLE_ABS:"fish oil")) AND (TITLE_ABS:depression)
+#   AND ("systematic review" OR "meta-analysis") AND (PUB_YEAR:[2021 TO 3000])
+# 这类串带字段限定标签（TITLE_ABS:/PUB_YEAR:）和库名前缀，而 A2 检索的基座
+# OpenAlex 只支持 search= 关键词串——字段标签原样透传会 0 命中（实测）。
+# 本函数把成型串归一化为「各源通用关键词串」：剥离库名前缀/字段标签/综述与
+# 研究设计词/年份窗口，保留引号短语与概念词，年份单独提取交给 year_from。
+# 归一化结果再由各源 fetch 层翻译成自己的方言（EPMC→TITLE_ABS:、PubMed→[tiab]、
+# OpenAlex→search= 空格串），即「OpenAlex 基座 + 自动翻译其他源」。
+# 注意：OpenAlex 的 search= 不是布尔引擎，OR 当文本处理会放大到 30 万篇，
+# 故 AND/OR/NOT 一律空格化；EPMC 侧靠 _concept_groups 同义词表恢复 DHA/fish oil
+# 这类真同义 OR，非同义 OR 展开为空格后按相关性召回（可查准性换可查全性）。
+_FIELD_LABEL_RE = re.compile(
+    r"\b(?:TITLE_ABS|TITLE|ABSTRACT|PUB_YEAR|PUB_TYPE|TITLE_ABS|KEYWORD|MESH|MAJR|"
+    r"JOURNAL|JOURNAL_ISO|AUTH|AUTHOR|DOI|PMID|ISSN)\s*:\s*", re.I)
+_DB_PREFIX_RE = re.compile(
+    r"^\s*(?:PubMed|Europe\s*PMC|EPMC|OpenAlex|Web\s*of\s*Science|WOS|Cochrane|"
+    r"Embase|MEDLINE|Scopus|ISI)\s*[:：]\s*", re.I)
+_YEAR_RANGE_RE = re.compile(
+    r"\b(?:PUB_YEAR|PUBLICATION_YEAR|YEAR)\s*:\s*\[\s*(\d{4})\s+TO\s+(\d{4})\s*\]"
+    r"|\b(\d{4})\s*[:：]\s*(\d{4})\s*\[\s*dp\s*\]"
+    r"|\b(\d{4})\s*-\s*(\d{4})\s*\[\s*dp\s*\]", re.I)
+# 综述/研究设计整段（含 AND 前缀与括号封装）——文献检索阶段检索原始研究，
+# 这类限定词属于「选题查重」口径，不该进入原始研究检索式（且默认 include_reviews=False）。
+_REVIEW_DESIGN_RE = re.compile(
+    r"\b(?:systematic\s+review|meta-?analysis|meta-?analyses|scoping\s+review|"
+    r"umbrella\s+review|narrative\s+review|literature\s+review|review|"
+    r"randomi[sz]ed\s+controlled\s+trial|randomi[sz]ed|controlled\s+trial)\b", re.I)
+_BOOL_OP_RE = re.compile(r"\b(?:AND|OR|NOT|AND\s+NOT)\b", re.I)
+# PubMed 方括号字段后缀：[tiab] / [Title/Abstract] / [dp] / [pt] 等——整段连同方括号剥离。
+_PUBMED_FIELD_SUFFIX_RE = re.compile(
+    r"\[\s*(?:tiab|ti|ab|ot|dp|pt|mh|nm|tw|au|so|doi|pmid|"
+    r"title/abstract|title|abstract|publication type|publication date|mesh terms?)\s*\]", re.I)
+
+
+def normalize_structured_query(text):
+    """成型布尔检索式 → 通用关键词串 + 年份窗口。
+
+    仅在检测到「成型串」特征（字段标签 / 库名前缀 / 年份区间 / 布尔操作符）
+    时才归一化；普通关键词串原样返回（changed=False），不破坏既有行为。
+
+    返回 dict:
+      query      归一化后的关键词串（保留引号短语）
+      year_from  提取到的起始年份；无则 None
+      changed    是否发生了归一化
+      notes      剥离/展开说明（供 A2 面板审计展示）
+    """
+    raw = str(text or "").strip()
+    # raw 保留原始串，供 PRISMA 检索式快照给出「归一化前 → 归一化后」对照。
+    out = {"query": raw, "raw": raw, "year_from": None, "changed": False, "notes": []}
+    if not raw:
+        return out
+
+    # 0) 引号短语先整段保护：后续正则绝不能改写短语内部。
+    #    实测未保护时："fish oil" OR "omega 3" → "fish oil omega 3"（OR 变 AND）；
+    #    "systematic review of depression" → "  of depression"（核心词被删）。
+    _phrases = []
+    _dropped_review_phrases = []
+    def _stash_phrase(m):
+        phrase = m.group(0)
+        inner = phrase.strip('"').strip()
+        # 整段就是综述/研究设计词的引号短语 → 整段丢弃；
+        # 短语里还有别的核心词（如 "systematic review of depression"）→ 保护，不删一半。
+        if inner and _REVIEW_DESIGN_RE.fullmatch(inner):
+            _dropped_review_phrases.append(inner)
+            return " "
+        _phrases.append(phrase)
+        return "\x00P%d\x00" % (len(_phrases) - 1)
+    s = re.sub(r'"[^"]*"', _stash_phrase, raw)
+
+    structured = bool(_DB_PREFIX_RE.search(s) or _YEAR_RANGE_RE.search(s)
+                      or _BOOL_OP_RE.search(s) or _FIELD_LABEL_RE.search(s))
+    if not structured:
+        return out
+
+    # 1) NOT 排除语义：OpenAlex search= 不支持 NOT，直接空格化会把
+    #    "depression NOT bipolar" 变成 "depression bipolar"（排除变必含，语义反转）。
+    #    fail-safe：短语外出现 NOT 就整串放弃归一化，保持原样交各源自行处理。
+    if re.search(r"\bNOT\b", s, re.I):
+        out["notes"].append("检测到 NOT 排除语义，空格化会反转含义，已跳过归一化")
+        return out
+
+    notes = []
+
+    # 1) 库名前缀（实测「PubMed：」全角前缀让 EPMC 命中 60 → 2）
+    if _DB_PREFIX_RE.search(s):
+        s = _DB_PREFIX_RE.sub("", s, count=1).strip()
+        notes.append("已剥离库名前缀")
+
+    # 2) 年份窗口 → year_from（取起始年；年份区间从检索串移除，交 year_from 通道）
+    m = _YEAR_RANGE_RE.search(s)
+    if m:
+        groups = [g for g in m.groups() if g]
+        if groups:
+            out["year_from"] = int(groups[0])
+            notes.append("已提取年份窗口 %s → 起始年 %s" % (m.group(0).strip(), groups[0]))
+        s = _YEAR_RANGE_RE.sub(" ", s)
+
+    # 3) 综述/研究设计词（文献检索找原始研究，这类词属查重口径且默认排除综述）
+    found = _REVIEW_DESIGN_RE.findall(s) + _dropped_review_phrases
+    if found:
+        s = _REVIEW_DESIGN_RE.sub(" ", s)
+        notes.append("已去除综述/研究设计词 %s" % "、".join(sorted(set(
+            w.strip() for w in found)))[:80])
+
+    # 4) 字段标签剥离（保留其后值）——冒号式（TITLE_ABS:）+ 方括号式（[tiab]）
+    hit_field = bool(_FIELD_LABEL_RE.search(s) or _PUBMED_FIELD_SUFFIX_RE.search(s))
+    if hit_field:
+        s = _FIELD_LABEL_RE.sub(" ", s)
+        s = _PUBMED_FIELD_SUFFIX_RE.sub(" ", s)
+        notes.append("已剥离字段限定标签")
+
+    # 5) 布尔操作符 / 括号 / 方括号 → 空格（OpenAlex search= 非布尔引擎）
+    s = _BOOL_OP_RE.sub(" ", s)
+    s = re.sub(r"[()\[\]{}]", " ", s)
+    tokens = [t for t in re.findall(r'"[^"]+"|\S+', s) if t]
+    # 去重复词（保序、大小写不敏感），保留引号短语原样
+    seen, uniq = set(), []
+    for t in tokens:
+        k = t.strip('"').lower()
+        if k in seen:
+            continue
+        seen.add(k)
+        uniq.append(t)
+    q = " ".join(uniq).strip()
+    # 回填受保护的引号短语——必须在去重之后，避免占位符干扰词级比较
+    for _i, _phrase in enumerate(_phrases):
+        q = q.replace("\x00P%d\x00" % _i, _phrase)
+
+    if not q:
+        # 纯年份串等：归一化后无剩余关键词 → 保留原串，避免空查询进入检索
+        out["notes"] = notes + ["归一化后无剩余关键词，保留原串"]
+        return out
+    # 2026-12-14 假 0 修复：结构化检索式里的结果短语 / Cochrane 期刊全称
+    # 必须在归一化这一步就剔除，否则残留进 topic 后各探针再次 AND → 假 0。
+    _before = q
+    q = _drop_outcome_phrases(q)
+    q = re.sub(r'"The Cochrane database of systematic reviews"', " ", q, flags=re.I)
+    q = re.sub(r"\bjour\b", " ", q, flags=re.I)
+    q = re.sub(r"\s+", " ", q).strip()
+    if q != _before:
+        notes.append("已剔除结果短语/期刊限定残留词")
+    if q != raw:
+        out["query"] = q
+        out["changed"] = True
+    out["notes"] = notes
+    return out
+
+
+def _drop_outcome_phrases(text):
+    """剔除结果短语（O 维度），统一委托本技能内的 query_defuser 副本。
+
+    MASTER: ct-base/adapters/query_defuser.py::drop_outcome_phrases
+    实测「SGLT2i + CKD + renal protection + cardiovascular benefits」：
+      含结果词 → RCT 0 / CDSR 0；剔除 → RCT 25 / CDSR 3。
+    不得在此重写正则——副本由 publish_inject.py 从 MASTER 逐字注入。
+    """
+    return _qd_drop_outcome_phrases(text)
+
+
+def _core_topic(text):
+    """主题串检索前剔除通用修饰词，只留核心医学词——防止长主题全 AND 命中塌缩。
+
+    2026-12-09 实测回归：中文主题「DHA 鱼油补充对成人抑郁症的疗效」经翻译得
+    `DHA fish oil supplementation adult depression efficacy`（7 词），_build_query
+    把每个词都当核心词 AND，命中塌到 0（本地直连/V2 两通道一致）：
+      7 词+SR+年 = 0；7 词 = 1；5 词(DHA fish oil depression) = 71；
+      3 词(fish oil depression) = 284；2 词(omega-3 depression) = 1765。
+    其中 adult / efficacy / supplementation 等属通用人群/评价词，不应作必选 AND。
+
+    复用 RCT 探针已有的 `_RCT_PICO_GENERIC_WORDS`（adult/efficacy/effect/treatment/
+    patients…），与 RCT 剔除口径一致。护栏：
+      - 只剔通用词，不动疾病/干预核心词（实测 PD-1/SGLT2 等主题词数不变）；
+      - 剔除后不足 2 个词 → 回退原串（宁可宽也不塌缩/剔空）；
+      - 仅用于**主题串**，PICOS 维度由 _picos_en_terms 另行处理，不受影响。
+    """
+    t = str(text or "").strip()
+    if not t or _has_cjk(t):
+        return t
+    dropped = _drop_outcome_phrases(t)
+    words = [w for w in re.split(r"\s+", dropped) if w]
+    kept = [w for w in words if w.strip('"').lower() not in _RCT_PICO_GENERIC_WORDS]
+    if len(kept) < 2:
+        return t
+    return " ".join(kept)
+
+
+# ── 主题串「概念组」归并（2026-12-09）───────────────────────────────────────
+# 病根：翻译产出的英文主题常把**同一概念的不同说法**并列成多个词
+# （DHA / fish oil / omega-3），旧逻辑逐词 AND，要求标题/摘要/关键词里同时出现
+# 全部说法 → 命中塌缩。Europe PMC 字段限定口径实测（DHA 鱼油-抑郁症）：
+#   DHA AND fish AND oil AND supplementation AND depression = 41
+#   + "systematic review"/"meta-analysis" + 近 5 年            = 3
+#   + PUB_TYPE 严格 + 近 5 年                                 = 1
+#   (DHA OR (fish AND oil)) AND depression                    = 1234
+#   + SR/MA 字样 + 近 5 年                                    = 231
+#   + PUB_TYPE 严格 + 近 5 年                                 = 41
+# 处置：命中同义词表的词/短语合并为一个 OR 组（组内 OR、组间仍 AND）。
+# 未命中任何组时返回 None → 完全退回原行为（逐词 AND），既有选题口径不变。
+# 只收「同一物质/同一类别」的真同义，不做泛化扩张；需要时按主题继续追加。
+_CONCEPT_SYNONYM_GROUPS = (
+    ("dha", "epa", "fish oil", "omega-3", "omega 3", "n-3", "n3",
+     "docosahexaenoic acid", "eicosapentaenoic acid"),
+    ("vitamin d", "cholecalciferol", "calcitriol", "25-hydroxyvitamin d"),
+    ("probiotic", "probiotics", "lactobacillus", "bifidobacterium"),
+)
+
+
+def _concept_groups(text):
+    """把英文主题串拆成概念组：同义词/同义短语归一组，其余每词自成一组。
+
+    返回 [["DHA", "fish oil"], ["depression"]] 形式；无同义命中返回 None。
+    短语按最长匹配（3-gram → 2-gram → 1-gram）识别，避免 fish / oil 被拆散后
+    与「fish oil」这个短语组冲突。
+    """
+    t = str(text or "").strip()
+    if not t or _has_cjk(t):
+        return None
+    tokens = [w for w in re.split(r"\s+", t) if w]
+    low = [w.strip('"').lower() for w in tokens]
+    used = [False] * len(tokens)
+    buckets = {}   # 组键 -> 命中词形列表
+    order = []
+    for n in (3, 2, 1):
+        i = 0
+        while i + n <= len(tokens):
+            if any(used[i:i + n]):
+                i += 1
+                continue
+            phrase = " ".join(low[i:i + n])
+            gi = None
+            for k, g in enumerate(_CONCEPT_SYNONYM_GROUPS):
+                if phrase in g:
+                    gi = k
+                    break
+            if gi is None:
+                i += 1
+                continue
+            for j in range(i, i + n):
+                used[j] = True
+            key = ("g", gi)
+            if key not in buckets:
+                buckets[key] = []
+                order.append(key)
+            form = " ".join(tokens[i:i + n])
+            if form.lower() not in [x.lower() for x in buckets[key]]:
+                buckets[key].append(form)
+            i += n
+    for idx, w in enumerate(tokens):
+        if not used[idx]:
+            key = ("w", idx)
+            buckets[key] = [w]
+            order.append(key)
+    groups = [buckets[k] for k in order]
+    if not any(len(g) > 1 for g in groups):
+        return None
+    return groups
+
+
+def _epmc_phrase_scope(phrase):
+    """多词术语用 `TITLE_ABS:"短语"`（EPMC 原生标题+摘要合并字段）。
+
+    2026-12-10 真值集实测（40 篇，PubMed 原文判定真值）：
+    | 写法 | 假阳 | 精确率 |
+    |---|---|---|
+    | `(TITLE:"fish oil" OR ABSTRACT:"fish oil" OR KEYWORDS:"fish oil")` | 8/12 | 25% |
+    | `(TITLE:fish…) AND (TITLE:oil…)` 逐词 | 1/5 | 60% |
+    | `TITLE_ABS:"fish oil"` | 0/4 | 75–95% |
+
+    假阳全部来自 `KEYWORDS:` 字段（去掉它假阳即归零），与引号无关——12-09 那次
+    把 25% 精确率误判成「引号让字段限定失效」是错的。逐词 AND 也不够准：fish 与
+    oil 各自出现但不相邻时会被误收，故用短语形式。
+    """
+    p = str(phrase or "").strip()
+    if not p:
+        return ""
+    return 'TITLE_ABS:"%s"' % p
+
+
+def _ncbi_phrase_scope(phrase):
+    """整短语字段限定（PubMed 多词无引号会 AND 拆词）。
+
+    用 `[tiab]`（标题+摘要）而非 `[ti]+[ab]+[ot]`——`[ot]` 是 MeSH Entry Terms，
+    会把只有 MeSH 标引的文献算进来，与 EPMC `TITLE_ABS:` 口径不一致（详见
+    `_ncbi_field_scope` 的实测数据）。
+    """
+    p = '"%s"' % str(phrase or "").strip()
+    return "%s[tiab]" % p
+
+
+def _topic_scope(text, builder, phrase_builder=None, groups=None):
+    """主题串 → 字段限定检索式：概念组内 OR、组间 AND。
+
+    组内变体若为短语（如 fish oil），整短语走 `phrase_builder` 加引号检索
+    —— 实测 Europe PMC 里 `"fish oil"`（231）比 `fish AND oil`（84）召回更高，
+    因为索引把 fish-oil 当单一 token，拆词反而漏。
+    `builder` / `phrase_builder` 分别传 EPMC 或 NCBI 版本，保证两源同源。
+
+    groups（2026-12-09）：外部传入的概念组（来自 concept_groups.ensure_groups 的
+    LLM 归组结果，dict 列表）。为 None 时回退内置同义词表 `_concept_groups()`。
+    外部组未覆盖的词自动补成独立组，保证不因模型漏词而丢掉检索限定。
+    两者都无命中时直接 `builder(text)`，与改造前完全一致。
+    """
+    gl = None
+    if groups:
+        gl = _external_groups(text, groups)
+    if not gl:
+        gl = _concept_groups(text)
+    if not gl:
+        return builder(text)
+    pb = phrase_builder or builder
+    parts = []
+    for g in gl:
+        variants = []
+        for v in g:
+            words = [w for w in str(v).split() if w]
+            if not words:
+                continue
+            variants.append("(" + pb(v) + ")" if len(words) > 1 else builder(v))
+        variants = [x for x in variants if x]
+        if len(variants) == 1:
+            parts.append(variants[0])
+        elif variants:
+            parts.append("(" + " OR ".join(variants) + ")")
+    return " AND ".join(p for p in parts if p) or builder(text)
+
+
+# 「类别泛词」黑名单（2026-12-09）：这类词表示「某一类药物/疗法/人群」，与具体
+# 靶点名不是同义关系，绝不能并进 OR 组——否则等于「该靶点 或 任何该类药」，命中
+# 爆炸。实测 LLM 把 "PD-1 inhibitor" 拆成 ["PD-1","inhibitor"] 同组 OR，即此坑。
+_GROUP_OR_BLOCKLIST = frozenset({
+    "inhibitor", "inhibitors", "antagonist", "antagonists", "agonist", "agonists",
+    "agent", "agents", "drug", "drugs", "compound", "compounds",
+    "blockade", "blocker", "blockers",
+    "therapy", "therapies", "treatment", "treatments", "management",
+    "supplement", "supplements", "supplementation", "administration", "intake",
+    "intervention", "interventions", "effect", "effects", "efficacy", "effectiveness",
+    "adult", "adults", "patients", "patient", "participants", "population",
+})
+
+
+def _external_groups(text, groups):
+    """外部概念组 → [[v,...],...]，并补齐主题串里被漏掉的词。
+
+    2026-12-09 三道口径保护：
+    ① **越界变体丢弃**：LLM 归组基于完整主题（可能含 supplementation/adult 等
+       已被 `_core_topic` 剔除的通用词），而本函数拿到的 text 是剔除后的串。
+       变体只要含一个 text 里没有的词就丢弃，否则会把通用词重新塞回 AND 链。
+    ② **泛词不入 OR 组**：实测 LLM 会把 "PD-1 inhibitor" 拆成 `["PD-1",
+       "inhibitor"]` 放同一组做 OR —— 语义错误，PD-1 是特异靶点、inhibitor 是
+       类别泛词，OR 后等于「PD-1 或任何抑制剂」，命中爆炸。凡组内含类别泛词
+       （inhibitor/agent/drug/therapy…）的多变体组，一律拆回单变体（= 逐词 AND，
+       与改造前一致），只让「同物质/同概念」的真同义进 OR。
+    ③ **漏词补齐**：模型少写一个词时按「text 词集 − 已覆盖词集」补成独立组，
+       检索口径只增不减，绝不因模型漏词而悄悄放宽。
+    """
+    allowed = set(w for w in re.split(r"[^0-9A-Za-z]+", str(text or "").lower()) if w)
+    if not allowed:
+        return None
+    gl = []
+    covered = set()
+    for g in groups or []:
+        vs = g.get("variants") if isinstance(g, dict) else g
+        keep = []
+        for v in (vs or []):
+            s = str(v).strip()
+            if not s:
+                continue
+            ws = [w for w in re.split(r"[^0-9A-Za-z]+", s.lower()) if w]
+            if not ws or any(w not in allowed for w in ws):
+                continue
+            if s.lower() not in [k.lower() for k in keep]:
+                keep.append(s)
+        if not keep:
+            continue
+        if len(keep) > 1 and any(
+                w in _GROUP_OR_BLOCKLIST
+                for v in keep for w in re.split(r"[^0-9A-Za-z]+", v.lower()) if w):
+            gl.extend([[v] for v in keep])      # 泛词组 → 拆回逐词 AND
+        else:
+            gl.append(keep)
+        covered.update(w for v in keep for w in re.split(r"[^0-9A-Za-z]+", v.lower()) if w)
+    if not gl:
+        return None
+    for w in re.split(r"\s+", str(text or "")):
+        wl = w.strip('"').lower()
+        if not wl or wl in covered:
+            continue
+        if re.search(r"[^0-9a-z\-]", wl):
+            continue
+        gl.append([w.strip('"')])
+        covered.add(wl)
+    return gl if any(len(g) > 1 for g in gl) else None
+
+
 def _field_scoped_terms(text):
     """把英文主题拆成核心词，每个词包成字段限定表达式（共用词表规则）。
 
@@ -589,8 +1034,26 @@ def _mesh_synonyms(words):
 def _epmc_field_scope(text):
     """EPMC 字段限定 + MeSH 同义词扩展。
 
-    每词（可能扩展为 OR 组）→ 对每个变体包 (TITLE:x OR ABSTRACT:x OR KEYWORDS:x)，
-    组间 OR；不同核心词之间 AND。
+    每词（可能扩展为 OR 组）→ 对每个变体包 `TITLE_ABS:<term>`，组内 OR、
+    不同核心词之间 AND。
+
+    2026-12-10 真值集实测（40 篇，PubMed 原文判定标题/摘要是否真含目标词）：
+
+    | 写法 | 假阳 | 精确率 |
+    |---|---|---|
+    | `(TITLE:x OR ABSTRACT:x OR KEYWORDS:x)`（旧写法） | 2/23 | 87% |
+    | `(TITLE:x OR ABSTRACT:x)`（去 KEYWORDS） | 0/21 | 95% |
+    | `TITLE_ABS:x`（原生合并字段） | 0/21 | 95% |
+
+    **`KEYWORDS:` 分支会污染 OR 组**（2026-12-10 二次实测定性）：
+    · 单字词 `KEYWORDS:DHA` 全局恒 0（记录 keywordList 含该词也查不到）——该字段
+      对单字不建索引，分支恒空，加进 OR 组无害也无用；
+    · 多词短语 `KEYWORDS:"fish oil"` 会让**整个 OR 组退化为全文匹配**：
+      `(TITLE:"fish oil" OR ABSTRACT:"fish oil" OR KEYWORDS:"fish oil")` = 38881，
+      与全文 `"fish oil"` 命中数精确相等；两字段 OR 只有 14406（2.7 倍假阳）。
+    引号本身无问题：两字段 OR = 14406 与 `TITLE_ABS:"fish oil"` = 14406 完全相等。
+    故全部改用 EPMC 原生的 `TITLE_ABS:`（标题+摘要合并索引），语义与 11-19
+    用户裁定的「标题/摘要限定」完全一致，且无需三字段 OR。
     """
     words = _field_scoped_terms(text)
     if not words:
@@ -607,13 +1070,20 @@ def _epmc_field_scope(text):
         else:
             variants = [s]
         groups.append("(" + " OR ".join(
-            "(TITLE:{0} OR ABSTRACT:{0} OR KEYWORDS:{0})".format(v)
-            for v in variants) + ")")
+            "TITLE_ABS:%s" % v for v in variants) + ")")
     return " AND ".join(groups)
 
 
 def _ncbi_field_scope(text):
-    """NCBI 字段限定 + MeSH 同义词扩展（[ti]/[ab]/[ot]）。"""
+    """NCBI 字段限定 + MeSH 同义词扩展（`[tiab]` = 标题+摘要）。
+
+    2026-12-10 口径对齐：从 `[ti] OR [ab] OR [ot]` 改为 `[tiab]`。
+    `[ot]`（Other Term）装的是 MeSH 词表的 Entry Terms，**不是作者关键词**，
+    等于把「只有 MeSH 标引、标题摘要不含该词」的文献也算进来，口径比 EPMC 的
+    `TITLE_ABS:` 宽得多。实测 PD-1/NSCLC（2021-2026，SR/MA）：`[ti]+[ab]+[ot]`
+    = 190 篇，`[tiab]` = 76 篇，EPMC `TITLE_ABS` = 61 篇——`[ot]` 贡献了 60%，
+    且与用户 2026-11-19 裁定的「限制在 title/abstract」不符。
+    """
     words = [w.strip('"') for w in _field_scoped_terms(text)]
     if not words:
         return str(text or "").strip()
@@ -629,14 +1099,17 @@ def _ncbi_field_scope(text):
         def _q(v):
             return ('"%s"' % v) if (" " in v or "-" in v) else v
         groups.append("(" + " OR ".join(
-            "({0}[ti] OR {0}[ab] OR {0}[ot])".format(_q(v)) for v in variants) + ")")
+            "%s[tiab]" % _q(v) for v in variants) + ")")
     return " AND ".join(groups)
 
 
-def _build_query(topic, review_type, year_from, year_to, cochrane_only, picos=None):
+def _build_query(topic, review_type, year_from, year_to, cochrane_only, picos=None,
+                 groups=None):
     # 2026-11-19 用户裁定：主题与 PICOS 检索词统一走字段限定（TITLE/ABSTRACT/
     # KEYWORDS），替代旧版全文自由词 _epmc_term()——后者实测 3–14 倍放大。
-    parts = [_epmc_field_scope(topic)]
+    # 2026-12-09：主题串先剔除通用修饰词（adult/efficacy…），避免长主题全 AND 命中塌到 0。
+    parts = [_topic_scope(_core_topic(topic), _epmc_field_scope, _epmc_phrase_scope,
+                                    groups=groups)]
     for term in _picos_en_terms(picos):
         inner = term.strip()
         if inner.startswith("(") and inner.endswith(")"):
@@ -660,7 +1133,7 @@ def _build_query(topic, review_type, year_from, year_to, cochrane_only, picos=No
     return q
 
 
-def _build_strict_query(topic, year_from, year_to, picos=None):
+def _build_strict_query(topic, year_from, year_to, picos=None, groups=None):
     """Europe PMC **严格口径**检索式：系统评价 / Meta 分析出版类型过滤。
 
     2026-10-30 双口径：宽松自由词命中（hit_count，词出现在标题/摘要任意位置，
@@ -674,7 +1147,9 @@ def _build_strict_query(topic, year_from, year_to, picos=None):
     否则同一面板里两个数一个随 PICOS 变、一个不变，用户会困惑。
     """
     # 2026-11-19 用户裁定：字段限定（与 _build_query 同源）
-    parts = [_epmc_field_scope(topic)]
+    # 2026-12-09：主题串同样剔除通用修饰词，与宽松口径同源可比
+    parts = [_topic_scope(_core_topic(topic), _epmc_field_scope, _epmc_phrase_scope,
+                                    groups=groups)]
     for term in _picos_en_terms(picos):
         inner = term.strip()
         if inner.startswith("(") and inner.endswith(")"):
@@ -715,21 +1190,26 @@ def _ncbi_get_json(url, timeout=10, max_retries=1, backoff=1.0):
                                what="NCBI E-utilities request")
 
 
-def _ncbi_query(topic, review_type, year_from, year_to, cochrane_only, picos=None):
+def _ncbi_query(topic, review_type, year_from, year_to, cochrane_only, picos=None,
+                groups=None):
     """构建 NCBI PubMed 检索式（2026-11-19 字段限定版）。
 
     用户裁定「一起改」：与 EPMC 统一为 TITLE/ABSTRACT/KEYWORDS 三字段限定。
     PubMed 映射 [ti]/[ab]/[ot]。实测无召回损失（缩写字段限定反而多 1 篇，
     因 PubMed 标引把缩写写进 ti/ab），且 NCBI 本来就没有全文放大问题。
     """
-    q = _ncbi_field_scope(topic)
+    # 2026-12-09：主题串剔除通用修饰词，与 EPMC 两口径一致（避免长主题全 AND 塌缩）
+    q = _topic_scope(_core_topic(topic), _ncbi_field_scope, _ncbi_phrase_scope,
+                                  groups=groups)
     for term in _picos_en_terms(picos):
         inner = term.strip()
         if inner.startswith("(") and inner.endswith(")"):
             inner = inner[1:-1]
         q += " AND " + _picos_scope(inner, _ncbi_field_scope)
     if cochrane_only:
-        q += ' AND "The Cochrane database of systematic reviews"[jour]'
+        # 2026-12-14：PubMed 中 CDSR 规范刊名为 Cochrane Database Syst Rev；
+        # 全称 [jour] 在部分查询下 0 命中，缩写稳定。
+        q += ' AND "Cochrane Database Syst Rev"[jour]'
     else:
         if review_type == "meta-analysis":
             q += " AND meta-analysis"
@@ -742,9 +1222,11 @@ def _ncbi_query(topic, review_type, year_from, year_to, cochrane_only, picos=Non
     return q
 
 
-def _ncbi_strict_query(topic, year_from, year_to, picos=None):
+def _ncbi_strict_query(topic, year_from, year_to, picos=None, groups=None):
     """NCBI 严格口径：系统评价 / Meta 分析（出版类型 pt 过滤 + 字段限定）。"""
-    q = _ncbi_field_scope(topic)
+    # 2026-12-09：主题串剔除通用修饰词，与 EPMC 同源可比
+    q = _topic_scope(_core_topic(topic), _ncbi_field_scope, _ncbi_phrase_scope,
+                                  groups=groups)
     for term in _picos_en_terms(picos):
         inner = term.strip()
         if inner.startswith("(") and inner.endswith(")"):
@@ -756,7 +1238,43 @@ def _ncbi_strict_query(topic, year_from, year_to, picos=None):
     return q
 
 
-def _ncbi_probe(topic, layer, year_from, year_to, max_results, topic_en, picos):
+def _ncbi_probe(topic, layer, year_from, year_to, max_results, topic_en, picos,
+                groups=None):
+    """`_ncbi_probe_uncached` 的**请求级缓存包装**（2026-12-11 用户批准）。
+
+    背景：后端 V2 统一接口一次只能查「一个源 + 一个口径」（契约 body.source 是单值），
+    无法把 Cochrane / PubMed / Europe PMC 合成一个请求 —— 所以「合并请求」落地为
+    **同口径不重复出站**：同一 (层 / 主题 / 年限 / 上限 / PICOS-I,C / groups) 在
+    `_PROBE_CACHE_TTL`（6 小时）内直接复用上次结果。
+
+    效果：用户连点评估、或同一选题反复评估时，从第 2 次起**零出站**，不再消耗
+    每日匿名额度（实测额度 1000/日、每次评估 4–5 次请求，连点极易打满）。
+
+    只缓存**成功**结果（error 为 None）：失败/降级不缓存，下次仍会真跑重试——
+    避免把一次偶发失败固化成 6 小时的「稳定错误」。
+    """
+    _q_topic = (topic_en or "").strip() or topic
+    try:
+        _ck = ("ncbi_probe_v2", str(layer), _q_topic,
+               year_from, year_to, int(max_results or 0),
+               tuple(sorted((k, str(v)) for k, v in (picos or {}).items()
+                            if k in ("I", "C") and v)),
+               tuple(groups or ())[:6])
+    except Exception:  # noqa: BLE001 指纹算不出就不缓存（不影响主流程）
+        _ck = None
+    if _ck is not None:
+        _hit = _probe_cache_get(_ck)
+        if _hit is not None:
+            return _hit
+    out = _ncbi_probe_uncached(topic, layer, year_from, year_to, max_results,
+                               topic_en, picos, groups)
+    if _ck is not None and isinstance(out, dict) and not out.get("error"):
+        _probe_cache_put(_ck, out)
+    return out
+
+
+def _ncbi_probe_uncached(topic, layer, year_from, year_to, max_results, topic_en, picos,
+                         groups=None):
     """Probe one layer against NCBI PubMed（esearch 取命中数 + esummary 取标题）。
 
     返回结构与 probe() 对齐（layer/query/hit_count/strict_hit_count/works/error），
@@ -772,8 +1290,9 @@ def _ncbi_probe(topic, layer, year_from, year_to, max_results, topic_en, picos):
     cochrane_only = (layer == "cochrane")
     q_topic = (topic_en or "").strip() or topic
     q = _ncbi_query(q_topic, "systematic-review", year_from, year_to,
-                    cochrane_only, picos=picos)
-    strict_q = (_ncbi_strict_query(q_topic, year_from, year_to, picos=picos)
+                    cochrane_only, picos=picos, groups=groups)
+    strict_q = (_ncbi_strict_query(q_topic, year_from, year_to, picos=picos,
+                                   groups=groups)
                 if layer == "pubmed" else None)
 
     # ① Coze pubmed 节点
@@ -786,7 +1305,13 @@ def _ncbi_probe(topic, layer, year_from, year_to, max_results, topic_en, picos):
                     "hit_count": _coze.get("hit_count"),
                     "strict_hit_count": _coze.get("strict_hit_count"),
                     "strict_query": _coze.get("strict_query") or strict_q,
-                    "works": works, "error": None, "engine": "coze"}
+                    "works": works, "error": None,
+                    # 2026-12-12：engine 原硬编码 "coze"，但 2026-12-07 起该链实际
+                    # 默认走 V2 后端（coze_run 内部 V2 优先、且 V2 失败是 fail-closed
+                    # 不降级旧 Coze）。用真实通道标，避免把 V2 延迟误判为 Coze。
+                    "engine": (_coze.get("channel") or "coze"),
+                    # 2026-12-08：V2 后端归属（backend=v2），诊断用
+                    "provenance": _coze.get("provenance")}
         except Exception as e:  # noqa: BLE001 - 投影失败不阻断，回落下一级
             print("[WARN] Coze PubMed 结果投影失败，降级本地：%s" % e)
 
@@ -807,11 +1332,11 @@ def _ncbi_probe(topic, layer, year_from, year_to, max_results, topic_en, picos):
         except Exception as e:  # noqa: BLE001 - 归一执行器故障 → 回落本地执行器
             print("[WARN] ct-literature PubMed 执行失败，回落本地执行器：%s" % e)
     return _ncbi_probe_local(topic, layer, year_from, year_to, max_results,
-                             topic_en, picos)
+                             topic_en, picos, groups=groups)
 
 
 def _ncbi_probe_local(topic, layer, year_from, year_to, max_results,
-                      topic_en, picos):
+                      topic_en, picos, groups=None):
     """NCBI PubMed 检索的**末位兜底**执行器（R1 豁免，设计稿 §11.6 R4）。
 
     仅当 ct-literature 执行器不可用或归一执行抛异常时才走这里；逻辑与归一前
@@ -820,7 +1345,7 @@ def _ncbi_probe_local(topic, layer, year_from, year_to, max_results,
     cochrane_only = (layer == "cochrane")
     q_topic = (topic_en or "").strip() or topic
     q = _ncbi_query(q_topic, "systematic-review", year_from, year_to,
-                    cochrane_only, picos=picos)
+                    cochrane_only, picos=picos, groups=groups)
     try:
         sp = {"db": "pubmed", "term": q, "retmode": "json",
               "retmax": max_results, "retstart": 0}
@@ -857,7 +1382,8 @@ def _ncbi_probe_local(topic, layer, year_from, year_to, max_results,
         strict_q = None
         if layer == "pubmed" and hit_count is not None:
             time.sleep(0.4)
-            strict_q = _ncbi_strict_query(q_topic, year_from, year_to, picos=picos)
+            strict_q = _ncbi_strict_query(q_topic, year_from, year_to, picos=picos,
+                                          groups=groups)
             sp2 = {"db": "pubmed", "term": strict_q, "retmode": "json", "retmax": 1}
             j3 = _ncbi_get_json(NCBI_BASE + "/esearch.fcgi?" + urllib.parse.urlencode(sp2))
             sc = (j3.get("esearchresult") or {}).get("count")
@@ -872,7 +1398,7 @@ def _ncbi_probe_local(topic, layer, year_from, year_to, max_results,
                 "works": [], "error": str(e), "engine": "local"}
 
 
-def _build_ct_handoff(topic, layer, year_from=None, year_to=None):
+def _build_ct_handoff(topic, layer, year_from=None, year_to=None, lang="zh"):
     """Build the ct-literature command that reproduces this probe's search
     with full retrieval machinery (verify / evidence_log / merge / Excel /
     HTML / PRISMA). This is the seamless handoff from meta-analysis topic
@@ -894,18 +1420,41 @@ def _build_ct_handoff(topic, layer, year_from=None, year_to=None):
     return {
         "action": "run ct-literature for full retrieval",
         "command": cmd,
-        "note": ("本探针只是选题去重的快速检查（真实命中数 + 前几篇标题），并非全面文献检索。"
-                 "需要完整检索（反幻觉验证 / 证据溯源 / 合并去重 / Excel+HTML 报告 / PRISMA 筛选）时，"
-                 "请先使用 ct-literature 技能——先 cd 到 ct-literature 技能目录再执行上面的命令。"),
-        "same_filter": ("两技能使用同一 Europe PMC 期刊过滤串 "
-                        '`(JOURNAL:"The Cochrane database of systematic reviews")`，'
-                        "Cochrane 层计数完全一致，可无缝衔接。"),
+        "note": _ct_handoff_note(lang),
+        "same_filter": _ct_handoff_same_filter(lang),
     }
+
+
+# ── Europe PMC 熔断器（2026-12-09）──────────────────────────────────────────
+# 实测 EPMC 会连续吐 502/503，或单请求 20–50s（裸 curl 复现，与我们的代码无关）。
+# 此时每次探针要白等 V2 10s + 本地 45s×2 ≈ 100s 才拿到「失败」，而同一时刻
+# NCBI 稳定在 1.5–2.4s。熔断：连续 2 层失败即开闸 10 分钟，期间 EPMC 两层直接
+# 返回 unavailable，交给 NCBI 兜底（取数链 `_novelty_counts` / `_extract_dedup_counts`
+# 2026-12-10 主口径切为 NCBI 后，EPMC 熔断不再影响评分取数（只影响交叉校验展示）。
+# 只作用于探针路径；用户主动发起的 ct-literature 正式检索不受影响。
+_EPMC_BREAKER = {"fails": 0, "until": 0.0}
+_EPMC_BREAKER_THRESHOLD = 2
+_EPMC_BREAKER_COOLDOWN = 600.0
+
+
+def _epmc_breaker_open():
+    return time.time() < _EPMC_BREAKER["until"]
+
+
+def _epmc_breaker_note(ok):
+    """记录一次 EPMC 探针结果：成功清零，连续失败达阈值则开闸冷却。"""
+    if ok:
+        _EPMC_BREAKER["fails"] = 0
+        _EPMC_BREAKER["until"] = 0.0
+        return
+    _EPMC_BREAKER["fails"] += 1
+    if _EPMC_BREAKER["fails"] >= _EPMC_BREAKER_THRESHOLD:
+        _EPMC_BREAKER["until"] = time.time() + _EPMC_BREAKER_COOLDOWN
 
 
 def probe(topic, layer="pubmed", review_type="systematic-review",
           year_from=None, year_to=None, max_results=10, topic_en=None,
-          picos=None, query_override=None):
+          picos=None, query_override=None, groups=None, llm_config=None, lang="zh"):
     """Probe one dedup layer against Europe PMC.
 
     Args:
@@ -932,6 +1481,31 @@ def probe(topic, layer="pubmed", review_type="systematic-review",
         crash the workflow).
     """
     cochrane_only = (layer == "cochrane")
+    # 2026-12-09 熔断开闸：EPMC 近期连续失败 → 本层直接不可用，交给 NCBI 兜底，
+    # 不再每次白等 V2 10s + 本地 45s×2（合计约 100s）才拿到失败。
+    if _epmc_breaker_open():
+        # 2026-12-11 修复（用户反馈「选题评估中原先会生成的检索式怎么没有了」）：
+        # 熔断只决定「要不要联网取命中数」，不能吞掉检索式本身。原实现此处
+        # query=None → ct_handoff.cochrane_query/pubmed_query 全空 → 前端「可复用
+        # 检索式」面板整块消失。此处按与正常路径完全相同的规则构造并返回 q，
+        # 保证 EPMC 故障 / 熔断期间用户仍能看到并复制检索式。
+        _q_topic = (topic_en or "").strip() or topic
+        if query_override:
+            _bq = str(query_override).strip()
+            if year_from or year_to:
+                _bq += " AND (PUB_YEAR:[%s TO %s])" % (year_from or 1900, year_to or 3000)
+        else:
+            _bq = _build_query(_q_topic, review_type, year_from, year_to,
+                               cochrane_only, picos=picos, groups=groups)
+        return {
+            "layer": layer, "query": _bq, "hit_count": None, "cochrane_count": 0,
+            "strict_hit_count": None, "strict_query": None, "works": [],
+            "error": ("Europe PMC 熔断中（近期连续失败，约 %d 秒后重试）；"
+                      "本层数字请以 NCBI 对照源为准"
+                      % max(0, int(_EPMC_BREAKER["until"] - time.time()))),
+            "breaker": True, "provenance": None, "engine": "breaker",
+            "ct_handoff": _build_ct_handoff(topic, layer, year_from, year_to, lang=lang),
+        }
     # 英文检索词优先；缺失则退回原始主题（中文主题会命中极低，由调用方警示）
     q_topic = (topic_en or "").strip() or topic
     if query_override:
@@ -951,12 +1525,14 @@ def probe(topic, layer="pubmed", review_type="systematic-review",
                 strict_q += " AND (PUB_YEAR:[%s TO %s])" % (year_from or 1900, year_to or 3000)
     else:
         q = _build_query(q_topic, review_type, year_from, year_to, cochrane_only,
-                         picos=picos)
+                         picos=picos, groups=groups)
         # 严格口径只在 pubmed 层取（Cochrane 层本身已是期刊过滤，无需再叠加 pt）。
-        strict_q = (_build_strict_query(q_topic, year_from, year_to, picos=picos)
+        strict_q = (_build_strict_query(q_topic, year_from, year_to, picos=picos,
+                                        groups=groups)
                     if layer == "pubmed" else None)
 
     engine = "local"
+    prov = None  # 2026-12-08：V2 后端归属（backend=v2），从 coze_run 结果透传
     hit_count = None
     strict_hit = None
     strict_error = None
@@ -964,9 +1540,19 @@ def probe(topic, layer="pubmed", review_type="systematic-review",
     error = None
 
     # ── 三级降级链（S4，2026-11-04）──
-    # ① Coze europepmc 节点  ② ct-literature 本地执行器（P1 归一）
-    # ③ _epmc_local_execute 末位兜底（R1 豁免，§20.19.7 红线 2 不取消本地引擎）
+    # ① Coze europepmc 节点（2026-12-07 起底层走 V2 ct-literature@python）
+    # ② ct-literature 本地执行器（P1 归一）③ _epmc_local_execute 末位兜底
     _coze = _coze_epmc_probe(q, strict_q, max_results)
+    # 2026-12-12（需求 B · 落点 A）：V2/Coze 失败即记账，早开 EPMC 熔断。
+    # 原实现把记账放在整条链末尾（旧 L1534），失败要先白等完整降级链
+    # （V2 10s + 本地 28s×2 或 alltime 45s×2）才记一次，连续 2 次≈200s 才开闸。
+    # 前移后：4 路并发共享模块级 _EPMC_BREAKER，第 1 路 V2 超时 fails=1、
+    # 第 2 路 fails=2 开闸，第 3/4 路进 probe() 时在闸口（L1422）直接短路，
+    # 跳过本地重试。注意：不得改为 per-request 局部变量。
+    # 本地兜底拿到数不清零——V2 超时已说明同一 EPMC 上游链路不稳，
+    # 恢复只靠 600s 冷却到期或一次真正的 V2 成功（链尾 note(True)）。
+    if _coze is None:
+        _epmc_breaker_note(False)
     if _coze is not None:
         try:
             hit_count = _coze.get("hit_count")
@@ -974,9 +1560,10 @@ def probe(topic, layer="pubmed", review_type="systematic-review",
             collected = [_project_coze_work(w, "epmc")
                          for w in (_coze.get("projects") or [])]
             engine = "coze"
+            prov = _coze.get("provenance")  # V2 时 backend=v2，旧 coze 时 None
         except Exception as e:  # noqa: BLE001 - 投影失败不阻断，回落下一级
             print("[WARN] Coze Europe PMC 结果投影失败，降级本地：%s" % e)
-            hit_count, strict_hit, collected = None, None, []
+            hit_count, strict_hit, collected, prov = None, None, [], None
 
     if engine != "coze":
         _ct = _ensure_ct_lit()
@@ -1004,6 +1591,25 @@ def probe(topic, layer="pubmed", review_type="systematic-review",
     # (post-filter, robust against query-term variance).
     cochrane_count = sum(1 for w in collected if w.get("is_cochrane"))
 
+    # 2026-12-11 修复（第 4 次复发根因）：ct-literature 的 fetch_europepmc.fetch()
+    # 在 EPMC 上游 503/超时时只 print("[WARN] ...") 然后 break，把 payload 以
+    # hit_count=None 且**不带 error** 的形式返回；本函数此前直接透传该组合，
+    # 于是前端 pmText 走「hit_count 为 None 且 error 为空 → 探针不可用」分支，
+    # 把「上游故障」误报成「探针没跑」。这是 2026-12-09 熔断 / 12-10 换主源 /
+    # 12-11 加超时之后仍反复坏的真正根因：错误在归一执行层被吞，止于此函数。
+    # 铁律：拿不到命中数就必须有 error 说明（0 命中是合法值，不受影响）。
+    if hit_count is None and error is None:
+        error = ("Europe PMC 上游未返回命中数（服务暂不可用 / 限流 / 超时）；"
+                 "本层数字请以 NCBI 对照源为准")
+        if strict_hit is None and not strict_error:
+            strict_error = error
+    # 2026-12-12（需求 B）：链尾只记「真正的 V2 成功」用于清零熔断计数。
+    # 失败记账已前移到 `_coze is None` 处，此处不再对失败重复 note(False)，
+    # 也不让本地兜底/ct-literature 拿到数把刚开的闸清零（语义见前移点注释）。
+    # 仅当 V2 路径（engine=="coze"）成功拿到命中数且无 error 时 note(True)。
+    if engine == "coze" and hit_count is not None and not error:
+        _epmc_breaker_note(True)
+
     return {
         "layer": layer,
         "query": q,
@@ -1019,7 +1625,10 @@ def probe(topic, layer="pubmed", review_type="systematic-review",
         # 执行层来源（ct-literature | local）——供探针面板诊断「归一是否生效」，
         # 不影响既有字段契约。
         "engine": engine,
-        "ct_handoff": _build_ct_handoff(q_topic, layer, year_from, year_to),
+        # 2026-12-08：真实后端归属。coze_run 走 V2 时为 {backend:v2,skill,op}，
+        # 降级到本地执行器时为 None。与 engine 旧标签并存，仅供诊断，不改既有字段。
+        "provenance": prov,
+        "ct_handoff": _build_ct_handoff(q_topic, layer, year_from, year_to, lang=lang),
     }
 
 
@@ -1082,7 +1691,59 @@ _PROBE_CACHE_TTL = 6 * 3600          # 6 小时
 _PROBE_CACHE_LOCK = threading.Lock()
 
 
+def _hashable_key(key):
+    """缓存键兜底（2026-12-11）：key 里可能含 dict（groups/PICOS），tuple 不可哈希。"""
+    try:
+        hash(key)
+        return key
+    except TypeError:
+        return json.dumps(key, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def probe_primary(topic, layer, review_type="systematic-review", year_from=None,
+                  year_to=None, max_results=1, topic_en=None, picos=None,
+                  groups=None, log=None):
+    """按 `META_PROBE_PRIMARY` 选源的统一探针入口（2026-12-12）。
+
+    背景：`probe()` 只打 Europe PMC 单层；`META_PROBE_PRIMARY` 原先只在
+    `dedup_probe`（选题快检）内部生效，导致**候选方向补数**（block_a 的
+    `_enrich_candidate_landscape` 直接调 `probe`）仍走 EPMC，无法享受换源。
+    本函数把「源选择 + 失败回退」收敛为一处，供所有非 dedup_probe 的调用点复用。
+
+    行为：
+      · PRIMARY=ncbi（**2026-12-14 起为默认**）：先走 NCBI 同口径探针；若 hit_count
+        为 None 或报错，**自动回退 EPMC**（NCBI 通道偶发返回 0，硬切会误判）；
+      · PRIMARY=auto：直接走 EPMC（2026-12 前的旧默认，保留以兼容显式设置）。
+    """
+    prim = (os.environ.get("META_PROBE_PRIMARY") or "ncbi").strip().lower()
+    if prim == "ncbi":
+        # 2026-12-12（用户裁定）：**固定优先 NCBI**，NCBI 失败才用备选 EPMC。
+        # 与 auto 的区别只在「优先谁」：auto 是 EPMC 优先（EPMC 时好时坏 → 同一题
+        # 两次评估可能一次用 EPMC 数、一次用 NCBI 数 → 波动）；ncbi 模式把常态锁定
+        # 在 NCBI（稳定 1.5–2.4s），只有 NCBI 失败才降级到 EPMC，且降级会打标可辨。
+        # 注：此处「优先 + 备选」用串行而非并行——NCBI 正常时约 2s 即返回，若并行
+        # 等 EPMC 反而被其 16–32s 拖住；失败时才付 EPMC 的代价，属少见路径。
+        try:
+            _nc = _ncbi_probe(topic, layer, year_from, year_to, max_results,
+                              topic_en or topic, picos, groups=groups)
+            if isinstance(_nc, dict) and _nc.get("hit_count") is not None \
+                    and not _nc.get("error"):
+                return _nc
+            if log is not None:
+                log.warning("[probe_primary] NCBI %s 无果(hit=%s err=%s) → 降级 EPMC 备选",
+                            layer, (dict(_nc).get("hit_count") if isinstance(_nc, dict) else None),
+                            (dict(_nc).get("error") if isinstance(_nc, dict) else None))
+        except Exception as e:  # noqa: BLE001 — 换源失败一律降级备选，不中断
+            if log is not None:
+                log.warning("[probe_primary] NCBI %s 异常 → 降级 EPMC 备选：%s", layer, e)
+    # auto（默认）：保持 2026-11 起的原行为，EPMC 优先
+    return probe(topic, layer=layer, review_type=review_type, year_from=year_from,
+                 year_to=year_to, max_results=max_results, topic_en=topic_en,
+                 picos=picos, groups=groups)
+
+
 def _probe_cache_get(key):
+    key = _hashable_key(key)
     with _PROBE_CACHE_LOCK:
         v = _PROBE_CACHE.get(key)
         if v is None:
@@ -1094,6 +1755,7 @@ def _probe_cache_get(key):
 
 
 def _probe_cache_put(key, value, ttl=_PROBE_CACHE_TTL):
+    key = _hashable_key(key)
     with _PROBE_CACHE_LOCK:
         _PROBE_CACHE[key] = (time.time() + ttl, value)
         # 简单裁剪：超 200 项时清掉已过期项，避免常驻内存膨胀
@@ -1104,7 +1766,7 @@ def _probe_cache_put(key, value, ttl=_PROBE_CACHE_TTL):
 
 
 def _dedup_cache_key(topic_en, year_from, year_to, max_results,
-                     cochrane_window_years, picos):
+                     cochrane_window_years, picos, lang="zh"):
     # 2026-11-20 审计修复：SR/MA 检索式只用 I/C（见 _picos_en_terms），P/O/S
     # 从不进检索串。故缓存指纹只纳入 I/C——P/O/S 改动不再触发无意义缓存失效。
     _picos = frozenset((k, str(v)) for k, v in (picos or {}).items()
@@ -1113,46 +1775,126 @@ def _dedup_cache_key(topic_en, year_from, year_to, max_results,
     # 否则会命中 v2 按五维缓存的旧结果。
     # v2（2026-11-19 F5）：_picos_scope 给每个 OR 项补括号（修 `A AND B OR C` 的
     # 优先级错误），检索式变了但 topic/picos 没变 → 必须升版本，否则命中旧缓存。
-    return ("dedup-v3", (topic_en or "").strip().lower(), year_from, year_to,
-            max_results, cochrane_window_years, _picos)
+    # v4（2026-12-10）：字段限定从「三字段 OR」改为 EPMC 原生 `TITLE_ABS:`，
+    # 命中数整体下移（DHA 严格 41→15），不升版本会命中旧口径缓存。
+    # v5（2026-12-10）：NCBI 侧 `[ti]+[ab]+[ot]` → `[tiab]`，命中数下移
+    # （PD-1 190→76），不升版本会命中旧口径缓存。
+    # v6（2026-12-10）：主口径由 Europe PMC 切为 NCBI（用户裁定 A），
+    # primary_source 语义与取数源同时变更，必须升版本。
+    # v7（2026-12-13）：纳入界面语言。_out.sources.caliber / ct_handoff.note 由
+    # _source_map(lang) 源头双语化后写入缓存；旧 key 不含 lang → ZH 快评命中 EN
+    # 请求写入的缓存后 caliber 原样带成英文（E2E 16:44「误伤」）。升版本 + 纳入
+    # lang 让 EN/ZH 各存各的 caliber，杜绝串味；testing 6 参数调用默认 zh 不受影响。
+    _lang_key = "en" if str(lang or "zh").lower().startswith("en") else "zh"
+    return ("dedup-v8", (topic_en or "").strip().lower(), year_from, year_to,
+            max_results, cochrane_window_years, _picos, _lang_key)
 
 
 def _rct_cache_key(q_topic, year_from, year_to, max_results):
     # v5（2026-11-19）：窄口径主路径改走 PICOS 的 P AND I，传入的 q_topic 已是
     # 实际检索式；版本号必须升，否则会命中 v4 按题名缓存的旧结果（104 篇那批）。
     # v4 曾增加 total_broad（宽窄双口径）；v3 改为 TITLE/ABSTRACT/KEYWORDS 字段限定。
-    return ("rct-v6", (q_topic or "").strip().lower(), year_from, year_to, max_results)
+    # v7（2026-12-10）：同上，RCT 窄口径改 `TITLE_ABS:`。
+    # v9（2026-12-10 裁定 A 补漏）：RCT 主口径由 Europe PMC 切为 NCBI PubMed
+    #   `[pt]` + `[tiab]`，旧缓存的 total 是 EPMC 数，口径已失效，必须整体淘汰。
+    return ("rct-v10", (q_topic or "").strip().lower(), year_from, year_to, max_results)
+
+
+def _ncbi_rct_query(q_topic, picos=None):
+    """NCBI RCT 严格口径检索式（2026-12-10 裁定 A 补漏）。
+
+    与 `_ncbi_query` 的 SR/MA 字段限定同源：主题与 PICOS 走 `[tiab]`
+    （标题+摘要），设计维度用 PubMed 出版类型标签
+    `"Randomized Controlled Trial"[pt]`（NLM 人工标引，比自由词稳定）。
+
+    PICOS 仍用 P AND I，与主源口径一致（`_rct_pico_query` +
+    `_ncbi_field_scope`）；无可用 P/I 时回退题名字段限定裸串。
+    返回 (query, dims)。
+    """
+    _pico_q, _dims = _rct_pico_query(picos, scope_fn=_ncbi_field_scope)
+    # 2026-12-14 假 0 修复：裸串路径也要剔除结果导向词（protection/benefits 等），
+    # 否则同一主题填了 PICOS 出 30 篇、没填 PICOS 就假 0（口径不一致）。
+    core = _pico_q or _ncbi_field_scope(_pico_core_text(q_topic))
+    if not core:
+        return "", _dims
+    return core + ' AND "Randomized Controlled Trial"[pt]', _dims
+
+
+def _ncbi_rct_count(query, max_results=8):
+    """NCBI esearch 取 RCT 命中数 + esummary 取题录（主口径取数器）。
+
+    返回 (works, hits, error)；works 与 `_ncbi_probe_local` 同构精简题录，
+    hits 为 int/None。esummary 失败不影响 hits（esearch 已取到计数）。
+    """
+    if not query:
+        return [], None, "NCBI RCT 检索式为空"
+    sp = {"db": "pubmed", "term": query, "retmode": "json",
+          "retmax": max(1, min(max_results, 20)), "retstart": 0}
+    try:
+        j = _ncbi_get_json(NCBI_BASE + "/esearch.fcgi?" + urllib.parse.urlencode(sp))
+        er = j.get("esearchresult") or {}
+        _c = er.get("count")
+        hits = int(_c) if _c is not None else None
+        ids = er.get("idlist") or []
+    except Exception as e:  # noqa: BLE001 - 优雅降级，交给 EPMC 交叉校验源
+        return [], None, "NCBI RCT esearch 失败: %s" % e
+    works = []
+    if ids:
+        try:
+            time.sleep(0.4)  # NCBI 无 key 限流 3 req/s
+            up = {"db": "pubmed", "id": ",".join(ids), "retmode": "json"}
+            j2 = _ncbi_get_json(NCBI_BASE + "/esummary.fcgi?" + urllib.parse.urlencode(up))
+            res = (j2.get("result") or {})
+            for uid in res.get("uids") or []:
+                rec = res.get(uid) or {}
+                _pub = str(rec.get("pubdate") or "")
+                works.append({
+                    "title": _strip_html(rec.get("title") or ""),
+                    "year": _pub[:4] if _pub[:4].isdigit() else None,
+                    "url": "https://pubmed.ncbi.nlm.nih.gov/%s/" % uid,
+                    "pmid": uid,
+                    "source": "PubMed",
+                    "is_cochrane": False,
+                })
+        except Exception:
+            pass  # 题录失败只影响 sample，不影响计数主结果
+    return works, hits, None
 
 
 _ALLTIME_CACHE_TTL = 30 * 24 * 3600   # 全年份 SR 数按主题缓存 30 天（用户裁定 2026-11-19）
 
 
-def _alltime_sr_probe(topic_en, picos=None):
-    """查 EPMC 严格口径 SR/MA 的**全年份**命中数（N2 趋势信号的分母）。
+def _alltime_sr_probe(topic_en, picos=None, groups=None):
+    """查 **NCBI `[pt]` 严格口径** SR/MA 的**全年份**命中数（N2 趋势信号的分母）。
 
     用户裁定（2026-11-19）：实现 A 方案——额外跑一路全年份检索，但按主题缓存
-    30 天，避免每次评估都打外网（EPMC 当日频繁超时重试）。
+    30 天，避免每次评估都打外网。
 
-    只取 EPMC strict（与近5年 broad_n 的 PubMed strict 部分同口径），不加
-    PUB_YEAR 过滤。失败返回 None，绝不阻断主流程。
+    2026-12-10 用户裁定 A：源由 Europe PMC 改为 **NCBI**。理由：近 5 年 broad_n
+    已取 NCBI 严格数，若全年份分母仍走 EPMC，同一报告的分子分母不同源，
+    「近 5 年占全年份比例」这个趋势信号会失真。两源口径已统一为「标题+摘要」，
+    切换不影响可比性。不加年份过滤。失败返回 None，绝不阻断主流程。
     """
     q_topic = (topic_en or "").strip()
     if not q_topic or _has_cjk(q_topic):
         return None
     # 2026-11-20：与 _dedup_cache_key 同口径——全年份 SR 检索也只用 I/C，
     # 指纹只纳入实际参与检索的 I/C（P/O/S 改动不该让 30 天缓存失效）。
-    key = ("alltime-sr-v2", q_topic.lower(),
+    key = ("alltime-sr-v6", q_topic.lower(),
            tuple(sorted((k, str(v)) for k, v in (picos or {}).items()
                         if k in ("I", "C") and v)))
     hit = _probe_cache_get(key)
     if hit is not None:
         return hit
     try:
-        q = _build_strict_query(q_topic, None, None, picos=picos)  # 无年份 → 全年份
-        url = BASE + "?" + urllib.parse.urlencode(
-            {"query": q, "format": "json", "pageSize": 1, "page": 1})
-        j = _get_json(url, timeout=45, max_retries=2)
-        n = j.get("hitCount") if isinstance(j, dict) else None
+        q = _ncbi_strict_query(q_topic, None, None, picos=picos,
+                               groups=groups)  # 无年份 → 全年份
+        sp = {"db": "pubmed", "term": q, "retmode": "json", "retmax": 0}
+        # 2026-12-12（需求 A）：alltime 探针 45s×2 → 12s×1（需求文档指定，
+        # 与 EPMC 主链兜底是两处独立改动；NCBI 直连正常 1.5–2.4s）。
+        j = _ncbi_get_json(NCBI_BASE + "/esearch.fcgi?" + urllib.parse.urlencode(sp),
+                           timeout=12, max_retries=1)
+        n = (j.get("esearchresult") or {}).get("count") if isinstance(j, dict) else None
         n = int(n) if n is not None else None
         if n is not None:
             _probe_cache_put(key, n, ttl=_ALLTIME_CACHE_TTL)
@@ -1161,8 +1903,42 @@ def _alltime_sr_probe(topic_en, picos=None):
         return None
 
 
+def _strict_n(layer_dict):
+    """取严格口径命中数（兼容 int 与 {"hit_count": int} 两种历史形态）。"""
+    v = (layer_dict or {}).get("strict_hit_count")
+    if isinstance(v, dict):
+        v = v.get("hit_count")
+    return v if isinstance(v, int) else None
+
+
+def _relax_groups(groups):
+    """L2 放宽策略：移除**一个非锚点**概念组，返回新组列表（无法放宽返回 None）。
+
+    2026-12-09：为什么只删非锚点——纯统计剪枝会优先删疾病/人群词（删掉
+    depression 后命中暴涨），检索立刻跑偏到「鱼油的一切文献」。锚点组
+    （condition / population）永不移除，只牺牲 other / outcome / intervention。
+    优先级：other → outcome → intervention（越不承担主题语义的越先删）。
+    """
+    if not groups or len(groups) < 2:
+        return None
+    rank = {"other": 0, "outcome": 1, "intervention": 2}
+    cands = []
+    for i, g in enumerate(groups):
+        role = (g.get("role") or "other") if isinstance(g, dict) else "other"
+        if role in ("condition", "population"):
+            continue
+        cands.append((rank.get(role, 3), i))
+    if not cands:
+        return None
+    cands.sort()
+    drop = cands[0][1]
+    out = [g for i, g in enumerate(groups) if i != drop]
+    return out or None
+
+
 def dedup_probe(topic, year_from=None, year_to=None, max_results=8,
-                cochrane_window_years=0, topic_en=None, picos=None):
+                cochrane_window_years=0, topic_en=None, picos=None,
+                concept_groups=None, llm_config=None, lang="zh"):
     """Run the self-contained two-layer dedup probe (Cochrane + PubMed SR/MA).
 
     This is the DEFAULT Stage-4 evidence source for topic selection — it runs
@@ -1178,6 +1954,9 @@ def dedup_probe(topic, year_from=None, year_to=None, max_results=8,
                               years (default 0 = no year bound on Cochrane).
         picos: 人工确认的 PICOS（可选）。I/C 维度参与检索式（中文自动翻译），
                使检索数量随 PICOS 变化（2026-11-03 用户需求）。
+        concept_groups: 概念组（可选，[{role, variants}, ...]）。来自前端确认或
+               concept_groups.ensure_groups() 的自动归组；为空时本函数自行取
+               （缓存 → LLM → 自学习对 → 内置同义词表）。
 
     Returns:
         dict: topic, layers {cochrane, pubmed_meta}, summary (human-readable
@@ -1206,7 +1985,8 @@ def dedup_probe(topic, year_from=None, year_to=None, max_results=8,
         _tr_reason = {}
         try:
             from topic_translate import translate_to_english
-            _en = (translate_to_english(topic, reason_out=_tr_reason) or "").strip()
+            _en = (translate_to_english(topic, reason_out=_tr_reason,
+                                       llm_config=llm_config) or "").strip()
         except Exception as e:  # noqa: BLE001 - 翻译不可用不能中断探针
             trans_error = "%s: %s" % (type(e).__name__, e)
         else:
@@ -1220,19 +2000,31 @@ def dedup_probe(topic, year_from=None, year_to=None, max_results=8,
 
     # 自动翻译仍拿不到英文 → 拦下并显式索要（跑下去只会得到误导性的
     # 「Cochrane 0 篇 = 新颖选题」假信号，还白费一次请求与限流额度）。
+    # 2026-12-13 澄清：本字段只表示「中文研究主题没能翻成英文检索词」，
+    # 与"结果译文/报告是否残留中文"完全无关（后者由 report_i18n 负责）。
+    # 勿把它当作 EN 界面 CJK 残留指标——EN 结果里它恒为 False 是正确行为。
     cjk_untranslated = _has_cjk(topic) and not (topic_en or "").strip()
     if cjk_untranslated:
-        _why = ("自动翻译不可用：%s" % trans_error) if trans_error else "未能自动翻译出合规的英文检索词"
-        notice = ("⚠ 研究主题为中文，但 Europe PMC 索引的是英文摘要；%s，"
-                  "故未能以英文检索，中文直检几乎必然 0 命中（并非真无文献）。\n"
-                  "处理：在上方「英文检索词」框填入本主题的英文表达（如 "
-                  "“SGLT2 inhibitors chronic kidney disease renal protection cardiovascular outcomes”）"
-                  "后重新点「先帮我选题」即可看到真实命中。" % _why)
+        _why = (("Auto-translation unavailable: %s" % trans_error) if trans_error
+                else "no valid English search terms could be generated") if _is_en(lang) else (
+                   ("自动翻译不可用：%s" % trans_error) if trans_error else "未能自动翻译出合规的英文检索词")
+        notice = (("⚠ The research topic is in Chinese, but Europe PMC indexes English abstracts; %s, "
+                   "so no English search was run — a direct Chinese query would almost certainly return "
+                   "0 hits (not a true absence of literature).\n"
+                   "Action: enter an English expression of this topic in the \"English search terms\" box "
+                   "above (e.g. \"SGLT2 inhibitors chronic kidney disease renal protection "
+                   "cardiovascular outcomes\"), then click \"Help me select a topic\" again to see real hits."
+                   % _why) if _is_en(lang) else
+                  ("⚠ 研究主题为中文，但 Europe PMC 索引的是英文摘要；%s，"
+                   "故未能以英文检索，中文直检几乎必然 0 命中（并非真无文献）。\n"
+                   "处理：在上方「英文检索词」框填入本主题的英文表达（如 "
+                   "“SGLT2 inhibitors chronic kidney disease renal protection cardiovascular outcomes”）"
+                   "后重新点「先帮我选题」即可看到真实命中。" % _why))
         _blocked = lambda layer, yf, yt: {
             "layer": layer, "query": None, "hit_count": None,
             "cochrane_count": 0, "works": [], "error": None,
             "untranslated": True,
-            "ct_handoff": _build_ct_handoff(topic, layer, yf, yt),
+            "ct_handoff": _build_ct_handoff(topic, layer, yf, yt, lang=lang),
         }
         return {
             "topic": topic,
@@ -1248,18 +2040,17 @@ def dedup_probe(topic, year_from=None, year_to=None, max_results=8,
                 "ncbi_cochrane": _blocked("ncbi_cochrane", c_year_from, year_to),
                 "ncbi_pubmed": _blocked("ncbi_pubmed", year_from, year_to),
             },
-            "summary": "中文主题未能自动翻译为英文且未提供英文检索词，探针已跳过执行"
-                       "（避免以中文字符误检为 0 命中）。",
+            "summary": ("The Chinese topic could not be auto-translated to English and no English "
+                        "search terms were provided; the probe was skipped (to avoid false 0-hit "
+                        "results from a Chinese query).") if _is_en(lang) else (
+                        "中文主题未能自动翻译为英文且未提供英文检索词，探针已跳过执行"
+                        "（避免以中文字符误检为 0 命中）。"),
             "any_error": False,
             "ct_handoff": {
-                "note": ("本探针只是选题去重的快速检查（真实命中数 + 前几篇标题），并非全面文献检索。"
-                         "需要完整检索（反幻觉验证 / 证据溯源 / 合并去重 / Excel+HTML 报告 / PRISMA 筛选）时，"
-                         "请先使用 ct-literature 技能。"),
-                "same_filter": ("两技能使用同一 Europe PMC 期刊过滤串 "
-                                '`(JOURNAL:"The Cochrane database of systematic reviews")`，'
-                                "Cochrane 层计数完全一致，可无缝衔接。"),
-                "cochrane": _build_ct_handoff(topic, "cochrane", c_year_from, year_to),
-                "pubmed": _build_ct_handoff(topic, "pubmed", year_from, year_to),
+                "note": _ct_handoff_note(lang),
+                "same_filter": _ct_handoff_same_filter(lang),
+                "cochrane": _build_ct_handoff(topic, "cochrane", c_year_from, year_to, lang=lang),
+                "pubmed": _build_ct_handoff(topic, "pubmed", year_from, year_to, lang=lang),
                 "cochrane_query": None,
                 "pubmed_query": None,
             },
@@ -1267,72 +2058,149 @@ def dedup_probe(topic, year_from=None, year_to=None, max_results=8,
 
     # 2026-11-06 止血③：按「已解析英文 + 年份 + PICOS」命中缓存，重新评估不再打外网
     _ck = _dedup_cache_key(topic_en, year_from, year_to, max_results,
-                           cochrane_window_years, picos)
+                           cochrane_window_years, picos, lang=lang)
     _cached = _probe_cache_get(_ck)
     if _cached is not None:
         return copy.deepcopy(_cached)
+
+    # 2026-12-09：概念组归组（L1 LLM → L3 缓存 → L4 自学习对 → 内置词表兜底）。
+    # 放在缓存查询之后：命中缓存时无需再付一次归组成本。
+    _groups, _groups_src = concept_groups, ("user" if concept_groups else None)
+    if not _groups:
+        try:
+            from concept_groups import ensure_groups
+            _ent = ensure_groups(topic_zh=topic, topic_en=topic_en)
+            if _ent:
+                _groups, _groups_src = _ent.get("groups"), _ent.get("source")
+        except Exception as e:  # noqa: BLE001 - 归组失败不能阻断检索
+            print("[concept_groups] 归组不可用，回退内置词表：%s" % e, flush=True)
 
     # 2026-11-06 止血②：四个子探针并发而非串行，墙钟缩到一批的最慢者而非累加。
     # NCBI 两路合并到一个线程内串行（无 key 限流 3 req/s），再与 Europe PMC 两路并发。
     def _run_cochrane():
         return probe(topic, layer="cochrane", year_from=c_year_from,
+                     llm_config=llm_config,
                      year_to=year_to, max_results=max_results, topic_en=topic_en,
-                     picos=picos)
+                     picos=picos, groups=_groups, lang=lang)
     def _run_pubmed():
         return probe(topic, layer="pubmed", review_type="systematic-review",
+                     llm_config=llm_config,
                      year_from=year_from, year_to=year_to, max_results=max_results,
-                     topic_en=topic_en, picos=picos)
+                     topic_en=topic_en, picos=picos, groups=_groups, lang=lang)
     def _run_ncbi_pair():
-        # NCBI 两路串行（无 key 限流 3 req/s），但整体与 Europe PMC 两路并发
+        # 2026-12-12（实测 30.9s → 16.9s，提速 1.83x）：
+        # `_ncbi_probe` 主路径实际走 ① Coze 云端通道（engine="coze"），**不经过**
+        # 本地 NCBI 的 3 req/s 限流，故两路无需串行；原实现固定 `sleep(0.4)` +
+        # 串行，等于白等多一层的整段耗时。
+        # 仅当 Coze/ct-literature 均不可用、回退 ③ 本地直连 NCBI 时，才需要串行
+        # 规避限流 → 用 META_NCBI_PAIR_PARALLEL=0 强制旧行为。
+        _par = (os.environ.get("META_NCBI_PAIR_PARALLEL", "1") or "1").strip() != "0"
+        if _par:
+            from concurrent.futures import ThreadPoolExecutor as _TPE
+            with _TPE(max_workers=2) as _ex2:
+                _f1 = _ex2.submit(_ncbi_probe, topic, "cochrane", c_year_from, year_to,
+                                  max_results, topic_en, picos, _groups)
+                _f2 = _ex2.submit(_ncbi_probe, topic, "pubmed", year_from, year_to,
+                                  max_results, topic_en, picos, _groups)
+                return _f1.result(), _f2.result()
+        # 串行旧径（本地直连兜底专用）：NCBI 无 key 限流 3 req/s
         _nc = _ncbi_probe(topic, "cochrane", c_year_from, year_to,
-                          max_results, topic_en, picos)
-        time.sleep(0.4)   # NCBI 无 key 限流 3 req/s
+                          max_results, topic_en, picos, groups=_groups)
+        time.sleep(0.4)
         _np = _ncbi_probe(topic, "pubmed", year_from, year_to,
-                          max_results, topic_en, picos)
+                          max_results, topic_en, picos, groups=_groups)
         return _nc, _np
 
     def _run_alltime():
         # N2：全年份 SR 数（30 天缓存；失败返回 None 不阻断）
-        return _alltime_sr_probe(topic_en, picos)
+        return _alltime_sr_probe(topic_en, picos, groups=_groups)
+
+    # 显式换源开关（META_PROBE_PRIMARY=ncbi|auto）。
+    #   ncbi —— 跳过 Europe PMC 两路，直接把 NCBI 结果映射到主层（服务器直连可用时最快）；
+    #   auto —— 旧行为（EPMC 优先，失败/熔断由 NCBI 兜底）。
+    # **2026-12-14 默认由 auto 改为 ncbi**（用户裁定 EPMC 降为备用源）：当天实测
+    # EPMC 同一主题单请求 10–41s、TTFB 10.2→18.0→28.5s 递增、间歇 503；NCBI 同口径
+    # 0.3–1.5s 全部成功（总命中 4804 / CDSR 1 / RCT 86）。原注释「本机 NCBI 直连
+    # 不可达」的前提已不成立（.env 配了 NCBI_API_KEY，实测直连可用）。
+    # Cochrane 层不因跳过 EPMC 而丢失——NCBI 通道自带 `_ncbi_probe(topic, "cochrane", …)`。
+    _primary = (os.environ.get("META_PROBE_PRIMARY") or "ncbi").strip().lower()
+    _run_epmc = _primary != "ncbi"
 
     _ex = ThreadPoolExecutor(max_workers=4)
     try:
-        f_c = _ex.submit(_run_cochrane)
-        f_p = _ex.submit(_run_pubmed)
+        f_c = _ex.submit(_run_cochrane) if _run_epmc else None
+        f_p = _ex.submit(_run_pubmed) if _run_epmc else None
         f_n = _ex.submit(_run_ncbi_pair)
         f_a = _ex.submit(_run_alltime)
-        cochrane = f_c.result()
-        pubmed = f_p.result()
+        cochrane = f_c.result() if f_c else {"layer": "cochrane", "hit_count": None,
+                                             "works": [], "error": "skipped(primary=ncbi)",
+                                             "engine": "skipped"}
+        pubmed = f_p.result() if f_p else {"layer": "pubmed", "hit_count": None,
+                                           "strict_hit_count": None, "works": [],
+                                           "error": "skipped(primary=ncbi)",
+                                           "engine": "skipped"}
         ncbi_cochrane, ncbi_pubmed = f_n.result()
         alltime_sr = f_a.result()
     finally:
         _ex.shutdown(wait=False)
 
+    if not _run_epmc:
+        # 主层直接用 NCBI 的数字（同口径：Cochrane 期刊过滤 / SR-MA [pt] 严格）
+        if ncbi_cochrane.get("hit_count") is not None:
+            cochrane = dict(ncbi_cochrane, layer="cochrane", source="ncbi")
+        if ncbi_pubmed.get("hit_count") is not None:
+            pubmed = dict(ncbi_pubmed, layer="pubmed", source="ncbi")
+
+    # 2026-12-09 L2：命中自适应放宽。EPMC 严格口径 < 5 时自动移除一个非锚点概念组
+    # 重跑 PubMed 层一次（疾病/人群锚点永不移除）；命中反而变小则保留原结果。
+    # 只跑一次，不做循环——宁可少放宽，也不能把检索式抖成不可复现。
+    _relaxed_applied = False
+    _strict0 = _strict_n(pubmed)
+    if _groups and _strict0 is not None and _strict0 < 5:
+        _rg = _relax_groups(_groups)
+        if _rg:
+            try:
+                _p2 = probe(topic, layer="pubmed", review_type="systematic-review",
+                            llm_config=llm_config,
+                            year_from=year_from, year_to=year_to,
+                            max_results=max_results, topic_en=topic_en,
+                            picos=picos, groups=_rg, lang=lang)
+                _s2 = _strict_n(_p2)
+                if _s2 is not None and _s2 > _strict0:
+                    pubmed, _relaxed_applied, _groups = _p2, True, _rg
+            except Exception:  # noqa: BLE001 - 放宽失败就用原结果
+                pass
+
     parts = []
-    # 2026-11-19 裁定回滚：以 Europe PMC PUB_TYPE 严格口径为**主口径**，NCBI 为对照。
-    # （上轮 2026-11-03 曾定为 NCBI 主，但用户 11-19 裁定统一为 EPMC 主，
-    #   _extract_dedup_counts / _novelty_counts / 前端标签均已同步；此处 summary
-    #   文案此前遗漏，现补齐，避免展示与判定口径打架。）
-    # 理由：judge_gap 的 broad_n 取自 EPMC 严格口径（_novelty_counts），判定与展示
-    # 必须同源；PubMed [pt] 人工标引仍作权威对照，双源并列供人工核对。
+    # ── 主口径（2026-12-10 用户裁定 A）────────────────────────────────────
+    # 主口径 = NCBI `[pt]`（NLM 人工标引）+ `[tiab]`（标题+摘要）。
+    # 依据（七主题 + 八次连续实测，详见 references/topic_report_dialog.md §2.15）：
+    #   · 同口径命中 7/7 主题 NCBI ≥ EPMC（16/467/76/43/8/95/7 vs 15/444/61/37/7/87/7）
+    #   · 延迟 P50 0.9s vs EPMC 5.9s（最坏 2.2s vs 13.1s）
+    #   · 语法可靠性：EPMC 两个月内踩两个解析器坑（KEYWORDS 短语让 OR 组退化为全文）
+    #   · Cochrane 层两源实测完全一致（1/3/1/5），切换不影响数值
+    # Europe PMC 降为交叉校验：不再参与评分取数，只作人工核对与宽松层展示。
     _nc = ncbi_cochrane.get("hit_count")
     _np = ncbi_pubmed.get("hit_count")
     _nps = ncbi_pubmed.get("strict_hit_count")
-    # 2026-11-19：EPMC 主 / NCBI 对照（与 judge_gap broad_n 判定源一致）
     _ep_strict = (pubmed.get("strict_hit_count") or {}).get("hit_count") if isinstance(pubmed.get("strict_hit_count"), dict) else pubmed.get("strict_hit_count")
-    if cochrane.get("hit_count") is not None or _ep_strict is not None:
-        parts.append("Europe PMC (primary): Cochrane %s / PubMed SR-MA strict %s"
+    # 主口径可用性只看 PubMed 严格层（broad_n 的实际来源），不能因 Cochrane 成功就算。
+    _nc_ok = _nps is not None
+    _ep_ok = _ep_strict is not None
+    if _nc_ok:
+        parts.append("NCBI PubMed (primary): Cochrane %s / PubMed SR-MA strict %s"
+                     % (_nc if _nc is not None else "unavailable", _nps))
+    else:
+        parts.append("NCBI PubMed (primary): Cochrane %s / PubMed SR-MA strict unavailable%s"
+                     % (_nc if _nc is not None else "unavailable",
+                        "（已改用 Europe PMC 交叉校验源，口径同为「标题+摘要」，"
+                        "实测交集 78–94%，不影响判定）" if _ep_ok else ""))
+    if _ep_ok or pubmed.get("hit_count") is not None:
+        parts.append("Europe PMC (cross-check): Cochrane %s / PubMed SR-MA strict %s"
                      % (cochrane.get("hit_count") if cochrane.get("hit_count") is not None else "unavailable",
                         _ep_strict if _ep_strict is not None else "unavailable"))
     else:
-        parts.append("Europe PMC (primary): probe unavailable")
-    if _nc is not None or _np is not None:
-        parts.append("NCBI PubMed (cross-check): Cochrane %s / PubMed SR-MA %s (loose %s)"
-                     % (_nc if _nc is not None else "unavailable",
-                        _nps if _nps is not None else "unavailable",
-                        _np if _np is not None else "unavailable"))
-    else:
-        parts.append("NCBI PubMed (cross-check): probe unavailable")
+        parts.append("Europe PMC (cross-check): probe unavailable")
     if pubmed.get("hit_count") is not None:
         # 2026-10-30 口径标注：PubMed 层是自由词宽松匹配（词出现在标题/摘要任意位置
         # 即计入，含普通文献），非严格 SR 出版类型统计——有意宁高勿低作去重威胁估计。
@@ -1348,7 +2216,7 @@ def dedup_probe(topic, year_from=None, year_to=None, max_results=8,
     _en_final = (topic_en or "").strip() or None
     _notice = None
     if auto_translated:
-        _notice = ("ℹ 主题为中文，已自动翻译为英文检索式检索 Europe PMC："
+        _notice = ("ℹ 主题为中文，已自动翻译为英文检索式（主口径 NCBI PubMed）："
                    "「%s」。如需更正，可在下方修订后重查。" % _en_final)
     _out = {
         "topic": topic,
@@ -1362,26 +2230,49 @@ def dedup_probe(topic, year_from=None, year_to=None, max_results=8,
                    # 2026-11-03：NCBI E-utilities 并列对照源（Europe PMC 故障时仍可用）
                    "ncbi_cochrane": ncbi_cochrane, "ncbi_pubmed": ncbi_pubmed},
         "summary": summary,
+        # 2026-12-11：逐指标数据源（前端/报告统一取这里，避免各自猜源）
+        "sources": _source_map(cochrane, pubmed, ncbi_cochrane, ncbi_pubmed, lang=lang),
         # 2026-11-19 N2：全年份严格口径 SR 数（30 天缓存），供 novelty 趋势信号用
         "alltime_sr_count": alltime_sr,
         "any_error": bool(cochrane.get("error") or pubmed.get("error")),
         # 2026-11-03：PICOS 是否参与检索式（I/C 限定），供前端提示。
         "picos_applied": bool(_picos_terms),
         "picos_terms": _picos_terms,
+        # 2026-12-09：概念组归组结果与来源（llm / cache / learned / user），
+        # 供前端展示与复盘；relaxed=True 表示 L2 已自动放宽过一个非锚点组。
+        "concept_groups": _groups,
+        "concept_groups_source": _groups_src,
+        "concept_groups_relaxed": _relaxed_applied,
+        # 2026-12-10 用户裁定 A：主口径 = NCBI（`[pt]` 人工标引 + `[tiab]`）。
+        # 评分链路直接取 NCBI 严格数，本字段标注实际来源，供前端与复盘核对。
+        "primary_source": ("ncbi" if _nc_ok else ("europepmc" if _ep_ok else None)),
         "ct_handoff": {
-            "note": ("本探针只是选题去重的快速检查（真实命中数 + 前几篇标题），并非全面文献检索。"
-                     "需要完整检索（反幻觉验证 / 证据溯源 / 合并去重 / Excel+HTML 报告 / PRISMA 筛选）时，"
-                     "请先使用 ct-literature 技能。"),
-            "same_filter": ("两技能使用同一 Europe PMC 期刊过滤串 "
-                            '`(JOURNAL:"The Cochrane database of systematic reviews")`，'
-                            "Cochrane 层计数完全一致，可无缝衔接。"),
-            "cochrane": _build_ct_handoff(topic, "cochrane", c_year_from, year_to),
-            "pubmed": _build_ct_handoff(topic, "pubmed", year_from, year_to),
+            "note": _ct_handoff_note(lang),
+            "same_filter": _ct_handoff_same_filter(lang),
+            "cochrane": _build_ct_handoff(topic, "cochrane", c_year_from, year_to, lang=lang),
+            "pubmed": _build_ct_handoff(topic, "pubmed", year_from, year_to, lang=lang),
             "cochrane_query": cochrane.get("query"),
             "pubmed_query": pubmed.get("query"),
         },
     }
-    _probe_cache_put(_ck, _out)
+    # 2026-12-09 L3/L4：回写命中数 + 累计同义对（缓存自维护，人工零介入）。
+    try:
+        from concept_groups import record_hits
+        record_hits(topic_en, _groups, {
+            "epmc_cochrane": cochrane.get("hit_count"),
+            "epmc_pubmed_strict": _ep_strict,
+            "epmc_pubmed_loose": pubmed.get("hit_count"),
+            "ncbi_pubmed_strict": _nps,
+        }, filter_text=_core_topic(topic_en))
+    except Exception:  # noqa: BLE001 - 统计失败不影响检索结果
+        pass
+    # 2026-12-09：**降级结果不进 6 小时缓存**。EPMC 挂掉时拿到的 NCBI 数字系统性
+    # 偏低（实测 DHA 主题：NCBI strict 17 vs EPMC 41、NCBI Cochrane 1 vs EPMC 5），
+    # 若按常规 6h 缓存，EPMC 恢复后用户仍会一直看到低估的数字，且毫无察觉。
+    # 降级结果只做 60 秒短缓存（挡住同一请求内的重复打网），下次评估会重新试 EPMC。
+    # 2026-12-10：主口径改为 NCBI 后，「降级」= 主口径缺失（只剩 EPMC 交叉校验）或任一层报错。
+    _degraded = (_out.get("primary_source") != "ncbi") or bool(_out.get("any_error"))
+    _probe_cache_put(_ck, _out, ttl=60 if _degraded else _PROBE_CACHE_TTL)
     return _out
 
 
@@ -1471,10 +2362,30 @@ _GROUNDING_PUBTYPE = {
     "systematic-review": ' AND (PUB_TYPE:"Systematic Review")',
 }
 
+# 2026-12-14：PubMed 版（首选通道）。NCBI 用 [pt] 人工标引而非 EPMC 的 PUB_TYPE，
+# 年份用 [dp] 而非 PUB_YEAR:[a TO b]——两者语法互不通用，直接复用 EPMC 检索式
+# 会让 PubMed 返回 0 命中（并被误读成"该主题没文献"）。
+_GROUNDING_PUBTYPE_PUBMED = {
+    "rct": " AND randomized controlled trial[pt]",
+    "systematic-review": " AND (systematic review[pt] OR meta-analysis[pt])",
+}
 
-def _build_grounding_query(topic, review_type, year_from=None, year_to=None):
-    """Query for the manuscript-grounding layer (field-restricted pub types)."""
+
+def _build_grounding_query(topic, review_type, year_from=None, year_to=None,
+                           engine="pubmed"):
+    """Query for the manuscript-grounding layer (field-restricted pub types).
+
+    2026-12-14：`engine` 决定方言——"pubmed"（默认，首选）走 [pt]/[dp]；
+    "europepmc"（兜底）走 PUB_TYPE / PUB_YEAR。两版语义对齐，计数口径可比。
+    """
     q = (topic or "").strip()
+    if engine == "pubmed":
+        q += _GROUNDING_PUBTYPE_PUBMED.get(review_type, "")
+        if year_from or year_to:
+            lo = str(year_from) if year_from else "1900"
+            hi = str(year_to) if year_to else "3000"
+            q += " AND (%s:%s[dp])" % (lo, hi)
+        return q
     q += _GROUNDING_PUBTYPE.get(review_type, "")
     if year_from or year_to:
         lo = str(year_from) if year_from else "1900"
@@ -1484,22 +2395,42 @@ def _build_grounding_query(topic, review_type, year_from=None, year_to=None):
 
 
 def _search_once(topic, review_type, max_results, year_from=None, year_to=None):
-    """One Europe PMC layer, rich records. Returns (works, query, hit_count, error).
+    """One grounding layer, rich records. Returns (works, query, hit_count, error).
 
-    P1 归一：执行层走 ct-literature `fetch_europepmc.fetch(raw_query=...)`；
-    不可用时回落本模块自有执行器（`_extract_rich` 富记录）。
+    2026-12-14 换源：首选 **PubMed**（ct-literature `fetch_pubmed.fetch`，NCBI
+    E-utilities 独立基础设施，实测 0.3–1.5s），EPMC 降为兜底。此前只走 EPMC：
+    全文匹配导致命中虚高 3.7 倍，端点 10–41s 且间歇 503，初稿接地经常拖慢整条
+    draft 通道，且文献口径与 A2 文献集（题录匹配）不一致。
+
+    降级链：① PubMed → ② EPMC（ct-literature 执行器）→ ③ 本模块自有 EPMC 执行器。
+    任一失败都只在 stderr 留一行 WARN，不抛给上游（best-effort 接地层）。
     """
-    q = _build_grounding_query(topic, review_type, year_from, year_to)
     want = min(50, max(1, max_results))
     _ct = _ensure_ct_lit()
     if _ct is not None:
+        # ① PubMed（首选）
+        q_pubmed = _build_grounding_query(topic, review_type, year_from, year_to,
+                                          engine="pubmed")
+        try:
+            payload = _ct[1].fetch(topic=None, review_type="all",
+                                   max_results=want, run=True, raw_query=q_pubmed)
+            works = [_rich_from_ct_work(w) for w in (payload.get("works") or [])]
+            return works[:max_results], q_pubmed, payload.get("hit_count"), None
+        except Exception as e:  # noqa: BLE001 - 首选失败 → 走兜底
+            print("[WARN] ct-literature PubMed grounding 检索失败，回落 Europe PMC：%s" % e)
+        # ② EPMC（兜底，ct-literature 执行器）
+        q = _build_grounding_query(topic, review_type, year_from, year_to,
+                                   engine="europepmc")
         try:
             payload = _ct[0].fetch(topic=None, review_type="all",
                                    max_results=want, run=True, raw_query=q)
             works = [_rich_from_ct_work(w) for w in (payload.get("works") or [])]
             return works[:max_results], q, payload.get("hit_count"), None
         except Exception as e:  # noqa: BLE001 - 归一执行器故障 → 回落本地执行器
-            print("[WARN] ct-literature grounding 检索失败，回落本地执行器：%s" % e)
+            print("[WARN] ct-literature EPMC grounding 检索失败，回落本地执行器：%s" % e)
+    # ③ 本模块自有 EPMC 执行器（末位兜底）
+    q = _build_grounding_query(topic, review_type, year_from, year_to,
+                               engine="europepmc")
     params = {
         "query": q,
         "format": "json",
@@ -1537,7 +2468,7 @@ def to_search_query(topic):
 
 
 def search_evidence(topic, n_primary=12, n_synthesis=5, year_from=None):
-    """Live Europe PMC search used to GROUND the C1 manuscript in real papers.
+    """Live PubMed search (EPMC fallback) used to GROUND the C1 manuscript in real papers.
 
     Two layers, because a manuscript needs both:
       - `primary`: RCTs / clinical trials -> candidate included studies
@@ -1552,7 +2483,7 @@ def search_evidence(topic, n_primary=12, n_synthesis=5, year_from=None):
           "query": {"primary": str, "synthesis": str},
           "hit_count": {"primary": int|None, "synthesis": int|None},
           "primary": [rec...], "synthesis": [rec...],
-          "database": "Europe PMC (MEDLINE / PubMed Central)",
+          "database": "PubMed (MEDLINE) [EPMC fallback]",
           "searched_on": "YYYY-MM-DD",
         }
     Callers MUST degrade gracefully on ok=False (network blocked, topic too
@@ -1612,7 +2543,7 @@ def search_evidence(topic, n_primary=12, n_synthesis=5, year_from=None):
         "hit_count": {"primary": h1, "synthesis": h2},
         "primary": prim,
         "synthesis": synth,
-        "database": "Europe PMC (MEDLINE / PubMed Central)",
+        "database": "PubMed (MEDLINE) [EPMC fallback]",
         "searched_on": _today(),
     }
 
@@ -1623,7 +2554,10 @@ def search_evidence(topic, n_primary=12, n_synthesis=5, year_from=None):
 # 否则必然假阳性很高」。实测佐证（布洛芬/紧张型头痛）：
 #   · 全文自由词 ibuprofen AND "tension-type" AND headache → 53 篇，前 12 篇摘要仅 2 篇真含 ibuprofen；
 #   · TITLE/ABSTRACT 字段限定 → 13 篇，前 12 篇 12/12 真含药且含主题（与 NCBI RCT[pt] 15 篇互相印证）。
-# 因此本探针的每个核心词都包成 (TITLE:x OR ABSTRACT:x OR KEYWORDS:x)。
+# 因此本探针的每个核心词都包成字段限定表达式。
+# 2026-12-10 修订：字段限定改为 EPMC 原生 `TITLE_ABS:`（标题+摘要合并索引）。
+# 真值集实测三字段 OR 的假阳性全部来自 `KEYWORDS:` 字段（对英文作者关键词几乎
+# 无内容却会引入假阳），详见 references/topic_report_dialog.md §2.14。
 _REGISTRATION_RE = re.compile(
     r"\b(?:NCT\d{8}|ISRCTN\d{8}|ChiCTR\w+|EudraCT\d{10}|"
     r"clinicaltrials\.gov|registered|registration)\b", re.I)
@@ -1679,9 +2613,11 @@ _BROAD_FILLER_WORDS = frozenset({
 def _rct_topic_terms(text):
     """把英文主题转成「字段限定」的 Europe PMC 检索式（供 rct_probe 使用）。
 
-    规则（2026-11-19 用户裁定）：
-      1. 每个核心词 → `(TITLE:x OR ABSTRACT:x OR KEYWORDS:x)`，杜绝全文假阳性；
-      2. 连字符词用引号（`"tension-type"`），避免 AND 拆词；
+    规则（2026-11-19 用户裁定，2026-12-10 字段写法修订）：
+      1. 每个核心词 → `TITLE_ABS:x`（EPMC 原生标题+摘要合并字段），杜绝全文假阳性；
+         旧写法 `(TITLE:x OR ABSTRACT:x OR KEYWORDS:x)` 的假阳全部来自 KEYWORDS，
+         见 §2.14 真值集实测；
+      2. 连字符词用引号（`TITLE_ABS:"tension-type"`），避免 AND 拆词；
       3. 只剔除研究设计词（PUB_TYPE 已覆盖）+ 通用停用词；
          **保留** P/O 维度词（adults/analgesia 等）——字段限定下它们不会造成全文假阳性，
          且是 PICOS 的有意义检索维度（topic-selection.md:193）。
@@ -1690,7 +2626,14 @@ def _rct_topic_terms(text):
 
     返回可直接 AND 进 PUB_TYPE 过滤的检索式字符串。
     """
-    t = re.sub(r"[()]", " ", str(text or "").strip())
+    t = str(text or "").strip()
+    # 2026-12-14 假 0 修复补漏：结果短语（renal protection / cardiovascular
+    # benefits 等）是 O 维度，作 TITLE_ABS 必选词会把 EPMC 交叉校验压到 0。
+    # 主口径 NCBI 已修，此路仅在 NCBI 失败回退时生效，但口径必须一致。
+    _clean = _drop_outcome_phrases(t)
+    if _clean.strip():
+        t = _clean
+    t = re.sub(r"[()]", " ", t)
     t = re.sub(r"[^0-9A-Za-z\s-]", " ", t)
     terms = []
     for w in t.split():
@@ -1700,7 +2643,7 @@ def _rct_topic_terms(text):
         if len(w) < 2 and not w.isdigit():
             continue
         token = ('"%s"' % w) if "-" in w else w
-        terms.append("(TITLE:%s OR ABSTRACT:%s OR KEYWORDS:%s)" % (token, token, token))
+        terms.append("TITLE_ABS:%s" % token)
     if not terms:
         return str(text or "").strip()
     return " AND ".join(terms)
@@ -1736,6 +2679,17 @@ _RCT_PICO_GENERIC_WORDS = frozenset({
     "men", "women", "male", "female", "elderly", "older",
     "efficacy", "effectiveness", "effect", "effects", "analgesia", "analgesic",
     "management", "treatment", "therapy",
+    # 2026-12-09：给药/补充方式类。实测「DHA 鱼油-抑郁症」主题带 supplementation
+    # 时字段限定命中 231 → 13（压掉 94%），而摘要把「补充」写成 supplementation /
+    # intake / administration / 直接省略 极不统一，与 adult/efficacy 同属
+    # 「表达极不统一的默认修饰词」，不该作必选 AND。
+    "supplementation", "supplement", "supplements", "supplemented",
+    "administration", "administered", "intake",
+    # 2026-12-14 假 0 修复：结果/获益导向词是 O 维度，不是 P/I 限定语。
+    # 实测「SGLT2i + CKD + renal protection + cardiovascular benefits」主题把
+    # protection/benefits 当必选 AND 词 → RCT 命中 0；剔除后 31 篇（真实 RCT 存在）。
+    "protection", "protective", "benefit", "benefits", "beneficial",
+    "outcome", "outcomes", "safety", "efficacy",
 })
 
 
@@ -1745,7 +2699,7 @@ def _pico_core_text(text):
     返回剔除后的串；若剔除后无实质内容（整维都是通用词，如 P="adults"），返回原串
     —— 宁可少剔，也不能把维度剔空导致该维度失效。
     """
-    t = str(text or "").strip()
+    t = _drop_outcome_phrases(str(text or "").strip())
     if not t:
         return ""
     # 括号枚举先按项处理，避免 "adults or children" 剔完变成 " or " 残渣
@@ -1805,8 +2759,96 @@ def _rct_pico_query(picos, scope_fn=None):
     return " AND ".join(parts), "+".join(used)
 
 
+def _rct_sample_relevant(works, topic, picos=None, need_ratio=0.6):
+    """样本核对（2026-12-11）：EPMC 多出来的 RCT 是否仍属本主题。
+
+    只在「NCBI 显著少算、准备改用 EPMC 保守口径」时调用。要求抽样标题中
+    ≥60% 至少命中一个 P/I 或主题词，避免把宽泛检索带进来的无关文献当成
+    「被 NCBI 漏掉的研究」。
+    """
+    if not works:
+        return False
+    terms = set()
+    if isinstance(picos, dict):
+        for k in ("P", "I"):
+            v = picos.get(k)
+            if isinstance(v, str):
+                terms |= {t for t in re.split(r"[^A-Za-z0-9\-]+", v) if len(t) >= 3}
+    terms |= {t for t in re.split(r"[^A-Za-z0-9\-]+", str(topic or "")) if len(t) >= 4}
+    terms = {t.lower() for t in terms if t.lower() not in _STOP}
+    if not terms:
+        return True
+    n = ok = 0
+    for w in works[:10]:
+        title = (w.get("title") or "").lower()
+        if not title:
+            continue
+        n += 1
+        if any(t in title for t in terms):
+            ok += 1
+    return n > 0 and ok / float(n) >= need_ratio
+
+
+def _source_map(cochrane, pubmed, ncbi_cochrane, ncbi_pubmed, lang="zh"):
+    """把「每个数字到底来自哪个源」结构化（2026-12-11）。
+
+    规则与 `_novelty_counts` 完全一致：NCBI 优先；NCBI 为 0 而 EPMC 有正数
+    视为取数异常 → 采用 EPMC。返回 {metric: {value, source, fallback, caliber}}，
+    供前端与报告逐项标注，避免「数字对、来源错」。
+    """
+    def _i(v):
+        try:
+            return int(v) if v is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def _pick(nc_v, ep_v):
+        nc_i, ep_i = _i(nc_v), _i(ep_v)
+        if nc_i is not None and not (nc_i == 0 and (ep_i or 0) > 0):
+            return nc_i, "NCBI PubMed", False
+        if ep_i is not None:
+            return ep_i, "Europe PMC", True
+        if nc_i is not None:
+            return nc_i, "NCBI PubMed", False
+        return None, None, False
+
+    co_v, co_s, co_f = _pick(ncbi_cochrane.get("hit_count"), cochrane.get("hit_count"))
+    st_v, st_s, st_f = _pick(ncbi_pubmed.get("strict_hit_count"),
+                             pubmed.get("strict_hit_count"))
+    # 2026-12-11 修复（第 4 次复发）：宽松口径行此前是**唯一没有兜底**的一行
+    # （Cochrane / 严格口径都走 _pick 双源）。EPMC 一旦 503/熔断，宽松口径就显示
+    # 「探针不可用」，而同一时刻 NCBI 的宽松数明明有。NCBI 的 hit_count 即其宽松
+    # 口径（标题/摘要 + 自由词 SR/MA，未加 [pt] 严格过滤），与 EPMC 宽松层语义一致。
+    # 注意方向：本行标签是「Europe PMC 宽松口径」，故 **EPMC 优先**，仅在 EPMC
+    # 拿不到数时才用 NCBI 兜底（与 Cochrane/strict 的 NCBI 优先相反，勿套用 _pick）。
+    loose_v = _i(pubmed.get("hit_count"))
+    if loose_v is not None:
+        loose_s, loose_f = "Europe PMC", False
+    else:
+        _nc_loose = _i(ncbi_pubmed.get("hit_count"))
+        if _nc_loose is not None:
+            loose_v, loose_s, loose_f = _nc_loose, "NCBI PubMed", True
+        else:
+            loose_s, loose_f = None, False
+    # 2026-12-13：口径串按界面语言从源头双语化（15:35 E2E §三 caliber 3 处残留）。
+    # 此前只在 server 端靠离线词表兜底，但 ①server 英译曾因解包 bug 静默失效
+    # ②「期刊过滤/任意提及」等词不在词表——故改在源头按 lang 出串，彻底清零。
+    _cal_en = str(lang or "zh").lower().startswith("en")
+    return {
+        "cochrane": {"value": co_v, "source": co_s, "fallback": co_f,
+                     "caliber": ("Cochrane journal filter (CDSR)"
+                                 if _cal_en else "Cochrane 期刊过滤（CDSR）")},
+        "pubmed_strict": {"value": st_v, "source": st_s, "fallback": st_f,
+                          "caliber": ("Publication type [pt]=SR/Meta strict · last 5 years"
+                                      if _cal_en else "出版类型 [pt]=SR/Meta 严格口径 · 近 5 年")},
+        "pubmed_loose": {"value": loose_v, "source": loose_s, "fallback": loose_f,
+                         "caliber": ("Title/abstract mention only (reference, not scored)"
+                                     if _cal_en else "标题/摘要任意提及（仅参考，不计分）")},
+    }
+
+
 def rct_probe(topic, topic_en=None, max_results=1, year_from=None, year_to=None,
-              picos=None):
+              picos=None, skip_epmc=False):
     """查「已发表 RCT 原始研究」数（Europe PMC PUB_TYPE:"Randomized Controlled Trial"）。
 
     WHY（2026-10-30 修复）：选题评估此前用 ClinicalTrials.gov 注册库计数充当
@@ -1845,29 +2887,61 @@ def rct_probe(topic, topic_en=None, max_results=1, year_from=None, year_to=None,
     _rcached = _probe_cache_get(_rck)
     if _rcached is not None:
         return copy.deepcopy(_rcached)
-    try:
-        # 2026-11-19 用户裁定：RCT 同时提供宽窄两个口径。
-        #   窄（total，参与评级）：TITLE/ABSTRACT/KEYWORDS 字段限定，精准但可能过严；
-        #   宽（total_broad，仅供展示/核对）：全文自由词，召回高但假阳性多。
-        # 评级仍以窄结果为准（用户裁定），但 note/锚点如实注明窄可能过严。
-        q_narrow = (_pico_q or _rct_topic_terms(q_topic)
-                    or to_search_query(q_topic) or q_topic)
-        # 2026-11-19：放开样本元数据（R1 注册率 / R2 OA率 / C1 临床关注度用）。
-        # 取 min(12, max_results) 条，避免响应体膨胀；只保留评分所需精简字段。
-        _want = max(6, min(12, max_results)) if max_results and max_results > 1 else 8
-        works, query, hits, err = _search_once(q_narrow, "rct", _want, year_from, year_to)
-    except Exception as e:  # noqa: BLE401 - 降级，不中断选题
-        return {"status": "error", "total": None, "total_broad": None,
-                "note": "已发表 RCT 探针失败: %s" % e,
-                "query": None, "query_broad": None, "sample": []}
-    if err:
-        return {"status": "error", "total": None, "total_broad": None,
-                "note": "已发表 RCT 探针失败: %s" % err,
-                "query": query, "query_broad": None, "sample": []}
+    # 2026-12-10 裁定 A 补漏：RCT 主口径切 NCBI PubMed（[tiab] + [pt]），
+    # 与 SR/MA 探针同源。EPMC 降为交叉校验 + sample 来源——esummary 无摘要，
+    # 注册率/OA率信号仍需 EPMC 富记录，故两路并存、各取所长。
+    q_ncbi, _ncbi_dims = _ncbi_rct_query(q_topic, picos=picos)
+    _want = max(6, min(12, max_results)) if max_results and max_results > 1 else 8
+    # EPMC 交叉校验 + sample（富记录含摘要，供 registered_hint / is_open_access）
+    q_narrow = (_pico_q or _rct_topic_terms(q_topic)
+                or to_search_query(q_topic) or q_topic)
+    if skip_epmc:
+        # 2026-12-12（用户批准「先出后补」）：此分支只出 NCBI 结果，EPMC 交叉校验与
+        # 富记录题录交由后台补（server._run_topic_help 的 _backfill_epmc）。
+        # 安全性：ep_hits=None → hits 取 _nc_hits（主口径仍是 NCBI）；works=[] →
+        # 下方 `if not works: works = _nc_works` 用 NCBI 题录兜底，评分不受影响，
+        # 仅 sample 摘要变薄，待后台补齐。
+        works, query, ep_hits, err = [], q_narrow, None, ""
+        _nc_works, _nc_hits, _nc_err = _ncbi_rct_count(q_ncbi, _want)
+    else:
+        # 2026-12-12（提速）：NCBI 与 EPMC 此前**串行**（NCBI 先、EPMC 后），EPMC 常态
+        # 16–32s 直接叠在 NCBI 之上，是 rct_probe 约 25s 的主因。两路无数据依赖
+        # （ep_hits 仅在 NCBI 失败时兜底；works 仅在为空时才被 NCBI 题录替代），
+        # 故改为并行：墙钟 = max(NCBI, EPMC) 而非两者之和。**结果与串行完全一致**。
+        from concurrent.futures import ThreadPoolExecutor as _TPE
+        with _TPE(max_workers=2) as _tpe:
+            _f_nc = _tpe.submit(_ncbi_rct_count, q_ncbi, _want)
+            _f_ep = _tpe.submit(_search_once, q_narrow, "rct", _want,
+                                year_from, year_to)
+            _nc_works, _nc_hits, _nc_err = _f_nc.result()
+            try:
+                works, query, ep_hits, err = _f_ep.result()
+            except Exception as e:  # noqa: BLE001 - 降级，不中断选题
+                works, query, ep_hits, err = [], q_narrow, None, str(e)
+
+    # 主口径取 NCBI；NCBI 失败/未返回时才回退 EPMC（并如实标注降级）
+    hits = _nc_hits if _nc_hits is not None else ep_hits
+    primary = "ncbi" if _nc_hits is not None else "europepmc"
+    _degraded = _nc_hits is None
+    # 2026-12-11（用户确认）：NCBI 显著少算（< EPMC 一半）且 EPMC ≥5、抽样标题
+    # 核对未引入无关文献 → 采用 EPMC 保守口径，避免把「17 篇 RCT」算成 3 篇、
+    # 进而把数据可得性压到 1/5 触发一票否决。
+    _under_note = ""
+    if (ep_hits is not None and ep_hits >= 5
+            and (_nc_hits is None or _nc_hits * 2 < ep_hits)):
+        if _rct_sample_relevant(works, topic_en or topic, picos=picos):
+            _under_note = ("NCBI 口径显著少算（%s 篇 vs Europe PMC %s 篇），"
+                           "经抽样标题核对未发现无关文献，已采用 Europe PMC 保守口径"
+                           % (_nc_hits if _nc_hits is not None else "N/A", ep_hits))
+            hits, primary, _degraded = ep_hits, "europepmc", True
     if hits is None:
+        _why = _nc_err or err or "两源均未返回计数"
         return {"status": "partial", "total": None, "total_broad": None,
-                "note": "已发表 RCT 探针未返回计数（响应异常）。", "query": query,
-                "query_broad": None, "sample": []}
+                "note": "已发表 RCT 探针未返回计数（%s）。" % _why,
+                "query": q_ncbi or query, "query_broad": None, "sample": [],
+                "primary_source": primary, "crosscheck_total": ep_hits}
+    if not works:  # NCBI 题录也用于 sample（无摘要），EPMC 富记录优先
+        works = _nc_works
 
     # 宽口径：全文自由词（不加字段限定）——独立一路，失败不影响窄结果
     # 2026-11-19：改用**同一 PICOS**（P AND I）去字段限定的版本，与窄口径同源，
@@ -1904,16 +2978,30 @@ def rct_probe(topic, topic_en=None, max_results=1, year_from=None, year_to=None,
                   "窄口径可能因缩写/同义词未覆盖而偏严）"
                   % (broad_hits if broad_hits is not None else "N/A")) if not _broad_suspect \
         else "（宽口径全文命中含大量非本 PICO 文献，差异过大，已不展示，请勿引用）"
-    note = "已发表 RCT（Europe PMC，%s）%d 篇%s。" % (
-        ("PICOS 的 %s 维度限定" % _pico_dims) if _pico_q else "主题字段限定",
-        hits, _wide_note)
+    _src_label = ("NCBI PubMed [pt]" if primary == "ncbi" else
+                  ("Europe PMC（NCBI 少算，保守口径兜底）" if _under_note
+                   else "Europe PMC（NCBI 暂不可用，交叉校验源兜底）"))
+    _dim_label = ("PICOS 的 %s 维度限定" % (_pico_dims or _ncbi_dims)) \
+        if (_pico_q or _ncbi_dims) else "主题字段限定"
+    note = "已发表 RCT（%s，%s）%d 篇%s。" % (
+        _src_label, _dim_label, hits, _wide_note)
+    if _under_note:
+        note += "。" + _under_note
+    elif primary == "ncbi" and ep_hits is not None and ep_hits != hits:
+        note += "（Europe PMC 交叉校验 %d 篇，口径不同仅供核对）" % ep_hits
     _sample = _project_rct_sample(works)
     _rout = {"status": "ok", "total": hits, "total_broad": broad_hits,
              # 2026-11-20：宽口径被护栏隐藏时带标志，评分端可据此给出
              # 「可纳入数不确定」提示（此前只有数值比，隐藏后该提示永远不触发）
              "broad_suspect": bool(_broad_suspect),
-             "note": note, "query": query, "query_broad": query_broad,
-             "query_dims": _pico_dims,
+             # 2026-12-10 裁定 A 补漏：主口径来源 + 交叉校验数，供前端展示
+             "primary_source": primary, "crosscheck_total": ep_hits,
+             "degraded": _degraded,
+             "note": note,
+             # query 给主口径实际检索式（NCBI），query_epmc 保留 EPMC 交叉校验式
+             "query": q_ncbi or query, "query_epmc": query,
+             "query_broad": query_broad,
+             "query_dims": _pico_dims or _ncbi_dims,
              "sample": _sample}
     _probe_cache_put(_rck, _rout)
     return _rout

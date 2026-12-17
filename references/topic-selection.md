@@ -56,19 +56,19 @@ python scripts/topic_gate.py --topic "<topic>" [--topic-en ...] [--picos '<json>
         │     ▸ 底层执行层已归一到 ct-literature 的 fetch_europepmc / fetch_pubmed
         │       （安装时经 cross_skill_loader 自动复用）；未安装时走 http_fetch 兜底
         │       —— 因此装不装 ct-literature，A 路径取数代码完全相同。
-        │     ▸ 参数口径与 Web 工作台 server.py:1456 一致：topic 原文 + topic_en + picos
-        │       （topic_en/picos 来自「检索前置门」已确认的 PICOS 派生英文检索式）。
+        │     ▸ 参数口径：topic 原文 + topic_en（已确认英文检索关键字）；A2 手改优先。
+        │       PICOS 只参与评分，不进入检索式（2026-12-10 裁定）。
         │     ▸ 若已装 ct-literature 且用户额外要「本地 PRISMA + Excel/HTML 交付」，
         │       gate 另给 optional_ct_literature_command 作为增强项（非必需）。
         │
         └─ 选 B) 简化探针（no install）
               ▸ 直接调用 ct-search 远端服务（ct_search_command）：
                   python adapters/ctsearch_client.py search \
-                    --source europepmc --keyword "<topic>" --year-from <y-5>
-                  （注意：search 子命令不接受 --run，带上会 argparse 报错）
+                    --source ncbi --keyword "<topic>" --year-from <y-5>
+                  （NCBI 为主口径；EPMC 仅交叉校验 / Cochrane 专项。search 子命令不接受 --run）
               ▸ 用真实命中数 + 标题作为 Stage-4 去重证据。
               ▸ Absolute fallback (ct-search unreachable even in branch B):
-                走 A 路径 in-skill `adapters/literature_probe.py`（直连 Europe PMC）。
+                走 A 路径 in-skill `adapters/literature_probe.py`（内置 http_fetch 兜底）。
                 Never leave topic selection without a real-hit-count probe.
 ```
 
@@ -92,11 +92,11 @@ python scripts/topic_gate.py --topic "<topic>" [--topic-en ...] [--picos '<json>
 >
 > **Quick 卡必须携带真实缺口证据（2026-09-08 融合）**：仅给六维评分而不给缺口依据，会让"新颖性"变成空中楼阁（旧版曾因缺失此层被质疑）。Quick 路径须**实时跑探针**两次——① 窄方向主题，② 其宽泛父方向（如「PD-1 NSCLC 二线」→「NSCLC 免疫治疗」），用 `literature_probe.py` 取 `cochrane.hit_count` / `pubmed_meta.hit_count`，算 `ratio = 窄.PubMed / 宽.PubMed` 作为**展示佐证**（不参与判定），落到 `gap` 字段并渲染进卡片（见 Output contract）。探针不可用时 `verdict="unverified"`，卡片显示"未验证"，**不得**用模板数字硬填。可用 `adapters/build_gap_probe.py` 一键跑窄方向（`--broad` 可选父方向）探针并产出 `gap` 字段（`--out gap.json` 单独输出，或 `--merge-into input.json` 合并进选题 input 直接喂给 `generate_topic_report.py`）。**能给出真实父方向检索词就必须真跑**（如「PD-1 NSCLC 二线」→「NSCLC 免疫治疗」）；**给不出则整个 `broad` 与 `ratio_narrow_over_broad` 缺省，渲染层整行不显示（不留「—」）**——禁止用窄方向命中数推算。**verdict 由 `topic_assess.judge_gap()` 统一判定（见下方唯一判定标准），脚本不再自行按 ratio 判。**
 >
-> **⚠️ 唯一判定标准（2026-11-18 全技能统一，Web 版与对话版必须完全一致）**：缺口 Verdict **只由 `topic_assess.judge_gap()` 判定**，依据是**同类 SR/MA 的严格口径绝对数**（EPMC `PUB_TYPE=SR/Meta` 过滤 + Cochrane，非全文宽匹配），阈值 **≥200 高度饱和 · ≥100 饱和 · ≥20 需谨慎 · ≥5 真实缺口 · <5 近空白**。
+> **⚠️ 唯一判定标准（2026-11-18 统一判定逻辑；2026-12-10 裁定 A 把主口径源改为 NCBI，见 `topic_report_dialog.md` §2.15）**：缺口 Verdict **只由 `topic_assess.judge_gap()` 判定**，依据是**同类 SR/MA 的严格口径绝对数**（NCBI `[pt]`=SR/Meta 过滤 + Cochrane，非全文宽匹配），阈值 **≥200 高度饱和 · ≥100 饱和 · ≥20 需谨慎 · ≥5 真实缺口 · <5 近空白**。
 > - **禁止**在任何路径另用 `ratio < 0.3` / `Cochrane < 10` 等旧阈值自行判定——那是已废弃的窄/宽比值机制。
 > - `ratio = 窄.PubMed / 宽.PubMed` **仅作展示佐证**（`gap.ratio_narrow_over_broad` 字段），**不参与 verdict 判定**；`build_gap_probe.py` 已改为调用 `judge_gap()` 统一判定。
 > - Web 工作台走 `topic_assess.assess()` → `judge_gap()`；对话 Quick 报告走 `build_gap_probe.py` → `judge_gap()`；两路径同一主题必须给出**完全相同的 verdict / label / 依据**。
-> - **判定平台**：同类 SR/MA 严格口径**首选 Europe PMC**（按 `PUB_TYPE` 只取系统评价/Meta，不含原始研究）；EPMC 拿不到时才回退 **NCBI PubMed**（`[pt]` 过滤）。报告 §4 标签写明**实际用到的平台**（`gap.broad_source`），`PUB_TYPE`/`[pt]` 这类内部检索语法只作表注人话解释，**不得出现在标签里**（2026-11-18 用户反馈费解）。
+> - **判定平台（2026-12-10 裁定 A）**：同类 SR/MA 严格口径**主口径为 NCBI PubMed**（`[pt]` 人工标引 + `[tiab]` 标题摘要，不含原始研究）；**Europe PMC 为交叉校验**（`PUB_TYPE` 过滤），NCBI 拿不到时才回退。切换理由：七主题实测 NCBI 恒 ≥ EPMC（16/467/76/43/8/95/7 vs 15/444/61/37/7/87/7）、延迟 P50 0.9s vs 5.9s、EPMC 解析器两个月踩两坑。报告 §4 标签写明**实际用到的平台**（`gap.broad_source`），`PUB_TYPE`/`[pt]` 这类内部检索语法只作表注人话解释，**不得出现在标签里**（2026-11-18 用户反馈费解）。
 > - Verdict 与六维“新颖性”互校：新颖性给 4–5 但缺口判定 `saturated` 时，触发 R3 复核。
 
 ## Six-dimension scoring model（六维评估模型）
@@ -113,6 +113,25 @@ alone is NOT acceptable). Total 0–30.
 | **异质性可控性 Heterogeneity Controllability** | High heterogeneity with no stratification path | Limited k / coarse PICOS | Pre-specified subgroups + random-effects; k sufficient |
 | **偏倚与可重复性 Bias & Reproducibility** | High grey-literature risk / no pre-registration | Partial risk | PROSPERO registered / protocol pre-published |
 
+### 数据可取得性对象级台账（2026-11-26，A4）
+
+> 来源：rw-research-data 的「可取得性四态」。上面六维评分的 `data` 是**选题级打分**；本台账是**对象级登记表**——打分回答「值不值得做」，台账回答「数据具体能不能拿到、怎么拿到、失败怎么办」。两者互补，打分须能回溯到台账对象。
+
+对关键数据对象（如 IPD、个体患者数据、某注册库原始记录、补充材料数据集）逐对象登记：
+
+| 字段 | 要求 |
+|---|---|
+| 对象 ID | 稳定 ID（数据集/注册号/DOI），**不得用论文 DOI 代替持久标识符** |
+| 可取得性四态 | `公开` / `可取得` / `可互操作` / `可复用`——分别核验，不可混为一谈（公开≠可复用） |
+| 持有人 / 版本 | 数据持有人或托管方；数据集版本号与获取日期 |
+| 实际访问路径 | URL / 申请流程 / API 端点；「有这个数据集」不等于「拿得到」 |
+| 审批人 / 预计时间 | 需审批时写明审批方与预计周期，纳入项目排期 |
+| 失败回退 | 拿不到时的替代方案（聚合数据 / 文献摘要数据 / 缩小 PICO） |
+| 最小访问测试 | 正式依赖前做一次最小访问尝试，记录**日期 + 结果**（成功/失败/待批） |
+| 数据类型 | 原始数据 / 处理后 / 派生 / 合成 / 示例——分标，合成数据不得当真实数据合并 |
+
+**红线**：`data` 维评 4–5 分前，至少有一个关键数据对象完成「最小访问测试」且结果非「失败」；仅凭「文献里有 SR 做过」只能作为存在性代理，不等于 IPD 可取得。台账随 topic_report 一并产出，不臆造访问路径。
+
 > **数据可得性的代理优先级（2026-11-18 用户裁定）**：可纳入研究数**只取文献源**——
 > ① 已发表 RCT 文献 → ② 严格口径同类 SR/MA 数（**存在性证据**：有 SR 发表即证明原始研究够做 Meta，
 > 否则别人做不出来）→ ③ PubMed 文献代理 → ④ 无文献证据则 `unverified`。
@@ -128,6 +147,24 @@ alone is NOT acceptable). Total 0–30.
 - <15 → 不建议（not recommended at this time）
 - **任一维 ≤2 → 一票否决（veto）**：无论总分多少，先解决该维缺陷再谈选题。
   - **条件性降级（2026-11-20 用户裁定 A+C）**：仅当 `novelty=2` 由同类 SR 饱和（`saturated`，非 `oversaturated`）触发，且 `feasibility≥5`、`data≥5`、原始研究命中数 ≥ 同类 SR 严格口径数时，裁决降为 `reconstruct:<dim>`（用户可见「须重构」）——原题须按 §7/§8 收窄或换结局后重评，**不表示该方向不能做**。信号缺失/条件不满足时保持硬否决。所有用户可见文案统一写「原题须修正/重构后再推进」，不得写成「本方向不可做」。
+
+### 方法学可行性量化门槛（2026-11-26 新增）
+
+六维评分是定性档位；以下 k 值门槛给 `feasibility` / `data` 两维一个**可核验的量化锚**，防止「感觉够做」式打分。k = 可纳入的独立研究数（按 `study_report_model.md` 双层 ID 判重后的研究数，不是报告数）。
+
+| 关卡 | 门槛 | 处理 |
+|---|---|---|
+| 主效应合并 | k ≥ 10 | k < 10 统计功效不足 → `feasibility` 不得评 4–5；谨慎推进或改定性综合 |
+| 亚组分析 | 每个预设亚组 k ≥ 5 | 不足则该亚组只做描述，不出合并估计 |
+| 元回归 | 每 10 项研究最多 1 个调节变量 | 超出 → 过拟合风险，削减协变量 |
+| 可行体量 | 粗估 k 10–80 较理想 | <10 功效不足；>80 可能选题过宽，考虑收窄 PICO |
+
+**数据可得性预判**（评分前粗检阶段执行）：
+
+1. 在 1–2 个数据库用宽泛词粗检，记录命中 k 粗估值（仅作数量级判断，不进正式 PRISMA 计数）。
+2. 抽看若干代表研究的摘要/全文：若多数只报 p 值或方向、无均值/SD 或事件数 → 效应量不可提取，`data` 维不得评 4–5，选题标注「编码困难」。
+3. 若效应量可由 t/F/β 等统计量转换 → 可行，但在数据提取表标注**转换来源与公式**（见 `forest-continuous.md` SD 推导纪律）。
+4. 竞争性查重（已有同主题 SR/MA）：已有 → 评估「是否可更新（距上次检索有新研究）/ 角度不同（新调节变量/亚组/人群）」；完全重复且无增量 → 建议调整选题角度。查重来源 Cochrane / PROSPERO / Google Scholar。
 
 ## Cross-check rules R1–R7（交叉检查规则）
 
@@ -176,6 +213,25 @@ capability boundary, resource constraints.
 - **Gate 1**: output 1–3 candidate directions. 0 → ask another round;
   ≥4 → ask user to shortlist 3.
 
+### Stage 1B — 证伪条件与替代解释（2026-11-26 新增）
+
+> **来源**：`ozrwayne/rw-research-skill` 的 `rw-research-question` / `rw-research-novelty`（Apache-2.0）。与六维评分互补：六维答「值不值得做」，本节答「什么结果会推翻它」。
+
+每个候选方向在 Stage 2 之前补齐三个字段（Full 模式必填，Quick 模式提示）：
+
+| 字段 | 要求 |
+|---|---|
+| `falsification_conditions` | 至少 1 条会削弱主要解释的观察结果（写不出 → 该问题不可证伪，退回 Stage 1） |
+| `alternative_explanations` | 至少 2 条替代解释，指明具体机制 / 混杂路径，不写「可能存在混杂」 |
+| `counterexample` | 至少 1 条反例（已有研究或临床情形） |
+
+**评分联动（不新增分数）**：
+- 缺 `falsification_conditions` → 「临床价值」或「可重复性」维不得给 4–5 分；
+- `alternative_explanations < 2` → 「新颖性」维判定时须降级一档或标注 `needs_verification`；
+- 贡献分维记录（理论 / 方法 / 数据 / 情境扩展 / 复现实施），**不用一个总分遮盖短板**；只更换人群 / 地区 / 变量名称不自动构成创新。
+
+**红线**：文献「没搜到」不等于「没有研究」，新颖性在检索与领域核验完成前只标候选。
+
 ### Stage 2 — PICO/PECO operational decomposition
 See `pico-guide.md`. Every element must be expressible as a search term.
 
@@ -183,30 +239,30 @@ See `pico-guide.md`. Every element must be expressible as a search term.
 > - Solicit **P / I / C / O / S** as **five separate dimensions** up front — ideally already while clarifying candidate directions in Stage 1, otherwise here — each with a **concrete example** so the user knows the expected granularity, e.g.
 >   `P: 成人抑郁症患者，≥18 岁` · `I: DHA/EPA 鱼油补充 ≥8 周` · `C: 安慰剂` · `O: 抑郁量表评分 (HAMD/PHQ-9)` · `S: 随机对照试验`.
 > - Do **not** accept a "P:… I:… C:… O:…" free-text sentence as the PICOS input — the `P:`/`I:` markers are dimension *labels*, not part of the value. (The workbench topic box no longer parses them either; see the 2026-10-25 fix.)
-> - These confirmed dimensions become the basis for the search terms at the 检索前置门 (below); they must be specific enough to drive a real query, not just a vague direction.
+> - These confirmed dimensions feed the six-dimension scoring and clinical-value judgement. **They are NOT the search query** (2026-12-16): the retrieval keyword comes from the confirmed English search keywords / `topic_en`, with A2 manual override taking precedence.
 - **Gate 2**: self-check list all pass → Stage 3.
 
 ### Stage 3 — Four-dimension scoring + meta type selection
 Score with anchors, run R1–R7, choose meta type via decision tree.
 - **Gate 3**: total + veto rules applied; type chosen → Stage 4.
 
-### 检索前置门 — 英文翻译确认 + PICOS 检索词（Stage 4 之前必做，2026-10-25 对齐工作台）
+### 检索前置门 — 英文检索关键字确认（Stage 4 之前必做，2026-12-16 修正）
 
-Meta 选题检索与查重走的是英文库（Europe PMC / Cochrane 索引英文摘要，PROSPERO 亦为英文注册库），中文主题 / 中文 PICOS 直接送检索会明显漏检。因此**在跑任何探针（Stage 4）或生成报告 `search_strategy` 之前**，必须先完成两步：
+Meta 选题检索与查重走英文库（PubMed/NCBI 为主口径，Europe PMC 仅作交叉校验与 Cochrane 专项；PROSPERO 亦为英文注册库），中文主题直接送检索会明显漏检。**在跑任何探针（Stage 4）或生成报告 `search_strategy` 之前**，必须先完成两步：
 
-1. **自动翻译 + 确认**：把用户的中文主题与中文 PICOS 自动翻成英文（可借 `adapters/topic_translate.py` 的 `translate_to_english` / `translate_picos`；无密钥时走本地对照表 + 在线兜底），把「英文主题 + 英文 PICOS」**完整呈现给用户确认 / 可编辑**后再使用——不要拿一份未经核对的译文白跑一轮（对齐工作台「翻译确认前置」）。用户可直接改英文、或声明用原文。
-2. **PICOS 派生检索式**：最终送检索 / 查重的检索词必须是**确认的 PICOS 五维英文值拼接**，而非原始主题原句。拼接规则与 `adapters/block_a.py` 的 `picos_dict_to_query` 一致——只取各维**值**拼接、丢弃 `P:/I:` 这类维度字母（字母送自由文本库会当字面 token 匹配、反而漏检）；某维缺失则跳过。示例：P/I/C/O/S 英文值 → `adults major depressive disorder DHA EPA fish oil supplementation placebo depressive symptom scale scores randomized controlled trial`。若用户只给了主题、未填 PICOS，则用翻译后的英文主题作为检索词，并在报告中标注「未提供结构化 PICOS」。
+1. **英文关键字翻译 + 确认**：把用户中文主题翻成英文检索关键字（可借 `adapters/topic_translate.py`；无密钥时走本地对照表 + 在线兜底），把「英文主题 / 英文检索关键字」**完整呈现给用户确认 / 可编辑**后再使用。结构化 PICOS 仍单独收集，但只用于评分，不是检索词来源。
+2. **检索式优先级**：A2 页面手改 > 已确认的 `topic_en` / 英文检索关键字 > 中文 topic（仅无英文时）。`adapters/fullflow.py` 已明确 **PICOS 退出检索链路**，不再按 `picos_dict_to_query` 拼接；网页 A1 字段为「检索关键字 / 关键字英文翻译」，格式化检索式经 `LAST_HANDOFF_QUERY` 承接。
 
-- **Gate（检索前置）**：英文主题 + 英文 PICOS 已确认（或用户明确跳过翻译）→ 才能进入 Stage 4 跑探针；探针 keyword 用上述 PICOS 派生检索式（或英文主题），保证缺口证据 / 新颖性评分反映的是用户**真实的**研究问题，而非一句模糊的中文方向。
+- **Gate（检索前置）**：英文检索关键字已确认（或用户明确跳过翻译）→ 才能进入 Stage 4 跑探针；探针 keyword 用上述已确认关键字，保证缺口证据 / 新颖性评分反映用户**真实的**研究问题，而非一句模糊的中文方向。
 - **Part Two 依赖显式开关**：云端重构节点由 `META_TOPIC_RECONSTRUCTION=1` 打开，默认关闭；未开或云端不可用时整块 Part Two 不渲染（不降级本地模板）。对话态交付完整报告前须确认该开关已开、云端节点已部署，否则如实告知用户缺 Part Two。
-- **落地方式（2026-11-20 补，对话态）**：先跑 `python scripts/picos_confirm_gate.py --topic "<主题>" [--picos '<json>']`，脚本零决策地产出推断五维、缺失维度、英文主题/英文 PICOS、派生检索主题和 `menu.questions`；Agent 用 AskUserQuestion 呈现菜单，用户确认后带 `--confirmed`（弃用结构化 PICOS 用 `--skip-picos`）重跑，`ready=True` 才允许进 Stage 4。脚本与 `scripts/topic_gate.py` 同构（脚本只产出载荷，交互由 Agent 完成），不与已禁用的 CCM 菜单冲突。工作台侧仍走 A1.topic_selection 的 PICOS 确认面板（`workbench/form_schema.py`），两条入口最终都落到同一派生检索主题。
+- **落地方式（对话态）**：先跑 `python scripts/picos_confirm_gate.py --topic "<主题>" [--picos '<json>']`，脚本零决策地产出推断五维、缺失维度、英文主题 / 英文检索关键字与 `menu.questions`；Agent 用 AskUserQuestion 呈现菜单，用户确认后带 `--confirmed`（弃用结构化 PICOS 用 `--skip-picos`）重跑，`ready=True` 才允许进 Stage 4。`derived_query` 仅用于展示核对，不是函数参数。网页侧已无 PICOS seed 表单，改为「检索关键字 / 关键字英文翻译」输入 + `LAST_HANDOFF_QUERY` 承接，不要求网页执行 chat 的 PICOS 硬门。
 
 ### Stage 4 — Dedup search + PRISMA/AMSTAR-2 pre-check
 See `dedup-search.md` and `compliance-precheck.md`.
-**Which dedup source to use is decided by the Topic Gating (见上文「选题门控」)**; the probe keyword / report `search_strategy` MUST be the **PICOS-derived English query confirmed at the 检索前置门** (values only, dimension letters dropped), not the raw topic sentence.
+**Which dedup source to use is decided by the Topic Gating (见上文「选题门控」)**; the probe keyword / report `search_strategy` MUST be the **English search keyword confirmed at the 检索前置门** (A2 manual override > `topic_en` > Chinese topic), **never a PICOS-derived query**.
 - **Path A (full retrieval, default-recommended, no install needed)** → run the in-skill `dedup_probe` via `python scripts/run_topic_assessment.py --topic "<topic>" [--topic-en ...] [--picos '<json>']`; it probes Cochrane (CDSR) + PubMed/MEDLINE SR-MA live and returns real `hit_count` + top titles. This is the **exact same retrieval code the Web workbench calls** (`server.py:1456`), with identical parameters; execution layer unifies to ct-literature's fetchers when installed, falls back to `http_fetch` otherwise — identical code either way.
-- **Path B (simple probe, no install needed)** → ct-search remote `python adapters/ctsearch_client.py search --source europepmc --keyword "<topic>" --year-from <y-5>` (real `total_count` + top titles; the `search` subcommand takes no `--run`).
-- **Absolute fallback** (both paths' network unreachable) → `dedup_probe`'s built-in `http_fetch` layer (pure stdlib, direct Europe PMC) still returns real hit counts — live, no other skill required.
+- **Path B (simple probe, no install needed)** → ct-search remote `python adapters/ctsearch_client.py search --source ncbi --keyword "<topic>" --year-from <y-5>` (real `total_count` + top titles; NCBI is the primary source; Europe PMC is cross-check / Cochrane-specific only; the `search` subcommand takes no `--run`).
+- **Absolute fallback** (both paths' network unreachable) → `dedup_probe`'s built-in `http_fetch` layer (pure stdlib) still returns real hit counts — live, no other skill required.
 - **Optional enhancement** (only when user explicitly wants local PRISMA + Excel/HTML deliverables and ct-literature is installed) → `optional_ct_literature_command` from the gate; its `.merged.json` can supplement Stage-4 evidence. Not a prerequisite.
 
 Both paths return real `hit_count` + top titles that directly feed the novelty
@@ -281,7 +337,7 @@ firing dimension, e.g. `一票否决 (veto:novelty · 新颖性维度触发)`).
 > 结论有望上调，须重跑探针确认」，不要写「23→25」。同一道理：`candidate_landscape`
 > 的 `disposition` 叙述**不得复述 broad_n 数字**（表内已有该列），避免手填的
 > 208/17 与表内 217/20 打架；§12 风险里的「同类 SR/MA 严格口径」数量须用
-> 判定口径 `broad_n`（含 Cochrane），不要只写 EPMC 单源数（如 45）。
+> 判定口径 `broad_n`（含 Cochrane），不要只写单源数（如 45）。
 >
 > **叙述层自动清洗（2026-11-18）**：`generate_topic_report.py` 渲染前会跑
 > `_lint_narratives()`，把上述硬错误**自动剥离/改写并在报告末尾留痕**。因此
@@ -329,7 +385,7 @@ firing dimension, e.g. `一票否决 (veto:novelty · 新颖性维度触发)`).
 **键名必须逐字为 `candidate_landscape`**（不是 `candidates`、`gap_candidates`）。
 `generate_topic_report.py` 只读这一个键：拼错时 §5 的「候选方向缺口全景」段落与条形图
 会**静默渲染为空**，且脚本照常 `OK wrote …` 不报错 —— 2026-10-30 实测踩坑。
-`broad_n` 为**唯一判定依据**：同类 SR/MA 的严格口径数（EPMC `PUB_TYPE` 过滤 + Cochrane），
+`broad_n` 为**唯一判定依据**：同类 SR/MA 的严格口径数（NCBI `[pt]` 过滤 + Cochrane，2026-12-10 起），
 来自 `literature_probe.py` 的 `strict_hit_count`，由 `topic_assess.judge_gap()` 判定；
 **不得**用 `narrow_pubmed`（那是宽口径全文匹配，会造成与工作台矛盾）。缺失 `broad_n`
 的候选在条形图标「—（未提供严格数）」，不回退到宽口径。

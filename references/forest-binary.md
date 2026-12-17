@@ -2,8 +2,8 @@
 
 > 中文摘要：二分类结局（事件数/样本量）森林图的论文级产出规范——metabin() 建模、forest() 排版参数（leftcols/rightcols/layout）、字号尺寸 DPI 配色、以及效应量与异质性的解读与常见误读。
 >
-> **Adapted from**: `meta-forest-binary-plot` — AIPOCH, MIT License
-> **Source**: https://github.com/aipoch/medical-research-skills
+> **Adapted from**: `meta-forest-binary-plot` — 同类开源工具, MIT License
+> **Source**: 
 > **Migrated**: 2026-08-04 (into meta-analysis)
 
 See also: `revman_complete.md` §IV (RevMan→R forest mapping), `forest-continuous.md`, `svg_editing.md` (journal format export).

@@ -94,8 +94,8 @@ class MenuError(Exception):
 # i18n（自包含：不改动 ct-base 共享的 i18n_messages.json）
 # ---------------------------------------------------------------------------
 _T = {
-    "hdr":           {"zh": "## 当前流程设定 / Current pipeline settings:",
-                      "en": "## Current pipeline settings / 当前流程设定:"},
+    "hdr":           {"zh": "## 当前流程设定:",
+                      "en": "## Current pipeline settings:"},
     "nav":           {"zh": "全流程", "en": "Pipeline"},
     "soft":          {"zh": "软停 · 需你拍板", "en": "soft pause · needs your call"},
     "redline":       {"zh": "🔴 红线 · 必须你放行", "en": "🔴 redline · your approval required"},
@@ -433,18 +433,20 @@ def _a2_summary(sess, sr, nha, aw, lang):
     return lines
 
 
-#: A2 告警判定口径（用户裁定 2026-09-10）：**只看核心二源**。
-#: 与 adapters/block_a.py::CORE_SOURCES 必须一致（tests/test_flow_menu.py 有同步断言）。
-CORE_SOURCES = ("OpenAlex", "EuropePMC")
+#: A2 告警判定口径：**只看核心二源**。
+#: 2026-12-17 用户裁定：核心源由 OpenAlex+EuropePMC 改为 OpenAlex+PubMed（与
+#: adapters/block_a.py::CORE_SOURCES 同源——那边已于 2026-12-14 改 PubMed）。
+#: 必须与 block_a.CORE_SOURCES 一致（tests/test_flow_menu.py 有同步断言）。
+CORE_SOURCES = ("OpenAlex", "PubMed")
 
 
 def _a2_discrepancy(sess, sr, nha, aw, lang):
     """A2 存在的理由：暴露沉默漏检——但只对**核心二源**负责。
 
-    用户裁定（2026-09-10）：只要 OpenAlex + EuropePMC 正常返回数据即可，
-    其余源（bioRxiv / arXiv / Semantic Scholar 无 key 跳过等）**不再告警**。
+    用户裁定：只要 OpenAlex + PubMed 正常返回数据即可（2026-12-17 由 EuropePMC
+    改为 PubMed），其余源（EuropePMC / bioRxiv / arXiv / Semantic Scholar 等）**不再告警**。
 
-      D1  核心源缺位（OpenAlex/EuropePMC 有任一为 0/缺失） → 报
+      D1  核心源缺位（OpenAlex/PubMed 有任一为 0/缺失） → 报
       D2  by_source 为空 / total == 0                      → 确定性空结果，报
       D3  search_status != ok                              → 报（已由核心源口径派生）
       D4  调用方显式给了 --expected-sources                → 差集比对，**仅核心源**生效

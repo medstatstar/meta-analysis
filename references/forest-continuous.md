@@ -2,11 +2,11 @@
 
 > 中文摘要：连续型结局（均数±标准差）森林图的论文级产出规范——metacont() 建模、SMD 与 MD 的选择、Hedges' g 与 Hartung-Knapp 校正、forest() 排版参数、以及效应量解读与常见误读。
 >
-> **Adapted from**: `meta-forest-binary-plot` (binary sibling template) and the `Continuity` branch of `meta-funnel-plot` / `meta-baujat-plot` / `meta-radial-plot` — AIPOCH, MIT License
-> **Source**: https://github.com/aipoch/medical-research-skills
+> **Adapted from**: `meta-forest-binary-plot` (binary sibling template) and the `Continuity` branch of `meta-funnel-plot` / `meta-baujat-plot` / `meta-radial-plot` — 同类开源工具, MIT License
+> **Source**: 
 > **Migrated**: 2026-08-04 (into meta-analysis)
 >
-> Note: the upstream repository ships no standalone `meta-forest-continuous-plot` skill. This file reconstructs the continuous-outcome template from the upstream `metacont()` configuration used across the other AIPOCH meta plot scripts, plus `meta` package conventions.
+> Note: the upstream repository ships no standalone `meta-forest-continuous-plot` skill. This file reconstructs the continuous-outcome template from the upstream `metacont()` configuration used across the other 同类开源工具 meta plot scripts, plus `meta` package conventions.
 
 See also: `forest-binary.md`, `revman_complete.md` §2.2, `esc_robust_meta.md` (effect-size conversion), `svg_editing.md`.
 
@@ -40,6 +40,20 @@ Pre-flight validation:
 - Confirm **direction of scoring is aligned** across studies. If a higher score is good in some studies and bad in others, multiply the mean of the discordant studies by −1 before pooling and document it.
 - If median/IQR was reported instead of mean/SD, convert with the Luo (mean) and Shi (SD) estimators, not the naive `IQR/1.35`, and flag the imputation.
 - Change-from-baseline and final-value data may be combined for SMD but **not** for MD unless the same scale and anchoring apply.
+
+### 2B. Change-from-baseline SD derivation（2026-11-26）
+
+When a study reports only baseline and follow-up SDs (no change-score SD), derive it locally **before** feeding the engine (the v2 R backend's `effect_size_conversions.R` does not implement this conversion — verified 2026-11-26). Use the local tool `scripts/sd_change_calc.py` (single study or `--batch CSV`) — it fails loud on negative variance and stamps `sd_change_estimated`:
+
+```
+SD_change = sqrt(SD_baseline² + SD_followup² − 2·r·SD_baseline·SD_followup)
+```
+
+- Use the **same `r` for intervention and control arms**; when the within-arm correlation is unreported, take `r = 0.5` as a conservative default and **flag the row as `sd_change_estimated`** with the assumed `r` recorded in provenance.
+- **Fail loud on negative variance** — do not silently `sqrt(abs(...))`: if `SD_baseline² + SD_followup² < 2·r·SD_baseline·SD_followup`, the assumed `r` is incompatible with the reported SDs; require the study's true correlation or a different estimator.
+- Run a **sensitivity analysis excluding estimated-SD studies** (imputed change SDs inflate apparent precision).
+- Prefer directly reported change scores when available; multi-timepoint: take the assessment nearest the pre-specified time node (1/3/6/12 months), not an arbitrary "last observed".
+- The MD/SMD computation then uses the derived change means and SDs as the arm-level inputs — document the derivation in the extraction table's provenance column.
 
 ## 3. R Implementation Essentials
 

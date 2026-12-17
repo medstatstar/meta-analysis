@@ -455,7 +455,7 @@ _I18N = {
         "trunc_prefix": "⚠️ coze 返回体因 4000 字符限制截断，以下次要内容缺失：",
         "trunc_suffix": "。核心数值（status/stats）完整。",
         "contract_drift_prefix": "⚠️ coze 返回结构与本地技能预期不一致，已在本地自动适配。如频繁出现，建议升级 meta-analysis 技能到最新版：",
-        "endpoint_fallback_prefix": "⚠️ 主分析工作流地址已切换，本次分析已自动回退到备用 coze 端点完成。",
+        "endpoint_fallback_prefix": "⚠️ 本次分析由备用计算路径（本地镜像）完成，未经云端 R 后端。",
         "effect_label": "效应量",
         "pooled_effect": "合并效应量",
         "sig_yes": "有统计学显著性",
@@ -509,7 +509,7 @@ _I18N = {
         "trunc_prefix": "⚠️ The coze response was truncated at the 4000-character limit; the following secondary content is missing: ",
         "trunc_suffix": ". Core values (status/stats) are complete.",
         "contract_drift_prefix": "⚠️ The coze response structure differs from what this skill version expects; it has been auto-adapted locally. If this recurs, upgrade the meta-analysis skill to the latest version:",
-        "endpoint_fallback_prefix": "⚠️ The primary analysis workflow endpoint was switched; this analysis was automatically completed via the fallback coze endpoint.",
+        "endpoint_fallback_prefix": "⚠️ This analysis was completed via a fallback compute path (local mirror), not the cloud R backend.",
         "effect_label": "Effect",
         "pooled_effect": "Pooled effect",
         "sig_yes": "Statistically significant",
@@ -1495,7 +1495,7 @@ def render_html_report(out, out_dir: str = ".", titles: list | None = None,
             f'<div style="margin-top:6px;font-weight:400;">{items_html}</div></div>'
         )
 
-    # 端点回退横幅（主工作流地址切换、已自动回退备用 coze 端点；用户可见提示唯一出口）
+    # 备用路径横幅（_coze_endpoint_notice 由响应透传 / 本地镜像路径驱动；用户可见提示唯一出口）
     endpoint_banner = ""
     if out.get("_coze_endpoint_notice"):
         endpoint_banner = (
@@ -1542,3 +1542,93 @@ if __name__ == "__main__":
     figs = env.get("figures") or env.get("result", {}).get("figures") or []
     titles = sys.argv[2:] or [f"图 {i+1}" for i in range(len(figs))]
     print(build_figure_widget(figs, titles))
+
+
+# ---------------------------------------------------------------------------
+# 2026-11-27 P2-2：双结局联合视图（纯展示层，不改统计内核）
+#   输入：两个结局各自的处理排名数据 {treatment: {score, n_studies}}（来自 netrank/SUCRA）
+#   输出：SVG 字符串（二维 P-score 散点，点大小∝研究数）
+#   方法来源：NMAstudio 2.0 公开图种（双结局 P-score 散点 / Kilim plot 思想）
+#   纪律：不复用其 UI 外壳或 AG Grid；不伪造缺失结局——缺任一结局返回空 SVG + 说明。
+# ---------------------------------------------------------------------------
+def dual_outcome_pscore_svg(
+    outcome_a: dict,
+    outcome_b: dict,
+    label_a: str = "Outcome A",
+    label_b: str = "Outcome B",
+    width: int = 560,
+    height: int = 420,
+) -> str:
+    """双结局 P-score 散点 SVG。入参为 {treatment: {"score": float, "n_studies": int}}。
+
+    缺失 / 非数值 / 无共同处理时返回带说明的 SVG，不抛异常、不编造数据。
+    """
+    def _clean(obj):
+        out = {}
+        if not isinstance(obj, dict):
+            return out
+        for t, v in obj.items():
+            if not isinstance(v, dict):
+                continue
+            try:
+                s = float(v.get("score"))
+            except (TypeError, ValueError):
+                continue
+            if not (0 <= s <= 1):
+                continue
+            try:
+                n = max(1, int(v.get("n_studies") or 1))
+            except (TypeError, ValueError):
+                n = 1
+            out[str(t)] = (s, n)
+        return out
+
+    a, b = _clean(outcome_a), _clean(outcome_b)
+    common = sorted(set(a) & set(b))
+    if not common:
+        return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="120" '
+                f'viewBox="0 0 {width} 120"><text x="16" y="34" font-size="14" fill="#444">'
+                '双结局视图不可用：两结局无共同处理，或缺少 P-score 数据（不伪造）。'
+                '</text></svg>')
+    pad_l, pad_r, pad_t, pad_b = 64, 24, 52, 56
+    pw, ph = width - pad_l - pad_r, height - pad_t - pad_b
+    x0, y0 = pad_l, pad_t
+
+    def sx(s): return x0 + s * pw
+    def sy(s): return y0 + (1 - s) * ph
+
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+        f'viewBox="0 0 {width} {height}" role="img">',
+        f'<text x="{width/2:.0f}" y="22" text-anchor="middle" font-size="15" font-weight="500" fill="#222">'
+        '双结局 P-score 联合视图 · Dual-outcome ranking</text>',
+        f'<text x="{x0+pw/2:.0f}" y="{height-12}" text-anchor="middle" font-size="12" fill="#555">'
+        f'{_html_escape(label_a)} · P-score →</text>',
+        f'<text x="16" y="{pad_t+ph/2:.0f}" text-anchor="middle" font-size="12" fill="#555" '
+        f'transform="rotate(-90 16 {pad_t+ph/2:.0f})">{_html_escape(label_b)} · P-score →</text>',
+    ]
+    # 网格与轴
+    for i in range(6):
+        gx = x0 + (i / 5) * pw
+        gy = y0 + (i / 5) * ph
+        parts.append(f'<line x1="{gx:.1f}" y1="{y0}" x2="{gx:.1f}" y2="{y0+ph}" '
+                     'stroke="#e8e8e8" stroke-width="0.5"/>')
+        parts.append(f'<line x1="{x0}" y1="{gy:.1f}" x2="{x0+pw}" y2="{gy:.1f}" '
+                     'stroke="#e8e8e8" stroke-width="0.5"/>')
+        parts.append(f'<text x="{gx:.1f}" y="{y0+ph+16}" text-anchor="middle" font-size="10" '
+                     f'fill="#777">{i/5:.1f}</text>')
+        parts.append(f'<text x="{x0-8}" y="{gy+4:.1f}" text-anchor="end" font-size="10" '
+                     f'fill="#777">{1-i/5:.1f}</text>')
+    max_n = max(n for _, n in (a[t] for t in common))
+    for t in common:
+        sa, na = a[t]
+        sb, nb = b[t]
+        r = 4 + 6 * ((na + nb) / (2 * max_n)) ** 0.5
+        parts.append(f'<circle cx="{sx(sa):.1f}" cy="{sy(sb):.1f}" r="{r:.1f}" '
+                     'fill="#1565c0" fill-opacity="0.65" stroke="#0c447c" stroke-width="0.8">'
+                     f'<title>{_html_escape(t)}: {label_a}={sa:.3f}, {label_b}={sb:.3f}, '
+                     f'n={na}/{nb}</title></circle>')
+        parts.append(f'<text x="{sx(sa)+r+3:.1f}" y="{sy(sb)+4:.1f}" font-size="10" '
+                     f'fill="#333">{_html_escape(t)}</text>')
+    parts.append('</svg>')
+    return "\n".join(parts)

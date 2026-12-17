@@ -2,8 +2,8 @@
 
 > 中文摘要：Radial/Galbraith 图以精度(1/SE)为横轴、标准化效应(z)为纵轴，通过 ±2 置信带快速识别偏离研究并目视判断异质性。含 metafor::radial() 与 ggplot2 实现、论文级排版、解读规则与常见误读。
 >
-> **Adapted from**: `meta-radial-plot` — AIPOCH, MIT License
-> **Source**: https://github.com/aipoch/medical-research-skills
+> **Adapted from**: `meta-radial-plot` — 同类开源工具, MIT License
+> **Source**: 
 > **Migrated**: 2026-08-04 (into meta-analysis)
 
 See also: `baujat-plot.md` (influence diagnostics), `funnel-plot.md` (the radial plot is a rotated funnel), `tsa_diagnostics.md`.

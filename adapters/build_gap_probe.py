@@ -57,7 +57,7 @@ def _judge(broad_topic, narrow_cochrane, narrow_pubmed, broad_pubmed,
     judge_gap 吃 dedup.layers，故把双探针结果包装成同构 dict：
       · pubmed_meta = narrow_pubmed（含 strict_hit_count 严格口径）
       · cochrane   = narrow_cochrane
-      · ncbi_*     = None（无 NCBI 并列源时 judge_gap 自动 EPMC 严格优先）
+      · ncbi_*     = None（无 NCBI 并列源时 judge_gap 回退 EPMC 严格口径）
 
     ⚠️ 2026-11-18 修正：`narrow_cochrane` 契约是**探针结果 dict**（与
     `narrow_pubmed` 一致），旧版 `main()` 误传命中数 int，导致 `judge_gap`

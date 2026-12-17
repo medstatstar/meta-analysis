@@ -1,0 +1,465 @@
+{
+  "schema": "ct-literature.paywall-journals",
+  "version": "1.0.0",
+  "updated": "2026-12-13",
+  "policy": "保守判定：仅在期刊名/期刊专属 DOI 前缀命中「付费期刊」且该篇无任何 OA 信号时，才跳过撞付费墙的慢路径，直接走预印本检索。命中开放获取覆盖表（oa_overrides）一律不抄近路。 publisher 级 DOI 前缀（如 10.1016 Elsevier / 10.1038 Nature）不作为单独判据——大社多为混合出版，按前缀整段跳过会误伤合法 OA 文章。",
+  "oa_overrides": {
+    "description": "完全开放获取期刊 / 出版商：命中即禁用付费期刊快速路径（这些本来就能直接下，无需也不能跳过）",
+    "doi_prefixes": [
+      "10.3390",
+      "10.1371",
+      "10.3389",
+      "10.1186",
+      "10.7554",
+      "10.7717",
+      "10.1098/rsos",
+      "10.12688",
+    "10.1038/s41467",
+    "10.1038/s41598",
+    "10.1001/jamanetworkopen",
+      "10.1038/s41416",
+      "10.1016/j.celrep",
+      "10.1016/j.isci",
+      "10.1016/j.heliyon",
+      "10.1101",
+      "10.48550",
+      "10.1097/md"
+    ],
+    "journals": [
+      "Nature Communications",
+      "Scientific Reports",
+      "BMJ Open",
+      "The BMJ",
+      "BMJ",
+      "JAMA Network Open",
+      "PLOS ONE",
+      "PLOS Medicine",
+      "PLOS Computational Biology",
+      "PLOS Genetics",
+      "eLife",
+      "PeerJ",
+      "Wellcome Open Research",
+      "Gates Open Research",
+      "F1000Research",
+      "Royal Society Open Science",
+      "Cell Reports",
+      "iScience",
+      "Heliyon",
+      "Medicine",
+      "bioRxiv",
+      "medRxiv",
+      "arXiv"
+    ]
+  },
+  "journals": [
+    {
+      "name": "New England Journal of Medicine",
+      "aliases": ["N Engl J Med", "NEJM", "New England Journal of Medicine"],
+      "doi_prefixes": ["10.1056/nejm"],
+      "tier": "subscription",
+      "note": "NEJM 主刊订阅制；作者手稿可能在 PMC，OA 信号存在时不抄近路"
+    },
+    {
+      "name": "The Lancet",
+      "aliases": ["Lancet", "The Lancet"],
+      "doi_prefixes": ["10.1016/s0140-6736"],
+      "tier": "subscription"
+    },
+    {
+      "name": "The Lancet Oncology",
+      "aliases": ["Lancet Oncol", "The Lancet Oncology"],
+      "doi_prefixes": ["10.1016/s1470-2045"],
+      "tier": "subscription"
+    },
+    {
+      "name": "The Lancet Neurology",
+      "aliases": ["Lancet Neurol", "The Lancet Neurology"],
+      "doi_prefixes": ["10.1016/s1474-4422"],
+      "tier": "subscription"
+    },
+    {
+      "name": "The Lancet Infectious Diseases",
+      "aliases": ["Lancet Infect Dis", "The Lancet Infectious Diseases"],
+      "doi_prefixes": ["10.1016/s1473-3099"],
+      "tier": "subscription"
+    },
+    {
+      "name": "The Lancet Diabetes & Endocrinology",
+      "aliases": ["Lancet Diabetes Endocrinol", "The Lancet Diabetes and Endocrinology"],
+      "doi_prefixes": ["10.1016/s2213-8587"],
+      "tier": "subscription"
+    },
+    {
+      "name": "The Lancet Global Health",
+      "aliases": ["Lancet Glob Health", "The Lancet Global Health"],
+      "doi_prefixes": ["10.1016/s2214-109x"],
+      "tier": "subscription"
+    },
+    {
+      "name": "The Lancet Haematology",
+      "aliases": ["Lancet Haematol", "The Lancet Haematology"],
+      "doi_prefixes": ["10.1016/s2352-3026"],
+      "tier": "subscription"
+    },
+    {
+      "name": "The Lancet Gastroenterology & Hepatology",
+      "aliases": ["Lancet Gastroenterol Hepatol", "The Lancet Gastroenterology and Hepatology"],
+      "doi_prefixes": ["10.1016/s2468-1253"],
+      "tier": "subscription"
+    },
+    {
+      "name": "The Lancet Microbe",
+      "aliases": ["Lancet Microbe", "The Lancet Microbe"],
+      "doi_prefixes": ["10.1016/s2666-5247"],
+      "tier": "subscription"
+    },
+    {
+      "name": "The Lancet Rheumatology",
+      "aliases": ["Lancet Rheumatol", "The Lancet Rheumatology"],
+      "doi_prefixes": ["10.1016/s2665-9913"],
+      "tier": "subscription"
+    },
+    {
+      "name": "The Lancet Digital Health",
+      "aliases": ["Lancet Digit Health", "The Lancet Digital Health"],
+      "doi_prefixes": ["10.1016/s2589-7500"],
+      "tier": "subscription"
+    },
+    {
+      "name": "JAMA",
+      "aliases": ["JAMA", "Journal of the American Medical Association", "J Am Med Assoc"],
+      "doi_prefixes": ["10.1001/jama"],
+      "tier": "hybrid",
+      "note": "JAMA 主刊；JAMA Network Open（10.1001/jamanetworkopen）为 OA，已列入 oa_overrides 前缀，不会被误伤"
+    },
+    {
+      "name": "Nature",
+      "aliases": ["Nature"],
+      "doi_prefixes": ["10.1038/nature"],
+      "tier": "hybrid",
+      "note": "仅 Nature 主刊 DOI 前缀；Nature Communications / Scientific Reports 为 OA 且已列 oa_overrides"
+    },
+    {
+      "name": "Science",
+      "aliases": ["Science"],
+      "doi_prefixes": ["10.1126/science"],
+      "tier": "subscription"
+    },
+    {
+      "name": "Cell",
+      "aliases": ["Cell"],
+      "doi_prefixes": ["10.1016/j.cell"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Blood",
+      "aliases": ["Blood"],
+      "doi_prefixes": ["10.1182/blood."],
+      "tier": "hybrid",
+      "note": "Blood Advances（10.1182/bloodadvances）为 OA，不被此前缀覆盖"
+    },
+    {
+      "name": "Circulation",
+      "aliases": ["Circulation", "Circulation Journal"],
+      "doi_prefixes": ["10.1161/circulationaha"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Journal of Clinical Oncology",
+      "aliases": ["J Clin Oncol", "JCO", "Journal of Clinical Oncology"],
+      "doi_prefixes": ["10.1200/jco"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Annals of Internal Medicine",
+      "aliases": ["Ann Intern Med", "Annals of Internal Medicine"],
+      "doi_prefixes": ["10.7326/m"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Journal of the American College of Cardiology",
+      "aliases": ["J Am Coll Cardiol", "JACC", "Journal of the American College of Cardiology"],
+      "doi_prefixes": ["10.1016/j.jacc"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "European Heart Journal",
+      "aliases": ["Eur Heart J", "European Heart Journal"],
+      "doi_prefixes": ["10.1093/eurheartj"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Gut",
+      "aliases": ["Gut"],
+      "doi_prefixes": ["10.1136/gutjnl"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Nature Medicine",
+      "aliases": ["Nat Med", "Nature Medicine"],
+      "doi_prefixes": ["10.1038/nm"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Nature Genetics",
+      "aliases": ["Nat Genet", "Nature Genetics"],
+      "doi_prefixes": ["10.1038/ng"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Nature Immunology",
+      "aliases": ["Nat Immunol", "Nature Immunology"],
+      "doi_prefixes": ["10.1038/ni"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Nature Reviews Drug Discovery",
+      "aliases": ["Nat Rev Drug Discov", "Nature Reviews Drug Discovery"],
+      "doi_prefixes": ["10.1038/nrd"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Nature Reviews Immunology",
+      "aliases": ["Nat Rev Immunol", "Nature Reviews Immunology"],
+      "doi_prefixes": ["10.1038/nri"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Nature Reviews Cancer",
+      "aliases": ["Nat Rev Cancer", "Nature Reviews Cancer"],
+      "doi_prefixes": ["10.1038/nrc"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Cancer Cell",
+      "aliases": ["Cancer Cell"],
+      "doi_prefixes": ["10.1016/j.ccell"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Immunity",
+      "aliases": ["Immunity"],
+      "doi_prefixes": ["10.1016/j.immuni"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Neuron",
+      "aliases": ["Neuron"],
+      "doi_prefixes": ["10.1016/j.neuron"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Molecular Cell",
+      "aliases": ["Mol Cell", "Molecular Cell"],
+      "doi_prefixes": ["10.1016/j.molcel"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Gastroenterology",
+      "aliases": ["Gastroenterology"],
+      "doi_prefixes": ["10.1053/j.gastro"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Journal of Hepatology",
+      "aliases": ["J Hepatol", "Journal of Hepatology"],
+      "doi_prefixes": ["10.1016/j.jhep"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Clinical Gastroenterology and Hepatology",
+      "aliases": ["Clin Gastroenterol Hepatol", "Clinical Gastroenterology and Hepatology"],
+      "doi_prefixes": ["10.1016/j.cgh"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "American Journal of Obstetrics and Gynecology",
+      "aliases": ["Am J Obstet Gynecol", "American Journal of Obstetrics and Gynecology", "AJOG"],
+      "doi_prefixes": ["10.1016/j.ajog"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Obstetrics and Gynecology",
+      "aliases": ["Obstet Gynecol", "Green Journal", "Obstetrics & Gynecology"],
+      "doi_prefixes": ["10.1097/aog"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Fertility and Sterility",
+      "aliases": ["Fertil Steril", "Fertility and Sterility"],
+      "doi_prefixes": ["10.1016/j.fertnstert"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Critical Care Medicine",
+      "aliases": ["Crit Care Med", "Critical Care Medicine"],
+      "doi_prefixes": ["10.1097/ccm"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Anesthesiology",
+      "aliases": ["Anesthesiology"],
+      "doi_prefixes": ["10.1097/aln"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Stroke",
+      "aliases": ["Stroke"],
+      "doi_prefixes": ["10.1161/strokeaha"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Hypertension",
+      "aliases": ["Hypertension"],
+      "doi_prefixes": ["10.1161/hypertensionaha"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Journal of the American Society of Nephrology",
+      "aliases": ["J Am Soc Nephrol", "JASN", "Journal of the American Society of Nephrology"],
+      "doi_prefixes": ["10.1681/asn"],
+      "tier": "hybrid",
+      "note": "满 12 个月后 OA，OA 信号存在时不抄近路"
+    },
+    {
+      "name": "Kidney International",
+      "aliases": ["Kidney Int", "Kidney International"],
+      "doi_prefixes": ["10.1016/j.kint"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "American Journal of Respiratory and Critical Care Medicine",
+      "aliases": ["Am J Respir Crit Care Med", "AJRCCM", "American Journal of Respiratory and Critical Care Medicine"],
+      "doi_prefixes": ["10.1164/rccm"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "European Respiratory Journal",
+      "aliases": ["Eur Respir J", "European Respiratory Journal"],
+      "doi_prefixes": ["10.1183/13993003"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Neurology",
+      "aliases": ["Neurology"],
+      "doi_prefixes": ["10.1212/wnl"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Brain",
+      "aliases": ["Brain"],
+      "doi_prefixes": ["10.1093/brain"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "American Journal of Psychiatry",
+      "aliases": ["Am J Psychiatry", "American Journal of Psychiatry", "AJP"],
+      "doi_prefixes": ["10.1176/appi.ajp"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Biological Psychiatry",
+      "aliases": ["Biol Psychiatry", "Biological Psychiatry"],
+      "doi_prefixes": ["10.1016/j.biopsych"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Molecular Psychiatry",
+      "aliases": ["Mol Psychiatry", "Molecular Psychiatry"],
+      "doi_prefixes": ["10.1038/s41380"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Clinical Infectious Diseases",
+      "aliases": ["Clin Infect Dis", "Clinical Infectious Diseases"],
+      "doi_prefixes": ["10.1093/cid"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Clinical Cancer Research",
+      "aliases": ["Clin Cancer Res", "Clinical Cancer Research"],
+      "doi_prefixes": ["10.1158/1078-0432"],
+      "tier": "hybrid",
+      "note": "满 1 年后免费，OA 信号存在时不抄近路"
+    },
+    {
+      "name": "Cancer Research",
+      "aliases": ["Cancer Res", "Cancer Research"],
+      "doi_prefixes": ["10.1158/0008-5472"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Radiology",
+      "aliases": ["Radiology"],
+      "doi_prefixes": ["10.1148/radiol"],
+      "tier": "hybrid",
+      "note": "RSNA 6 个月后免费，OA 信号存在时不抄近路"
+    },
+    {
+      "name": "Journal of Bone and Joint Surgery",
+      "aliases": ["J Bone Joint Surg Am", "JBJS", "Journal of Bone and Joint Surgery"],
+      "doi_prefixes": ["10.2106/jbjs"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Mayo Clinic Proceedings",
+      "aliases": ["Mayo Clin Proc", "Mayo Clinic Proceedings"],
+      "doi_prefixes": ["10.1016/j.mayocp"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "The American Journal of Medicine",
+      "aliases": ["Am J Med", "The American Journal of Medicine"],
+      "doi_prefixes": ["10.1016/j.amjmed"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Journal of Clinical Endocrinology & Metabolism",
+      "aliases": ["J Clin Endocrinol Metab", "JCEM", "Journal of Clinical Endocrinology and Metabolism"],
+      "doi_prefixes": ["10.1210/clinem"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Diabetologia",
+      "aliases": ["Diabetologia"],
+      "doi_prefixes": ["10.1007/s00125"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Hepatology",
+      "aliases": ["Hepatology"],
+      "doi_prefixes": ["10.1002/hep"],
+      "tier": "hybrid",
+      "note": "Hepatology Communications（Wiley OA）不在此前缀覆盖内"
+    },
+    {
+      "name": "AIDS",
+      "aliases": ["AIDS"],
+      "doi_prefixes": ["10.1097/qad"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Thorax",
+      "aliases": ["Thorax"],
+      "doi_prefixes": ["10.1136/thoraxjnl"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "Heart",
+      "aliases": ["Heart"],
+      "doi_prefixes": ["10.1136/heartjnl"],
+      "tier": "hybrid"
+    },
+    {
+      "name": "QJM: An International Journal of Medicine",
+      "aliases": ["QJM", "Q J Med", "QJM: An International Journal of Medicine"],
+      "doi_prefixes": ["10.1093/qjmed"],
+      "tier": "hybrid"
+    }
+  ],
+  "sources": [
+    "Crossref DOI registrant prefixes (10.1056=NEJM, 10.1016=Elsevier, 10.1038=Nature Portfolio, 10.1001=AMA/JAMA, 10.1093=Oxford, 10.1097=Wolters Kluwer, 10.1126=AAAS)",
+    "DOAJ / 出版商官方 OA 声明：MDPI(10.3390)、PLOS(10.1371)、Frontiers(10.3389)、BMC(10.1186)、eLife(10.7554)、Nature Communications(s41467)、Scientific Reports(s41598)、JAMA Network Open 均为完全 OA",
+    "期刊订阅/混合模式为行业通行事实；因模式会随时间变化，列表须定期人工复核"
+  ]
+}

@@ -55,7 +55,7 @@ out = {
     # run_task.R 的 repro 已是 {r, r_version, packages} 结构，直接透传；
     # 若无则降级为空字符串兜底（render_html_report 接受 {"r": "..."}）
     "repro": repro if isinstance(repro, dict) else {"r": repro or ""},
-    # 注意：不设置 _coze_endpoint_notice —— 其内置横幅文案为"回退到备用 coze 端点"，
+    # 注意：不设置 _coze_endpoint_notice —— 其内置横幅文案为"备用计算路径（本地镜像）"，
     # 与本地 R 引擎镜像场景不符，避免误导归因。本地引擎来源已在案例文件中说明。
 }
 

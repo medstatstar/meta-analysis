@@ -19,7 +19,7 @@
 | PRISMA 2020 流程图 | ✅ 投稿级 | task `prisma_flow`（`metagear::plot_PRISMA`，矢量 SVG） |
 | PRISMA 2020 检查表（27 项） | ✅ | task `prisma_checklist` |
 | 偏倚风险图（traffic-light / summary bar） | ✅ | task `rob2` / `rob_summary` |
-| GRADE 证据分级 | ✅ | task `grade` |
+| GRADE 证据分级 | ✅ | task `grade`（SoF 表 / Evidence Profile 结构见 `grade_summary_of_findings.md`） |
 | 文献筛选（纳入/排除判定） | ✅ | **agent 行为层**（对话中逐条判定，见 §2） |
 | 数据提取表 | ⚠️ 模板 | §3 提供字段模板；引擎不存表，由 agent 在对话中维护 |
 | 全面文献检索 | ❌ | 转 `ct-literature`（含 `screen_prisma.py`） |

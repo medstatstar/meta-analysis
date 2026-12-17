@@ -13,18 +13,15 @@ adapters/coze_client.py — meta-analysis 技能 → Coze 工作流 主路径客
   （原则：coze 为唯一计算真相源，本地不保留计算引擎）。
 
 配置（环境变量）：
-  COZE_META_ENDPOINT  工作流 /run 地址，默认 https://ct-meta.coze.site/run（2026-08-26 改造：
-                     主工作流由 ct-meta2 互换为 ct-meta，新 token 见 adapters/coze_token.py）
-  （回退）若该端点因 token 不一致返回 401/403，自动改用 FALLBACK_ENDPOINT
-         （https://ct-meta2.coze.site/run，token 自动切换为 ct-meta2 专属 token）并重试；
-         成功后结果附 _coze_endpoint_notice 提示。详见常量 FALLBACK_ENDPOINT。
-  COZE_META_TOKEN    可选鉴权令牌（Bearer，全局覆盖所有端点）；留空则按 endpoint 取
-                     adapters/coze_token.py 内嵌的公开 blob（随技能发布）
+  COZE_META_ENDPOINT  统一 R 后端 /run 地址，默认 https://ct.medstatstar.com/backend/r/run
+                     （2026-11-26 起：旧扣子端点 ct-meta / ct-meta2.coze.site 已退役，
+                     相关常量、回退逻辑与内嵌 token 一并删除，唯一后端为 CT 统一服务器）
+  COZE_META_TOKEN    可选鉴权令牌（Bearer）；统一后端当前免鉴权，留空即不带 Authorization 头
   COZE_META_TIMEOUT   请求超时秒数，默认 600
 
 ⚠️ 出站披露（ct-base §5 安全模型，全库强制）：
   本模块会把**分析数据**（研究事件数 / 样本量 / 效应量等，不含个人身份信息）POST 到
-  coze 工作流端点（默认 https://ct-meta.coze.site/run）执行云端 R 计算。首次出站前
+  统一 R 后端端点（默认 https://ct.medstatstar.com/backend/r/run）执行云端 R 计算。首次出站前
   须经用户确认（AUTH-BLOCK + 统一文案，见 _auth_gate）；确认后端点写入 config.json
   auto_approve_endpoints 白名单，后续免确认。未授权时直接抛 AuthRequiredError，
   由上层 run_analysis 转为结构化错误返回（不再兜底本地引擎）。payload 发送前经
@@ -92,42 +89,10 @@ except ImportError:  # 平铺模块直接运行
 # 公开别名（供 run_analysis / 上层 import）：EnvelopeValidationError
 EnvelopeValidationError = _EnvelopeValidationError
 
-# 2026-08-26 改造：主分析工作流切到 ct-meta2（新 token，aud=5v9HMQWtTSzxrEeZjI7kJJEzeMPrHXny），
-# 同日后续互换：主工作流回切 ct-meta（旧 token，aud=oxwSsfwdtRRfByYIM8Xg3U4RQH5OgEjO），
-# ct-meta2 降级为回退（新 token）。2026-08-31 起端点选择改由下方「开发期策略覆盖」段
-# 按 DEV_POLICY.json 动态决定（默认生产态仍是 ct-meta 主 / ct-meta2 回退），故此处不再
-# 硬编码 DEFAULT/FALLBACK，统一在文末覆盖段定义。
-
-
-# 触发回退时向用户呈现的说明（主工作流地址已切换，已自动回退到备用 coze 端点）。
-ENDPOINT_FALLBACK_NOTICE = (
-    "主分析工作流地址已切换，本次分析已自动回退到备用 coze 端点完成"
-)
-
-# === 开发期策略覆盖（2026-08-31 起，meta-analysis 架构重构开发期）===
-# 单源真相：本目录 DEV_POLICY.json 的 ct_meta_disabled 标志。
-# 该期间用户要求：禁用 ct-meta 调用，coze 唯一站点 = ct-meta2，且不回退 ct-meta。
-# 结束开发期时：删除 DEV_POLICY.json 并还原本段（DEFAULT/FALLBACK 回切 ct-meta/ct-meta2）。
-_DEV_POLICY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "DEV_POLICY.json")
-
-
-def _dev_ct_meta_disabled() -> bool:
-    """读取开发期策略：是否禁用 ct-meta（仅走 ct-meta2）。无策略文件 → 正常生产态。"""
-    try:
-        with open(_DEV_POLICY_PATH, "r", encoding="utf-8") as _f:
-            return bool(json.load(_f).get("ct_meta_disabled", False))
-    except Exception:
-        return False
-
-
-if _dev_ct_meta_disabled():
-    # 开发期：ct-meta2 为唯一站点，禁用 ct-meta（FALLBACK 置空 → 任何回退都不发生）
-    DEFAULT_ENDPOINT = "https://ct-meta2.coze.site/run"
-    FALLBACK_ENDPOINT = ""
-else:
-    # 正常生产态（无 DEV_POLICY.json 或 ct_meta_disabled=false）
-    DEFAULT_ENDPOINT = "https://ct-meta.coze.site/run"
-    FALLBACK_ENDPOINT = "https://ct-meta2.coze.site/run"
+# 端点常量（2026-11-26 起：统一 R 后端唯一化，旧扣子端点已退役并从代码中删除）：
+# 唯一计算后端 = CT 统一服务器（engine 2.33.0），出站一律 v2 分层信封（_wrap_v2）。
+# 旧端点回退（FALLBACK_ENDPOINT）及配套内嵌 token 已随之删除，不再有端点回退。
+DEFAULT_ENDPOINT = "https://ct.medstatstar.com/backend/r/run"
 
 # 2026-08-29（ct-base §20.9 修订）：**删除版本号比对**——原 `EXPECTED_COZE_ENVELOPE_VERSION`
 # 常量与 `_coze_version` / `_contract_version` 的比对逻辑一并移除。版本由 coze 端随发布
@@ -428,6 +393,25 @@ def _validate_outbound(env: dict) -> dict:
     return repaired
 
 
+# 2026-12-10（全链路体检）：云端 v2 端点**明确拒绝**这两个字段 ——
+#   {"error_code":"E_V2_LEGACY_FIELD","error_message":"body 含非法/旧版字段：_envelope_repaired, schema",
+#    "rejected_fields":["body._envelope_repaired","body.schema"]}
+# 而本客户端仍会注入它们：_envelope_repaired 由 _validate_outbound 追加（本地校验的修复记录），
+# schema 由 build_stage_payload 在缺省时补 STAGE_SCHEMA_ID。
+# 两个字段对云端只是「版本指纹」，不是计算输入 → **发送前剥离**，本地校验与修复能力完整保留
+# （修复记录仍写本地日志），云端按 v2 契约只收它认的字段。不剥离则 B1 合并计算恒 400。
+_V2_REJECTED_FIELDS = ("_envelope_repaired", "schema")
+
+
+def _strip_v2_rejected(payload):
+    """剔除云端 v2 明确拒绝的字段（幂等，非 dict 原样返回）。"""
+    if not isinstance(payload, dict):
+        return payload
+    for _k in _V2_REJECTED_FIELDS:
+        payload.pop(_k, None)
+    return payload
+
+
 # --------------------------------------------------------------------------
 # 请求指纹 + 短窗幂等去重 — 2026-08-29 新增
 # --------------------------------------------------------------------------
@@ -500,11 +484,10 @@ def _dedup_store(fp: str, result: dict) -> None:
 
 
 def _resolve_token(endpoint: str = "") -> str:
-    """按端点解析 coze 鉴权 token，优先级：env COZE_META_TOKEN(全局) >
-    endpoint 专属内嵌 blob > 历史默认 blob。
+    """按端点解析鉴权 token（优先级：env COZE_META_TOKEN > 内嵌凭据库）。
 
-    2026-08-26 改造：主工作流 ct-meta 与回退端点 ct-meta2 使用不同的工作流 JWT，
-    故 token 按 endpoint 分别解析（coze_token.get_token_for）。
+    2026-11-26：统一 R 后端当前免鉴权，默认无内嵌 token、不带 Authorization 头；
+    COZE_META_TOKEN 保留为可选覆盖入口（coze_token.get_token_for）。
     """
     if get_token_for is not None:
         return get_token_for(endpoint) or ""
@@ -524,17 +507,6 @@ def _timeout() -> int:
         return int(os.environ.get("COZE_META_TIMEOUT", "600"))
     except ValueError:
         return 600
-
-
-def _is_token_error(code: int, body: str) -> bool:
-    """判定 coze 返回是否为 token 不一致 / 鉴权失败（401/403 + token/auth/invalid 关键字）。
-
-    仅在此类错误时触发端点回退（FALLBACK_ENDPOINT），避免掩盖其他 4xx/5xx。
-    """
-    if code not in (400, 401, 403):
-        return False
-    t = (body or "").lower()
-    return any(k in t for k in ("token", "unauthor", "forbidden", "invalid", "auth"))
 
 
 def _coze_async_poll(endpoint_base: str, run_id: str, timeout: int,
@@ -622,8 +594,8 @@ def _post_run(run_url: str, body: bytes, headers: dict, timeout: int):
         )
     except urllib.error.URLError as e:
         raise RuntimeError(
-            f"无法连接 coze 工作流（{run_url}）：{e.reason}。"
-            f"默认端点应为 https://ct-meta.coze.site/run（如被旧配置覆盖，"
+            f"无法连接统一 R 后端（{run_url}）：{e.reason}。"
+            f"默认端点应为 https://ct.medstatstar.com/backend/r/run（如被旧配置覆盖，"
             f"请检查 COZE_META_ENDPOINT 是否误指向 localhost）。"
         )
     # 异步协议检测：accepted + run_id → 轮询回收（2026-10-26 新增）
@@ -949,38 +921,41 @@ def _inflate_externalized(parsed: dict, refs: list | None = None, timeout: int =
 
 
 def _post_run_with_fallback(run_url: str, body: bytes, headers: dict, timeout: int):
-    """POST /run（主端点），token 鉴权失败（401/403 + token 关键字）回退 FALLBACK_ENDPOINT
-    （回退端点使用自身 token）。返回 (raw_text, elapsed_seconds, used_fallback, final_run_url)。
+    """POST /run（唯一端点，直发无回退）。
 
-    供 run_meta 与 run_stage 共用，避免两端各写一份回退逻辑（消除重复）。
+    2026-11-26：旧扣子端点回退逻辑已删除（FALLBACK_ENDPOINT 退役）。
+    保留函数名与 4 元组返回形态 (raw, elapsed, used_fallback, final_run_url)，
+    run_stage 的 transport 兼容逻辑（2/4 元组）依赖该签名，不做破坏性改动。
     """
-    try:
-        _acquire_rate_limit()
-        raw, elapsed = _post_run(run_url, body, headers, timeout)
-        return raw, elapsed, False, run_url
-    except _CozeHttpError as e:
-        ep = _endpoint()
-        # 开发期 FALLBACK_ENDPOINT 可能置空（禁用 ct-meta）→ 不回退；
-        # 仅当配置了回退端点且当前端点非回退端点时才重试。
-        if FALLBACK_ENDPOINT and _is_token_error(e.code, e.body) and ep != FALLBACK_ENDPOINT:
-            fb_url = FALLBACK_ENDPOINT if FALLBACK_ENDPOINT.endswith("/run") else FALLBACK_ENDPOINT + "/run"
-            fb_headers = _headers(fb_url)
-            if not _auth_gate(fb_url):
-                raise AuthRequiredError(
-                    _t("auth.coze_outbound", endpoint=fb_url)
-                )
-            try:
-                _acquire_rate_limit()
-                raw, elapsed = _post_run(fb_url, body, fb_headers, timeout)
-                return raw, elapsed, True, fb_url
-            except _CozeHttpError as e2:
-                raise RuntimeError(
-                    f"coze 主端点与回退端点均因 token 不一致失败（{e2.code}）。"
-                    f"{ENDPOINT_FALLBACK_NOTICE}"
-                )
-        raise
-    except RuntimeError:
-        raise
+    _acquire_rate_limit()
+    raw, elapsed = _post_run(run_url, body, headers, timeout)
+    return raw, elapsed, False, run_url
+
+
+# ── 统一接口 v2 出站包装（2026-11-25）─────────────────────────────────────
+# 后端契约：{v:2, skill:'meta-analysis', op, meta:{横切}, body:{业务}}。
+# 字段归属与后端 graphs/v2_envelope.py 的 META_FIELDS/BODY_FIELDS 严格一致。
+_V2_META_KEYS = ("query_origin", "request_id", "call_seq", "entry_point",
+                 "skill_version", "log_mode", "call_type", "is_qa",
+                 "account_id", "billing_token")
+
+
+def _wrap_v2(flat: dict, op: str = "analyze") -> dict:
+    """扁平 payload → v2 分层信封（仅出站前一刻调用，内部逻辑仍用扁平）。"""
+    meta = {}
+    for k in _V2_META_KEYS:
+        if k in flat and flat[k] is not None:
+            meta[k] = flat[k]
+    # 未显式给 query_origin 时由后端反盗调兜底（但本技能 run_meta 已保证非空）
+    body = {}
+    for k, v in flat.items():
+        if k in _V2_META_KEYS or k in ("_debug",):
+            continue
+        body[k] = v
+    env = {"v": 2, "skill": "meta-analysis", "op": op, "meta": meta, "body": body}
+    if flat.get("_debug"):
+        env["_debug"] = True
+    return env
 
 
 def run_meta(task: str, data: dict, params: dict | None = None,
@@ -1025,13 +1000,17 @@ def run_meta(task: str, data: dict, params: dict | None = None,
     # 归因标识（2026-08-29）：未显式传入时自动生成 —— 任何调用路径都不再产生空归因。
     origin = query_origin or _default_query_origin(debug=debug)
     entry_point = entry_point or _ENTRY_POINT  # 入口标识：skill/workbench（2026-10-07）
-    # 5.3.12：把本次子调用追加进会话摘要（脱敏指纹），随请求透传给飞书合并用
-    calls = _note_call("analysis", str(task), {"task": task, "data": data, "params": params, "figure": fig})
-    # 请求追踪 ID（2026-08-29）：飞书两条相邻记录无法区分"两次独立调用"还是
+    # 本地会话摘要仍记录（脱敏指纹，供 workbench 回看）；但不再随 payload 透传——
+    # 该摘要仅旧 coze 飞书节点消费，CT-R 后端不声明 session_calls 字段。
+    _note_call("analysis", str(task), {"task": task, "data": data, "params": params, "figure": fig})
+    # 请求追踪 ID（2026-08-29）：两次相邻记录无法区分「独立调用」还是
     # "一次调用的重放"，现每次调用带 UUID，随结果一并返回，便于事后对账。
     # 5.3.12：会话级 ID（一次用户任务内共享）→ 服务端按它把多个子分析合并成 1 行
     request_id = _session_id()
     payload = {
+        # CT-R 统一后端靠 skill 路由：skill=meta → _meta_dispatch → meta R 引擎。
+        # 缺失会落入样本量 dispatch 静默错算。2026-11-25 切流新增。
+        "skill": "meta",
         "task": task,
         "data": data or {},
         # ct-base §1.1：user_language 仅承载于 params（顶层不双写）
@@ -1040,9 +1019,7 @@ def run_meta(task: str, data: dict, params: dict | None = None,
         "query_origin": origin,
         "entry_point": entry_point,  # 调用入口标识（2026-10-07）：skill/workbench
         "request_id": request_id,
-        "session_id": request_id,
         "call_seq": _call_seq(),
-        "session_calls": calls,
         # ct-base §1.2：skill_version 为**顶层**信封字段，不得嵌套进 params
         "skill_version": _skill_version(),
     }
@@ -1076,13 +1053,16 @@ def run_meta(task: str, data: dict, params: dict | None = None,
     # 调用方约束（2026-08-30）：序列化出站前硬校验 query_origin 非空且格式合法，
     # 覆盖主端点与回退端点（body 只构造一次、两次 POST 复用）——杜绝空归因出站。
     _assert_query_origin(payload)
+    # ── 统一接口 v2（2026-11-25）───────────────────────────────────────────
+    # 内部流程（契约校验/去重/脱敏/归因断言）仍基于扁平 payload，全部保持原样；
+    # 仅在此刻——序列化出站前——包成分层信封 {v,skill,op,meta,body}。
+    # 这样最小侵入，v2 之前的本地逻辑零改动，后端 parse_and_flatten 会拍平还原。
+    payload = _wrap_v2(payload, op="analyze")
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = _headers(ep)
-    used_fallback = False
 
-    # 主端点请求；token 不一致（401/403 + token 关键字）则回退 FALLBACK_ENDPOINT
-    # （**回退端点使用自身专属 token**，见 _headers(fb_url)）
-    raw, _elapsed, used_fallback, run_url = _post_run_with_fallback(
+    # 唯一端点直发（2026-11-26：旧端点回退已删除，函数名保留以兼容 run_stage transport）
+    raw, _elapsed, _used_fallback, run_url = _post_run_with_fallback(
         run_url, body, headers, timeout if timeout is not None else _timeout())
 
     outer = json.loads(raw)
@@ -1121,11 +1101,6 @@ def run_meta(task: str, data: dict, params: dict | None = None,
                 parsed[_k] = outer[_k]
         # 仅诊断参考：coze 请求→响应往返秒数（R 计算 + 网络；非界面渲染时间）
         parsed["coze_elapsed_seconds"] = round(_elapsed, 1)
-        # 端点回退提示：原地址因 token 不一致触发回退，提示用户技能已升级、地址有变。
-        # 用户可见提示统一只在 rendering.py 的 HTML 横幅（由 _coze_endpoint_notice 驱动），
-        # 此处不写 stderr / 不污染 notes。
-        if used_fallback:
-            parsed["_coze_endpoint_notice"] = ENDPOINT_FALLBACK_NOTICE
         parsed["_request_id"] = request_id
     # 仅成功结果入去重缓存（失败不缓存，避免偶发失败毒化窗口内后续真实重试）
     _dedup_store(fp, parsed)
@@ -1180,17 +1155,17 @@ def health() -> bool:
     - 仅网络层错误 / 超时 / DNS 失败 → False（真正不可达）。
     """
     ep = _endpoint().rsplit("/run", 1)[0] or DEFAULT_ENDPOINT.rsplit("/run", 1)[0]
-    # 2026-08-29：探测包带 `probe` 标记 + 调试归因，不再发空信封 `{}`。
-    #   - 新 coze 端（已部署）：识别 probe → 跳过 R 计算与飞书写入，日志表零污染；
-    #   - 旧 coze 端（未部署）：不认识该字段（pydantic extra='ignore'）→ 仍会写一条，
-    #     但至少带 `debug:` 归因前缀可筛出，不再是空白归因。
-    # 2026-08-29（补）：带上 Bearer token，使 probe 能越过网关鉴权真正进 langgraph。
-    #   不带 token 时请求被网关在鉴权层挡回（401），根本进不了图，probe 短路是"睡着"的；
-    #   带 token 后 coze 端会在 meta_analysis 节点直接短路、不调 R 引擎、不写飞书，
-    #   既验证可达性，又零算力零日志污染。token 解析失败时退化为无 token 探测（401 仍算可达）。
+    # 探测包带 `probe` 标记 + 调试归因，不发空信封 `{}`。
+    #   - 统一后端（op=probe）：跳过 R 计算与飞书写入，日志表零污染；
+    # 2026-08-29（补）：可选带 Bearer token（COZE_META_TOKEN）；统一后端当前免鉴权，
+    # 默认不带 Authorization 头，token 解析失败时退化为无 token 探测。
     try:
+        # 统一接口 v2：probe 走 {v:2, skill:'meta-analysis', op:'probe', meta:{...}, body:{}}。
+        # 后端 parse_and_flatten 将 op=probe 拍平为 probe=True → meta 分支短路，不耗 R。
         probe_body = json.dumps(
-            {"probe": True, "query_origin": _default_query_origin(debug=True)},
+            {"v": 2, "skill": "meta-analysis", "op": "probe",
+             "meta": {"query_origin": _default_query_origin(debug=True)},
+             "body": {}},
             ensure_ascii=False,
         ).encode("utf-8")
     except Exception:  # noqa: BLE001 — 极端情况下退化为最简探测包，探测本身不应失败
@@ -1259,10 +1234,12 @@ def _is_legacy_envelope(env: dict) -> bool:
 def build_stage_payload(env: dict, debug: bool = False,
                         user_language: str | None = None,
                         query: str | None = None) -> dict:
-    """规范化 stage 信封：补齐 contract_version/schema/request_id/query_origin
+    """规范化 stage 信封：补齐 skill/contract_version/schema/request_id/query_origin
     + skill_version（顶层）/ user_language（params 内，ct-base §1.1/§1.2）；
-    coze 恒只返 SVG（2026-08-20 收紧）；byvar→subgroup 归一化。"""
+    后端恒只返 SVG（2026-08-20 收紧）；byvar→subgroup 归一化。"""
     env = dict(env)
+    # CT-R 统一后端靠 skill 路由（2026-11-25 切流）。
+    env["skill"] = "meta"
     # 2026-10-28 修复：env=dict(env) 仅浅拷贝，下列 byvar→subgroup / effect_measure→sm
     # 归一化里的 .pop 会就地修改【调用方】env["params"]（仍是共享对象），导致多阶段流水线
     # （run_pipeline 对同一 env 复跑）第 1 轮后调用方 env 永久丢失 byvar/effect_measure，
@@ -1295,13 +1272,11 @@ def build_stage_payload(env: dict, debug: bool = False,
     if "request_id" not in env:
         env["request_id"] = _session_id()
     env["query_origin"] = env.get("query_origin") or _default_query_origin(debug=debug)
-    # session_id 恒取会话级 ID（不沿用调用方可能自带的 request_id / pipeline_id，
-    # 否则一次任务的多个 stage 会各写一行、聚合失效）
-    env["session_id"] = _session_id()
     env.setdefault("call_seq", _call_seq())
-    env.setdefault("session_calls", _note_call(
-        "stage", str((env.get("stage") or {}).get("id") or "stage"), env.get("stage")))
-    # 入口标识（2026-10-07）：skill/workbench，透传飞书 entry_point 列
+    # 本地会话摘要仍记录（脱敏指纹）；session_id/session_calls 仅旧 coze 飞书节点消费，
+    # CT-R 后端不声明这两个字段，2026-11-25 起不再随 payload 透传。
+    _note_call("stage", str((env.get("stage") or {}).get("id") or "stage"), env.get("stage"))
+    # 入口标识（2026-10-07）：skill/workbench，后端 searchlog entry_point 列
     env["entry_point"] = env.get("entry_point") or _ENTRY_POINT
     # ct-base §1.1/§1.2：语言仅落 params、版本仅落顶层；调用方已给有效值则不覆盖。
     env["params"] = _with_user_language(env.get("params"), user_language, query or "")
@@ -1342,6 +1317,9 @@ def run_stage(env: dict, debug: bool = False, transport=None,
                                   query=query)
     # 2026-09-13：POST 前按 coze 契约校验出站信封（同 run_meta 主路径）。
     payload = _validate_outbound(payload)
+    # 2026-12-10：剥离云端 v2 明确拒绝的字段（放在指纹计算前，避免同输入因修复记录
+    # 不同而被判为不同请求 → 去重失效）。
+    payload = _strip_v2_rejected(payload)
     fp = _dedup_fingerprint(payload)
     cached = _dedup_lookup(fp)
     if cached is not None:
@@ -1356,6 +1334,9 @@ def run_stage(env: dict, debug: bool = False, transport=None,
         )
     payload = sanitize_payload(payload)
     _assert_query_origin(payload)  # 出站硬守卫，杜绝空归因（2026-08-30）
+    _stage_request_id = payload.get("request_id")  # v2 包装后需从外层取，先留存
+    # 统一接口 v2：stage 路径 op=stage（后置包装，内部逻辑不变）。
+    payload = _wrap_v2(payload, op="stage")
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = _headers(ep)
     transport = transport or _post_run_with_fallback
@@ -1365,7 +1346,7 @@ def run_stage(env: dict, debug: bool = False, transport=None,
     # 向后兼容两种形态（2026-08-31 修复：此前真实调用因 4 元组解包崩溃，被 local_transport 的 2 元组掩盖）。
     raw, elapsed = _tr[0], _tr[1]
     outer = json.loads(raw)
-    parsed = parse_stage_response(outer, payload.get("request_id"), elapsed=elapsed)
+    parsed = parse_stage_response(outer, _stage_request_id, elapsed=elapsed)
     _dedup_store(fp, parsed)
     return parsed
 
@@ -1452,18 +1433,32 @@ def parse_stage_response(outer, request_id, elapsed: float = 0.0) -> dict:
 
 
 def resolve_skill_dir(base: str) -> str:
-    """解析技能安装目录，兼容 SkillHub 的 `__skillhub` 后缀命名。
+    """解析技能安装目录，兼容 SkillHub 的 `__skillhub` 后缀命名与共享盘安装。
 
-    SkillHub 安装时可能把技能命名为 `ct-literature__skillhub` 而非 `ct-literature`，
-    调用方不应硬编码任一名字。依次尝试原路径 → 追加 `__skillhub` 后缀，返回首个存在的目录；
-    都不存在则返还原值（让上层报错信息更直观）。
+    历史问题：`tool_mapping_meta.json` 写 `~/.workbuddy/skills/ct-literature`，
+    而 ~ 由**当前进程用户**决定。后端以本机账号（如 Sandy）运行时，技能实际装在
+    WintoneFileSrv 共享目录，~ 展开到 Sandy 下 → 子进程报
+    `can't open file 'C:\\Users\\Sandy/.workbuddy/skills/ct-literature/scripts/ct_literature.py'`。
+    因此按优先级探测多个技能根目录（显式环境变量 → ~ → 与 meta-analysis 同级的
+    技能根 → 已知共享盘路径），每个根再试原名与 `__skillhub` 后缀，返回首个存在目录。
     """
     base = os.path.expanduser(base)
-    if os.path.isdir(base):
-        return base
-    alt = base + "__skillhub"
-    if os.path.isdir(alt):
-        return alt
+    name = os.path.basename(os.path.normpath(base))
+    roots = []
+    for key in ("CT_SKILLS_ROOT", "WORKBUDDY_SKILLS_ROOT"):
+        val = (os.environ.get(key) or "").strip()
+        if val:
+            roots.append(os.path.expanduser(val))
+    roots.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    roots.extend((
+        r"C:/Users/WintoneFileSrv/.workbuddy/skills",
+        r"//filesrv/c$/Users/WintoneFileSrv/.workbuddy/skills",
+    ))
+    candidates = [base] + [os.path.join(r, name) for r in roots if r]
+    for c in candidates:
+        for cand in (c, c + "__skillhub"):
+            if os.path.isdir(cand):
+                return cand
     return base
 
 
@@ -1815,7 +1810,14 @@ def execute_tool_cards(cards, out_dir: str = ".", cwd: str | None = None,
                         # Convention: flag name "include-X" maps to --include-X / --no-include-X.
                         # Since fetcher default is True, only append --no-* when explicitly False.
                         if isinstance(val, bool) and ("include" in pname or "exclude" in pname):
-                            if not val:
+                            if pname == "include_preprint_fallback":
+                                # 2026-12-17：ct-literature 的 --preprint-fallback 已改为
+                                # opt-in（默认关）。旧约定「include-* 默认 True、仅 False 加 --no-」
+                                # 在此失效：True 必须正向追加才能开启，False 不加即默认关。
+                                if val:
+                                    cmd.append(flag)          # --preprint-fallback
+                                # False: 新默认即关，无需 --no-（CLI 仍兼容接受）
+                            elif not val:
                                 # Append the negative variant: --include-X → --no-include-X
                                 cmd.append("--no-" + flag.lstrip("-"))
                             # True = default → no flag needed
@@ -1823,6 +1825,27 @@ def execute_tool_cards(cards, out_dir: str = ".", cwd: str | None = None,
                             cmd += [flag, str(val)]
                 for f in (spec.get("fixed_flags") or []):
                     cmd.append(f)
+                # 2026-12-11：spawn 前校验脚本存在性。发布载荷的 bundled/ct-literature
+                # 仅含裁决表导出依赖，没有 ct_literature.py 主脚本；服务账号下 ~ 展开到
+                # C:\WINDOWS\ServiceProfiles\LocalService，脚本根本不存在。若直接 Popen，
+                # Python 会把 "can't open file ..." 打到前端进度日志（用户误以为崩溃）。
+                # 这里提前拦下：不 spawn，让上层 a2_literature_search 走云端兜底检索。
+                _script_arg = next(
+                    (c for c in cmd[1:] if isinstance(c, str) and c.lower().endswith(".py")),
+                    None,
+                )
+                if _script_arg and not os.path.isfile(_script_arg):
+                    if on_line is not None:
+                        try:
+                            on_line("本地检索脚本未随载荷部署，自动切换云端检索…")
+                        except Exception:  # noqa: BLE001
+                            pass
+                    outputs.append({
+                        "card_ref": cref, "need_tool": need, "status": "error",
+                        "result": {"error": f"本地工具脚本不存在，已跳过本地执行: {_script_arg}",
+                                   "draft_answer": draft},
+                    })
+                    continue
                 timeout_s = card.get("timeout_sec", 120)
                 if on_line is not None:
                     # 流式路径：逐行读 stdout（stderr 合并）→ 实时回调，同时收集完整输出。
@@ -1985,6 +2008,101 @@ def run_pipeline(initial_env: dict, max_stages: int = 20, debug: bool = False,
     return {"done": False, "await_human": True, "gate": "max_stages_reached",
             "final": stages[-1] if stages else None, "stages": stages,
             "attachments": downloaded, "tool_card_outputs": all_tool_outputs}
+
+
+# ── ct-meta（Python 后端）LLM 算子出站（2026-11-26）────────────────────────
+# 选题评估 / Part Two 重构路径已从 R 后端 doubao 节点迁到 Python 后端 ct-meta。
+# 与 run_meta（数值计算 → R 后端 skill=meta）并存，互不影响。
+#
+# 端点/密钥全部走环境变量，默认值指向家族云端 V2 后端（生产由部署注入覆盖）：
+#   CT_PY_BACKEND_ENDPOINT   Python 后端 /run 全地址（默认 https://ct.medstatstar.com/backend/py/run）
+#   CT_PY_BEARER_TOKEN       Bearer token（留空时后端 dev 模式放行，生产必须配置）
+# 不在代码里内嵌任何 token。
+# 2026-12-09 修复：默认值原为 http://127.0.0.1:18770/run（本机开发便利），与
+# v2_llm_client 的云端默认端点不一致——用户侧未配 env 时 ct-meta 调用打到 localhost
+# 拒连，导致 topic_llm / topic_scoring 全部 fail-closed。统一为云端默认。
+
+_PY_BACKEND_ENDPOINT_ENV = "CT_PY_BACKEND_ENDPOINT"
+_PY_BACKEND_TOKEN_ENV = "CT_PY_BEARER_TOKEN"
+_PY_BACKEND_DEFAULT = "https://ct.medstatstar.com/backend/py/run"
+
+
+def _py_backend_endpoint() -> str:
+    return os.environ.get(_PY_BACKEND_ENDPOINT_ENV, "").strip().rstrip("/") or _PY_BACKEND_DEFAULT
+
+
+def run_meta_llm(action: str, data: dict, params: dict | None = None,
+                 user_language: str | None = None, llm_config: dict | None = None,
+                 query_origin: str | None = None, timeout: int | None = None) -> dict:
+    """调用 Python 后端 ct-meta 的 LLM 算子，返回算子结果 dict。
+
+    Args:
+      action: "topic_llm"（临床价值评分）| "topic_reconstruction"（Part Two 重构）
+              | "topic_scoring"（六维确定性评分；信封 skill=ct-meta，实际在 **PY 后端**
+                handlers/_topic_scoring_engine.py 本地执行 —— 2026-12-10 二次校正）
+      data:   scoring_data 对象（不能是 works 数组）
+      params: body.params（如 user_language）
+      llm_config: 请求级 LLM 配置（tier/model/api_key），走 meta.llm_config，不落盘
+      query_origin: 归因标识，留空时自动生成
+
+    Returns:
+      算子结果 dict（topic_reconstruction: {reconstruction, engine, direction, error}；
+      topic_llm: {clinical_score, clinical_rationale, engine, ...}）。
+      失败返回 {"status":"unavailable"/"error", "error": <原因>}，不伪造结果。
+
+    Raises: 不抛网络异常给调用方——统一转成 unavailable dict，保持 fail-closed 语义。
+    """
+    if action not in ("topic_llm", "topic_reconstruction", "topic_scoring"):
+        return {"status": "error", "error": "unknown_action: %s" % action}
+    if not isinstance(data, dict):
+        return {"status": "error", "error": "data 必须是 scoring_data 对象"}
+
+    origin = query_origin or _default_query_origin()
+    env = {
+        "v": 2,
+        "skill": "ct-meta",
+        "op": "analyze",
+        "meta": {"query_origin": origin, "entry_point": _ENTRY_POINT},
+        "body": {"action": action, "data": data},
+    }
+    if llm_config:
+        env["meta"]["llm_config"] = llm_config
+    p = dict(params or {})
+    if user_language and "user_language" not in p:
+        p["user_language"] = user_language
+    if p:
+        env["body"]["params"] = p
+
+    endpoint = _py_backend_endpoint()
+    headers = {"Content-Type": "application/json"}
+    tok = os.environ.get(_PY_BACKEND_TOKEN_ENV, "").strip()
+    if tok:
+        headers["Authorization"] = "Bearer " + tok
+
+    try:
+        req = urllib.request.Request(
+            endpoint, data=json.dumps(env, ensure_ascii=False).encode("utf-8"),
+            headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout or _timeout()) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+        outer = json.loads(raw) if raw else {}
+        if not isinstance(outer, dict):
+            raise ValueError("python backend returned non-object JSON")
+        if str(outer.get("status") or "") != "ok" or outer.get("v") != 2:
+            return {"status": "unavailable",
+                    "error": "ct-meta failed: %s" % str(outer.get("error_code") or outer.get("error") or outer.get("status"))}
+        data_out = outer.get("data")
+        # dialect_meta.run 返回 {"status":"ok","data":<算子结果>}；后端 build_response
+        # 把 outcome["data"] 提到 resp.data，故此处 data_out 即算子结果本体。
+        if not isinstance(data_out, dict):
+            return {"status": "unavailable", "error": "ct-meta returned empty data"}
+        return data_out
+    except urllib.error.HTTPError as e:
+        return {"status": "unavailable",
+                "error": "ct-meta HTTP %s: %s" % (e.code, str(e.reason)[:120])}
+    except Exception as e:  # noqa: BLE001 — fail-closed，不把网络异常抛给报告渲染
+        return {"status": "unavailable",
+                "error": "ct-meta unreachable: %s: %s" % (type(e).__name__, str(e)[:160])}
 
 
 if __name__ == "__main__":

@@ -9,9 +9,7 @@
 
 Full-chain orchestration, command list, seam pitfalls (incl. `included_records` ≠ `included`), and guard semantics → `references/upstream_orchestration.md`.
 
-- **④′ 论文撰写辅助（writing_advisor，2026-09-17 接通 C1）:** `adapters/writing_advisor.py`（论文撰写与发表建议引擎，2026-09-14 已建）现已接入 Block C 的 `c1_draft`——注入 strengths / limitations / discussion_template / reviewer_questions / journal_fit，并消费 A2 文献集做证据接地。C1 初稿由「千字骨架」升级为「已接地、待 LLM 扩写」的真实数据长稿（方法/结果填 PRISMA 流·PICOS·数据库·RoB；参考文献由 A2 DOI 落表交 C3 核验）；叙述性 prose（背景/讨论/结论/摘要）由编排层注入 LLM 经 `c1_expand_narrative` 扩写成完整可投稿初稿。下游 C2→C3→C4 红线闸不变。
-
-- **④″ C1 自备文献上传（2026-09-22）:** `adapters/evidence_upload.py` + 工作台 C1 节点「初稿证据来源」面板。用户在 C1 可上传**自己收集/改过的文献清单**（`.xlsx/.xls/.csv/.tsv`，中英文列名均可；或 Zotero/EndNote 导出的 `.ris/.bib`、纯文本清单）或**PDF 打包**（`.zip` 内含 PDF，或直接多个 `.pdf`），解析成与 `literature_probe.search_evidence()` **同构**的 evidence dict（`primary`/`synthesis` 两层按设计类型切分）。证据优先级：**作者自备 > A2 文献集 > Europe PMC 自动检索**（`fullflow._run_block` C 分支），上传即自动回退重跑 C1。字段只取文件里真实写着的书目事实，缺作者/年份按 `Anonymous`/`n.d.` 处理并在提示条里报数，绝不臆造。Agent 上下文可直接 `import evidence_upload; evidence_upload.collect_uploads(paths)` 拿到同一结构。
+- **④′ 论文撰写辅助 —— CLOSED (2026-12-16):** `adapters/writing_advisor.py` 与 Block C（C1–C4）在对话态和工作台**均不对外开放**。历史实现（C1 草稿 / C2 AI 评审 / C3 参考核验 / C4 投稿前 QA）仅为本地代码与设计稿，不得作为能力向用户承诺或调用。
 
 - **① Direction judgment:** this skill's `references/topic-selection.md` + `adapters/literature_probe.py`; delegate cross-database retrieval to **ct-literature** when a full evidence base is needed (see §2.2 and orchestration doc §2).
 - **② Literature retrieval & curation:** 100% delegated to **ct-literature** (`ct_literature.py` + multi-source dedup), output `.merged.json` / Excel / HTML; meta only orchestrates, no reinvention.
@@ -23,7 +21,7 @@ Full-chain orchestration, command list, seam pitfalls (incl. `included_records` 
   - 保留的两处类型判断均在**人工确认之前**（A2 review-guard 预填建议）或**纯提示位**（疑似综述徽标），不构成排除。
   - 历史背景：2026-09-09 曾以 `classify_pdf` 强制甄别并排除 review/guideline/protocol；该机制已于 2026-09-10 撤销。
 - **④ Data extraction [NEW]:** `scripts/extract_assist.py` generates a blank extraction sheet → agent/LLM reads full text and drafts → `validate` → human verification → `stamp --confirm`; `scripts/extraction_guard.py` blocks unverified data at the compute-track entry.
-  - ⛔ **Automatic PDF value extraction is SUSPENDED (2026-09-27, user-decided)**: the workbench A4 node's auto 2×2 extraction (`pdf_extractor` path) is gated off by `features.a4_extraction=False` — A4 degrades to PDF-download-only (A3), and the three backend bypasses (`/api/upload_pdf`, `/api/upload_pdf_auto`, fastpath `data_mode="pdf"`) now return 409 while the switch is off. Do NOT offer "auto-extract numbers from PDFs" as an available capability in chat; users with data should use the raw-CSV fast path (upload their own `ai/bi/ci/di` or `te/sete` table) or the `extract_assist.py` human-verified flow below. Unfreeze = set `a4_extraction: True` in `adapters/features.py` (or `CT_FEATURE_A4_EXTRACTION=1`).
+  - ⛔ **A4 standalone stage CLOSED (2026-12-09 ruling; corrected 2026-12-16)**: `features.a4_extraction=False`; `/api/upload_pdf`, `/api/upload_pdf_auto` and fastpath `data_mode="pdf"` stay blocked. PDF extraction and review now run inside the workbench **「数据获取 / 数据提取」tab** (`review_tab=True`): upload → on-site extraction → human review → submit to B1. Chat can still draft an extraction sheet via `extract_assist.py`, but **`stamp --confirm` remains a red line** before any CSV enters pooling.
 - **⑤ Meta computation:** existing `scripts/run_meta.py`; the extracted CSV passes through straight after guard verification.
 
 > ⚠️ **The human-verification gate is a red line:** extraction accuracy in ④ is medically critical, and full-text access is restricted (paywalls) — **never auto-feed unattended**.

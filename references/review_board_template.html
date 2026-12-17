@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>__BOARD_TITLE__</title>
+<style>
+  :root{
+    --bg:#f6f7f9; --card:#fff; --ink:#1c2024; --sub:#5b6470; --line:#e2e6ea;
+    --A:#c0392b; --B:#8e44ad; --C:#b9770e;
+    --ok:#1e8449; --no:#c0392b; --warn:#b9770e;
+    --ev:#f4f7fb; --evline:#cdd9e8; --quote:#fffdf5;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;font-size:14px;line-height:1.6}
+  .wrap{max-width:1200px;margin:0 auto;padding:28px 20px 80px}
+  h1{font-size:22px;margin:0 0 4px}
+  .sub{color:var(--sub);font-size:13px;margin-bottom:18px}
+  .bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:12px}
+  .bar button,.bar select{font:inherit;font-size:13px;padding:6px 12px;border:1px solid var(--line);border-radius:7px;background:#fff;cursor:pointer;color:var(--ink)}
+  .bar button.primary{background:var(--ink);color:#fff;border-color:var(--ink)}
+  .prog{margin-left:auto;font-size:13px;color:var(--sub)}
+  .prog b{color:var(--ink)}
+  .tip{background:#eef4fb;border:1px solid var(--evline);border-radius:8px;padding:9px 13px;font-size:12.5px;color:#33445e;margin-bottom:18px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 18px;margin-bottom:12px}
+  .card.decided{border-left:4px solid var(--ok)}
+  .card.rejected{border-left:4px solid var(--no)}
+  .head{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+  .tag{font-size:12px;font-weight:600;padding:2px 9px;border-radius:20px;color:#fff}
+  .tag.A{background:var(--A)} .tag.B{background:var(--B)} .tag.C{background:var(--C)}
+  .id{font-family:ui-monospace,Consolas,monospace;font-weight:600;font-size:13px}
+  .case{font-size:13px;color:var(--sub)}
+  .fieldrow{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px;margin:10px 0}
+  .field{background:var(--bg);border-radius:7px;padding:9px 11px}
+  .field .k{font-size:11px;color:var(--sub);margin-bottom:3px}
+  .field .v{font-size:13px;word-break:break-word}
+  .driver{background:#fbf7ee;border-left:3px solid var(--warn);padding:9px 12px;border-radius:5px;font-size:13px;margin:10px 0}
+
+  /* 证据面板 */
+  details.ev{border:1px solid var(--evline);border-radius:8px;margin:10px 0;background:var(--ev)}
+  details.ev>summary{cursor:pointer;padding:9px 12px;font-size:13px;font-weight:600;color:#2c4a6e;list-style:none;user-select:none}
+  details.ev>summary::-webkit-details-marker{display:none}
+  details.ev>summary::before{content:"▸ ";display:inline-block;transition:transform .15s}
+  details.ev[open]>summary::before{transform:rotate(90deg)}
+  details.ev>summary .evhint{font-weight:400;color:var(--sub);font-size:12px;margin-left:8px}
+  .evbody{padding:0 12px 12px}
+  .evsrc{font-size:12px;color:var(--sub);margin:8px 0 5px}
+  .evsrc a{color:#2c6faf;text-decoration:none}
+  .evsrc a:hover{text-decoration:underline}
+  blockquote{margin:6px 0;background:var(--quote);border-left:3px solid #d9c66a;padding:8px 12px;font-size:12.5px;font-family:ui-monospace,Consolas,"Courier New",monospace;line-height:1.65;white-space:pre-wrap;word-break:break-word}
+  .evimg{display:block;max-width:100%;max-height:520px;border:1px solid var(--line);border-radius:6px;margin:8px 0;cursor:zoom-in;background:#fff}
+  .cap{font-size:12px;color:var(--sub);margin:4px 0 10px}
+  table.orig{border-collapse:collapse;width:100%;font-size:12.5px;margin:8px 0;background:#fff}
+  table.orig th,table.orig td{border:1px solid var(--line);padding:5px 9px;text-align:left}
+  table.orig th{background:#eef2f7;font-weight:600}
+  table.orig tr.hl td{background:#fff3cd}
+  table.orig td.hl{background:#fff3cd;font-weight:600}
+  .note-inline{font-size:12px;color:#8a5a00;background:#fff8e1;border-radius:4px;padding:5px 9px;margin:6px 0}
+
+  .verdict{display:flex;flex-wrap:wrap;gap:14px;align-items:center;border-top:1px solid var(--line);padding-top:12px;margin-top:10px}
+  .verdict label{font-size:13px;cursor:pointer;display:inline-flex;align-items:center;gap:5px}
+  .verdict input[type=radio]{accent-color:var(--ink)}
+  .verdict textarea{flex:1;min-width:200px;font:inherit;font-size:13px;padding:7px 10px;border:1px solid var(--line);border-radius:7px;resize:vertical;min-height:34px}
+  .hint{font-size:12px;color:var(--sub)}
+  .empty{text-align:center;color:var(--sub);padding:40px}
+
+  /* 图片放大 */
+  .lb{display:none;position:fixed;inset:0;background:rgba(15,20,28,.9);z-index:99;align-items:center;justify-content:center;padding:20px;cursor:zoom-out}
+  .lb.on{display:flex}
+  .lb img{max-width:96%;max-height:94%;object-fit:contain}
+  @media print{.bar,.tip{display:none}.card{break-inside:avoid}details.ev{display:block}details.ev>summary{list-style:initial}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>P0 差异归因 · 人工裁决表</h1>
+  <div class="sub">__BOARD_SUBTITLE__</div>
+  <div class="bar">
+    <select id="filter">
+      <option value="all">全部（12）</option>
+      <option value="A">A 类 · 我方规则错</option>
+      <option value="B">B 类 · Meta 自身矛盾</option>
+      <option value="C">C 类 · 口径不同</option>
+      <option value="pending">仅未裁决</option>
+    </select>
+    <button id="expandAll">展开全部原文</button>
+    <button id="collapseAll">收起全部原文</button>
+    <button id="exportJson" class="primary">导出裁决 JSON</button>
+    <button id="exportCsv">导出裁决 CSV</button>
+    <button id="reset">清空裁决</button>
+    <div class="prog">已裁决 <b id="done">0</b> / 12 · 同意 <b id="agree">0</b> · 反对 <b id="disagree">0</b></div>
+  </div>
+  <div class="tip">读法：先看「AI 归因」，再点开「原文证据」逐字核对原文与图，最后在底部给出你的裁决。黄色高亮 = 该归因指向的具体数字/单元格。所有引文均逐字来自原文，未做改写。</div>
+  <div id="list"></div>
+</div>
+
+<!-- 图片放大灯箱 -->
+<div class="lb" id="lb"><img id="lbimg" src="" alt="原文大图"></div>
+
+<script>
+/* ============ 原文证据库（逐字，未改写）============ */
+/*__BOARD_DATA_JS__*/
+let state={};
+try{state=JSON.parse(localStorage.getItem(KEY)||'{}')}catch(e){state={}}
+function save(){localStorage.setItem(KEY,JSON.stringify(state))}
+function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+
+function renderEvidence(evIds){
+  if(!evIds||!evIds.length) return '';
+  const evs=evIds.map(k=>EVIDENCE[k]).filter(Boolean);
+  const blocks=evs.map(ev=>{
+    const inner=ev.blocks.map(b=>{
+      if(b.t==='quote') return `<blockquote>${esc(b.v)}</blockquote>`;
+      if(b.t==='table') return b.html;
+      if(b.t==='note') return `<div class="note-inline">${esc(b.v)}</div>`;
+      if(b.t==='img') return `<img class="evimg" src="${b.src}" alt="原文表格图"><div class="cap">${esc(b.cap)}</div>`;
+      return '';
+    }).join('');
+    return `<div class="evsrc">${ev.src}</div>${inner}`;
+  }).join('');
+  return `<details class="ev"><summary>原文证据（逐字引文 + 原图） <span class="evhint">点开核对，图可点击放大</span></summary><div class="evbody">${blocks}</div></details>`;
+}
+
+function render(){
+  const f=document.getElementById('filter').value;
+  const list=document.getElementById('list');
+  const rows=DATA.filter(d=> f==='all'|| (f==='pending'? !state[d.id] : d.cls===f));
+  if(!rows.length){list.innerHTML='<div class="empty">该筛选下无记录</div>';return}
+  list.innerHTML=rows.map(d=>{
+    const s=state[d.id]||{};
+    const cls=s.correct==='yes'?'decided':(s.correct==='no'?'rejected':'');
+    return `<div class="card ${cls}" data-id="${d.id}">
+      <div class="head"><span class="id">${d.id}</span><span class="tag ${d.cls}">${d.cls} 类</span><span class="case">${esc(d.case)}</span></div>
+      <div class="fieldrow">
+        <div class="field"><div class="k">AI 归因</div><div class="v">${esc(d.attr)}</div></div>
+        <div class="field"><div class="k">Meta 值 / 我方提取值</div><div class="v">${esc(d.meta)}</div></div>
+        <div class="field"><div class="k">原文真值 / 对照值</div><div class="v">${esc(d.source)}</div></div>
+        <div class="field"><div class="k">AI 判定是否可迭代</div><div class="v">${esc(d.iterable)}</div></div>
+      </div>
+      <div class="driver">依据：${esc(d.driver)}</div>
+      ${renderEvidence(d.ev)}
+      <div class="verdict">
+        <span class="hint">你的裁决 →</span>
+        <label><input type="radio" name="c_${d.id}" value="yes" ${s.correct==='yes'?'checked':''}> 归因正确</label>
+        <label><input type="radio" name="c_${d.id}" value="no" ${s.correct==='no'?'checked':''}> 归因错误</label>
+        <label><input type="radio" name="c_${d.id}" value="unsure" ${s.correct==='unsure'?'checked':''}> 存疑</label>
+        <label><input type="checkbox" class="it" ${s.shouldIterate?'checked':''}> 作为迭代信号</label>
+        <textarea class="note" placeholder="裁决理由 / 应归为哪类（选填）">${esc(s.note||'')}</textarea>
+      </div>
+    </div>`;
+  }).join('');
+  bind();
+  bindLightbox();
+  updateStats();
+}
+function bind(){
+  document.querySelectorAll('.card').forEach(card=>{
+    const id=card.dataset.id;
+    card.querySelectorAll('input[type=radio]').forEach(r=>r.addEventListener('change',e=>{
+      state[id]=state[id]||{};state[id].correct=e.target.value;save();
+      card.classList.toggle('decided',e.target.value==='yes');
+      card.classList.toggle('rejected',e.target.value==='no');
+      updateStats();
+    }));
+    card.querySelector('.it').addEventListener('change',e=>{
+      state[id]=state[id]||{};state[id].shouldIterate=e.target.checked;save();
+    });
+    card.querySelector('.note').addEventListener('input',e=>{
+      state[id]=state[id]||{};state[id].note=e.target.value;save();
+    });
+  });
+}
+function bindLightbox(){
+  const lb=document.getElementById('lb'),img=document.getElementById('lbimg');
+  document.querySelectorAll('.evimg').forEach(i=>i.addEventListener('click',()=>{
+    img.src=i.src;lb.classList.add('on');
+  }));
+  lb.onclick=()=>lb.classList.remove('on');
+}
+function updateStats(){
+  const vals=Object.values(state).filter(s=>s&&s.correct);
+  document.getElementById('done').textContent=vals.length;
+  document.getElementById('agree').textContent=vals.filter(s=>s.correct==='yes').length;
+  document.getElementById('disagree').textContent=vals.filter(s=>s.correct==='no').length;
+}
+function exportData(fmt){
+  const rows=DATA.map(d=>{
+    const s=state[d.id]||{};
+    return {id:d.id,cls:d.cls,case:d.case,ai_attribution:d.attr,ai_iterable:d.iterable,
+            your_verdict:s.correct||'',should_iterate:s.shouldIterate?'Y':'N',note:s.note||''};
+  });
+  let content,mime,name;
+  if(fmt==='json'){
+    content=JSON.stringify({meta:{topic:'P0 silver-standard discrepancy review',date:new Date().toISOString().slice(0,10)},rows},null,2);
+    mime='application/json';name='p0_review_verdicts.json';
+  }else{
+    const cols=['id','cls','case','ai_attribution','ai_iterable','your_verdict','should_iterate','note'];
+    const q=v=>'"'+String(v==null?'':v).replace(/"/g,'""')+'"';
+    content=[cols.join(','),...rows.map(r=>cols.map(c=>q(r[c])).join(','))].join('\n');
+    mime='text/csv;charset=utf-8';name='p0_review_verdicts.csv';
+  }
+  const blob=new Blob(['\ufeff'+content],{type:mime});
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();
+  URL.revokeObjectURL(a.href);
+}
+document.getElementById('filter').addEventListener('change',render);
+document.getElementById('exportJson').addEventListener('click',()=>exportData('json'));
+document.getElementById('exportCsv').addEventListener('click',()=>exportData('csv'));
+document.getElementById('expandAll').addEventListener('click',()=>document.querySelectorAll('details.ev').forEach(d=>d.open=true));
+document.getElementById('collapseAll').addEventListener('click',()=>document.querySelectorAll('details.ev').forEach(d=>d.open=false));
+document.getElementById('reset').addEventListener('click',()=>{
+  if(confirm('确认清空本机已保存的全部裁决？此操作不可撤销。')){state={};save();render()}
+});
+render();
+</script>
+</body>
+</html>

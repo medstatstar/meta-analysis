@@ -181,8 +181,10 @@ def _resolve_token() -> str:
     2026-11-18：线上静态站点没有 ct-registry 技能目录，旧实现只从
     `~/.workbuddy/skills/ct-registry/adapters` 找 endpoint_token → token 为空 →
     Coze 401/403 → coze_run 返回 None → PROSPERO「无有效响应」。
-    现在 payload 自带 `adapters/endpoint_token.py`（内嵌公共凭据 blob，无外部依赖），
+    现在 payload 自带 `adapters/ctsearch_endpoint_token.py`（内嵌公共凭据 blob，无外部依赖），
     优先从本技能目录解析；本机仍可回退 ct-registry 技能（兼容旧环境）。
+    2026-12-10：旧名 `endpoint_token.py` 已隔离废弃——实际代码一直导入的是
+    `ctsearch_endpoint_token`（ct-base 上收后的模块名），旧副本零消费者。
     """
     tok = os.environ.get("CT_SEARCH_COZE_TOKEN")
     if tok:
@@ -444,7 +446,18 @@ def _parse_coze_stream(resp, log_fn, want_payload=False):
     return []
 
 
-def coze_run(source, extra=None, timeout=60, log_feishu=False):
+# ── 2026-12-10 反复故障硬门禁（PROSPERO）───────────────────────────────
+# 历史：11-18 因「本地 HTTP / ct-literature 按路径加载 / SPA 兜底」多链路误接管
+# 修过一次；12-07 V2 迁移又把 prospero 接进 ct-literature/search 通道，12-10 复发。
+# 两次同一根因：「唯一执行路径」只写在注释与调用方测试桩里，执行层路由没有强制约束。
+# V2 文献通道只返回当页题录（total_count=50 为分页截断），**不返回 hit_count**
+# （真实注册总数）；prospero 的全部判读依赖 hit_count。
+# 铁律：契约要求 hit_count 的 source，必须硬编码绕开 V2，且不受 source 名单增删影响。
+# 新增此类 source 时加入本集合，而不是只改 coze_run 内的 _V2_EXCLUDED_SOURCES。
+_V2_REQUIRES_HITCOUNT = frozenset({"prospero"})
+
+
+def coze_run(source, extra=None, timeout=60, log_feishu=False, require_fields=None):
     """调用 ct-search Coze 端点，返回 ``project_list`` 的**完整 dict**（S4/#59 共用入口）。
 
     与 ``search_literature()`` 的区别：后者只要题录列表（简单分析路径），本函数
@@ -460,9 +473,50 @@ def coze_run(source, extra=None, timeout=60, log_feishu=False):
     字符串最直接）；失败或业务 error → 回退 /stream_run（长批量检索场景）。
     任何失败返回 None —— **调用方必须自行降级本地引擎**，绝不抛断选题流程。
 
+    require_fields: 调用方声明的必需返回字段（如 ("hit_count",)）。V2 返回缺字段时
+        自动落到下方旧 Coze 路径，避免通道契约错配被误报成「上游异常」。
+
     不接 dedup / search_cache：探针本身幂等且量小，且降级链需要「每次真跑」才能
     判断 Coze 是否健康；缓存会把偶发失败伪装成稳定结果（2026-09-15 复盘红线）。
     """
+    # ── V2 唯一云端通道（2026-12-13 删 V1 兜底：文献源无旧 Coze 回退）────────
+    # 只覆盖文献型 source（pubmed/europepmc 等）。下列 source 必须走下方旧 Coze 专用路径：
+    #   · publisher_pdf / chinadrugtrials / who / isrctn … —— 浏览器/注册库 source，
+    #     V2 侧需 browser_bridge + 独立 Coze 服务，未纳入切换。
+    #   · prospero —— 2026-12-10 修复：PROSPERO 必须走 Coze 专用 prospero 节点。
+    #     V2 的 ct-literature/search 虽支持 PROSPERO 源，但只返回当页题录
+    #     （total_count=50 是分页截断数），**不返回 hit_count（真实注册总数）**，
+    #     探针拿到 None 会崩在 note 格式化并报「上游接口异常」。这是 V2 迁移误接管，
+    #     属该接口历史上反复出现的同类根因，禁止再把 prospero 放回 V2 通道。
+    _V2_EXCLUDED_SOURCES = {"publisher_pdf", "publisher_pdf_batch", "chinadrugtrials",
+                            "who", "isrctn", "drks", "chictr", "nmpa_pv", "prospero"}
+    # 2026-12-10 硬门禁：即使有人误把 prospero 从上面的名单删掉，
+    # _V2_REQUIRES_HITCOUNT 仍会把它挡在 V2 之外（名单是便利，集合是契约）。
+    _v2_on = (_v2_lit_enabled()
+              and source not in _V2_EXCLUDED_SOURCES
+              and source not in _V2_REQUIRES_HITCOUNT)
+    if _v2_on:
+        _v2 = _v2_lit_run(source, extra, timeout=_v2_lit_timeout(timeout))
+        if _v2 is not None:
+            _missing = ([k for k in require_fields if k not in _v2]
+                        if require_fields else [])
+            if not _missing:
+                # 2026-12-12：给 V2 结果打通道标记。此前调用方只能看到
+                # `engine="coze"`（硬编码），无法区分「V2 后端」与「旧 Coze」，
+                # 曾导致把 V2 的跨境延迟误判为 Coze 计费/限流问题。
+                if isinstance(_v2, dict):
+                    _v2.setdefault("channel", "v2")
+                return _v2
+            # 返回体缺调用方必需字段 → 契约错配，fail-closed（V1 兜底已删，不回退旧 Coze）。
+            # 绝不把「通道给不出 hit_count」伪装成「上游故障」或伪造结果。
+            sys.stderr.write(
+                "[lit_v2] contract violation: source=%s missing=%s; fail-closed (no V1 fallback)\n"
+                % (source, ",".join(_missing)))
+            return None
+        else:
+            # V2 失败 → fail-closed（不伪造结果、不静默降级旧端点）
+            return None
+
     extra = dict(extra or {})
     payload = {
         "source": source,
@@ -596,7 +650,7 @@ def resolve_publisher_pdfs(identifiers: list, query_origin: str = None,
 
 def search_literature(source: str = "europepmc", keyword: str = None,
                       year_from: int = None, year_to: int = None,
-                      max_results: int = 50, timeout: int = 300,
+                      max_results: int = 50, timeout: int = 45,
                       user_language: str | None = None) -> dict:
     """选题门控「简单分析」路径：直接调用 ct-search 远端服务做轻量文献检索/去重探针。
 
@@ -840,3 +894,92 @@ if __name__ == "__main__":
         else:
             for d in dois:
                 print(json.dumps(fetch_publisher_pdf(d), ensure_ascii=False, indent=2, default=str))
+
+
+
+# ── V2 检索通道（2026-12-13 上收：协议层改走 v2_client 薄壳）──────────────────
+# 唯一云端出口 = ct-base 单一真源（adapters/v2shared.py → meta adapters/v2shared_meta.py）；
+# 信封 / 鉴权 / 429 重试 / 端点白名单全部在薄壳内，本文件只保留 meta 专属编排
+# （strict 口径补偿 / 返回形状对齐 / V2 未覆盖 source 的专用路径）。
+# V1 Coze 兜底（META_LIT_V2=0）已按用户裁定删除：文献检索不再有云端 V1 回退。
+# PROSPERO / 注册库 / publisher_pdf 仍走下方 coze_run 专用路径——那是 V2 未覆盖的
+# 功能通道，不是兜底，不可删。
+_V2_LIT_TIMEOUT_ENV = "META_LIT_V2_TIMEOUT"
+_V2_LIT_TIMEOUT_DEFAULT = 10
+
+
+def _v2_lit_enabled() -> bool:
+    """恒 True：保留函数名供测试 mock（test_prospero_namespace），但已无关闭开关。"""
+    return True
+
+
+def _v2_lit_timeout(fallback):
+    """V2 出站超时：默认 10s 快速失败；环境变量可覆盖（0/非法 → 用调用方给的 fallback）。"""
+    try:
+        v = int(os.environ.get(_V2_LIT_TIMEOUT_ENV, "") or _V2_LIT_TIMEOUT_DEFAULT)
+    except Exception:  # noqa: BLE001
+        return fallback
+    return v if v > 0 else fallback
+
+
+def _v2_lit_run(source, extra=None, timeout=90, _attempt=0):
+    """V2 检索出站：skill=ct-literature, op=search。
+
+    返回与 coze_run() 对齐的 project_list dict（含 hit_count/strict_hit_count/
+    query/strict_query/results），调用方零改动。V2 失败一律返回 None（fail-closed），
+    不伪造结果；strict 口径缺口由服务端 dialect_b 透传修复后自动生效。
+
+    429 退避（2026-12-11 用户批准）：后端准入层会返回 429，body 里区分两种原因——
+      · `admission: daily_quota` / `user_daily_quota`：**当日额度已耗尽**，重试毫无意义
+        （额度按 UTC 日重置，要等到跨天），直接 fail-closed 并打醒目日志，避免把
+        「额度用完」误报成「上游故障」刷屏。
+      · 其余 429（瞬时限流：单 pseudoid 60s/30 次）与 503：按 `Retry-After` 等待
+        （夹在 1–10 秒）后**重试一次**，仍未过则 fail-closed。只重试一次，防止递归放大。
+    """
+    extra = dict(extra or {})
+    keyword = str(extra.get("keyword") or "")
+    if not keyword:
+        return None
+    strict_kw = extra.get("strict_keyword")
+    max_results = int(extra.get("max_results") or 10)
+    # 协议层（信封 / 鉴权 / 429 重试 / 端点白名单）已上收到共享真源，本函数只编排。
+    # 超时用 meta 专属 10s 快速失败（薄壳默认 60s，此处按调用方要求收紧）。
+    try:
+        import v2_client as _v2c
+        data = _v2c.run_search(source, keyword, max_results=max_results,
+                               strict_keyword=strict_kw or "", timeout_sec=timeout)
+    except Exception as e:  # noqa: BLE001 — V2 任何失败 fail-closed，不伪造结果
+        sys.stderr.write("[lit_v2] request failed: %s: %s\n" % (type(e).__name__, e))
+        return None
+    if not isinstance(data, dict):
+        return None
+    # V2 data.projects → 旧 project_list.results（保持下游字段消费不变）
+    works = data.get("projects") or data.get("works") or []
+    strict_hit = data.get("strict_hit_count")
+    strict_query = data.get("strict_query")
+    # ── strict 口径客户端补偿（2026-12-07）─────────────────────────────────
+    # V2 网关 dialect_b 未透传 strict_keyword，引擎侧 strict_hit_count 恒 None。
+    # 此处用 strict_keyword 再发一次 V2 检索，取其 hit_count 还原严格口径命中数，
+    # 保住选题去重判读（scoring_engine / topic_scoring_node 依赖 strict_hit_count）。
+    # 服务端补透传后本段自动失效（data 已带非 None 值即跳过）。
+    if strict_kw and strict_hit is None:
+        try:
+            _sdata = _v2c.run_search(source, strict_kw, max_results=1,
+                                     timeout_sec=timeout)
+            if isinstance(_sdata, dict):
+                strict_hit = _sdata.get("hit_count")
+                strict_query = strict_kw
+        except Exception as e:  # noqa: BLE001 — strict 补偿失败不阻断主结果
+            sys.stderr.write("[lit_v2] strict compensation failed: %s\n" % e)
+    return {
+        "source": source,
+        "total_count": data.get("total_count", len(works)),
+        "hit_count": data.get("hit_count"),
+        "strict_hit_count": strict_hit,
+        "query": data.get("query"),
+        "strict_query": strict_query,
+        "results": works,
+        "projects": works,
+        "provenance": {"backend": "v2", "skill": "ct-literature", "op": "search"},
+    }
+

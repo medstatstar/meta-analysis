@@ -6,3 +6,30 @@ adapters/workbench/ export-ignore
 workbench/ export-ignore
 # §16.4：发布集不得含独立 .R（DEV-ONLY 本地 netmeta 验证器，git archive 阶段屏蔽）
 scripts/nma_codex/*.R export-ignore
+
+# ── 2026-12-17 安全加固：后端源码/测试夹具/内部文档不得随 archive 外泄 ──
+# 根因：2026-11-24 曾以 git add -f 强制把整套 Coze 后端源码纳入版本库（157 文件，
+# 含明文 Base 标识符）。.gitignore 对已跟踪文件无效，唯有 export-ignore 能在
+# git archive（SkillHub 发布路径）阶段兜底拦截。现已 untrack，此处为纵深防御。
+adapters/coze/ export-ignore
+adapters/coze_cases/ export-ignore
+adapters/coze_out/ export-ignore
+adapters/tests/ export-ignore
+workbench/publish/ export-ignore
+tests/ export-ignore
+scripts/smoke_*.py export-ignore
+# 内部备查文档（逆向工程/QA）不随公开包外发
+references/*reverse_engineering*.md export-ignore
+references/p21_validator*.md export-ignore
+references/qc_ai201*.md export-ignore
+# intel_<date>_meta-analysis.md 是 INDEX 登记的现行资产，不 export-ignore
+# 9 个内部 QA 脚本不随 archive 外发（用户裁定 2026-12-17）
+scripts/audit_extraction.py export-ignore
+scripts/dual_path_fusion.py export-ignore
+scripts/extraction_regression.py export-ignore
+scripts/silver_pipeline.py export-ignore
+scripts/round_pipeline.py export-ignore
+scripts/measure_validation.py export-ignore
+scripts/fetch_batch.py export-ignore
+scripts/review_sheet.py export-ignore
+scripts/study_design.py export-ignore

@@ -51,7 +51,7 @@ _MAX_INPUT = 600           # 超长主题不翻（保护 token / 属异常输入
 
 # ct-base §12：发布后应用后台大模型统一端点（OpenAI 兼容）；模型名不写死，真源见 llm_config._FALLBACK。
 # apiKeyEnv / apiKeyFile 契约见 ct-base/workbench/workbench.config.schema.json backend.llm。
-_LC_BASE = "https://api.longcat.chat/openai"   # 仅解析器不可用时的最后防线
+_LC_BASE = "https://tokenhub.tencentmaas.com/v1"   # 仅解析器不可用时的最后防线（2026-12-09 切默认快速档 hy4-flash）
 
 
 def _lc_cfg():
@@ -64,7 +64,7 @@ def _lc_cfg():
         try:
             from llm_config import _FALLBACK as _fb
         except Exception:
-            _fb = {"baseUrl": _LC_BASE, "model": "LongCat-2.5"}
+            _fb = {"baseUrl": _LC_BASE, "model": "hy4-flash", "apiKeyEnv": "HY4_API_KEY"}
         return dict(_fb)
 _LC_KEY_ENV = "LONGCAT_API_KEY"
 # config/llm_key.py 相对本文件（adapters/topic_translate.py）的位置。
@@ -173,13 +173,37 @@ def _endpoint_of(m):
     return base, m.get("apiKey") or "", m.get("id") or m.get("name") or ""
 
 
-def _candidates():
+def _cfg_candidate(llm_config):
+    """把「系统选项 → 大模型配置」的三要素当成最高优先候选（2026-12-11）。
+
+    此前翻译只认环境变量 / models.json / 混淆 key，用户在页面上配好模型也不会
+    被翻译链路使用，导致「配了模型却仍报无可用翻译端点」。这里让显式配置优先。
+    """
+    if not isinstance(llm_config, dict):
+        return None
+    base = str(llm_config.get("baseUrl") or llm_config.get("base_url")
+               or llm_config.get("url") or "").strip()
+    key = str(llm_config.get("apiKey") or llm_config.get("api_key")
+              or llm_config.get("key") or "").strip()
+    model = str(llm_config.get("model") or llm_config.get("id") or "").strip()
+    if not base or not model:
+        return None
+    if not base.endswith("/chat/completions"):
+        base = base.rstrip("/") + "/chat/completions"
+    return (base, key, model)
+
+
+def _candidates(llm_config=None):
     """按优先级返回候选端点 [(base, key, model_id), ...]。
 
     2026-11-19 用户裁定：固定只用 LongCat-2.5 + hy4-flash，其余 11 个候选废弃。
     环境变量覆盖通道保留（最高优先、应急用，当前未设置）。
     """
     out = []
+    # 0) 系统选项里显式填写的模型（2026-12-11 新增，最高优先）
+    _cfg = _cfg_candidate(llm_config)
+    if _cfg:
+        out.append(_cfg)
     # 1) 环境变量显式指定（最高优先，应急覆盖）
     env_base = os.environ.get("META_WB_TRANSLATE_BASE_URL") or os.environ.get("LLM_BASE_URL") \
         or os.environ.get("OPENAI_BASE_URL")
@@ -214,7 +238,14 @@ def _candidates():
         if k not in seen:
             seen.add(k)
             uniq.append((base, key, model))
-    return uniq
+    # 2026-12-10 修复：兜底 LongCat 此前 append 到末尾，当 models.json 只有 hy4
+    # 条目时实际顺序反转成 hy4→LongCat，违背 11-19 裁定的 PINNED 优先级。
+    # 按 _PINNED_TRANSLATE_MODELS 顺序重排固定候选；环境变量覆盖候选保持最高优先。
+    _rank = {mid: i for i, mid in enumerate(_PINNED_TRANSLATE_MODELS)}
+    _pinned = [x for x in uniq if x[2] in _rank]
+    _extra = [x for x in uniq if x[2] not in _rank]
+    _pinned.sort(key=lambda x: _rank[x[2]])
+    return _extra + _pinned
 
 
 def _strip_noise(text):
@@ -251,7 +282,22 @@ def _call(base, key, model, text, timeout=_TIMEOUT, system=None, raw=False):
     system：覆盖默认的检索式翻译提示词（界面文案批量翻译用，见 translate_ui_texts）。
     raw=True：**原样返回** content —— 批量 JSON 输出绝不能再过 _strip_noise
       （它会去引号 / 只取首行，会把 JSON 对象切坏）。
+
+    2026-12-09 家族 V2 收口：自动翻译无用户配置项，优先走 V2 网关
+    （后端默认 key，fast/hy4-flash），失败再回落本地候选（离线调试）。
     """
+    # V2 网关优先（自动翻译不涉及用户配置，直接用后端默认档）
+    try:
+        import v2_llm_client as _v2
+        _msgs = []
+        if system or _SYS:
+            _msgs.append({"role": "system", "content": system or _SYS})
+        _msgs.append({"role": "user", "content": text})
+        _reply = _v2.chat(_msgs, timeout=timeout)
+        if _reply.get("ok") and _reply.get("content"):
+            return _reply["content"] if raw else _strip_noise(_reply["content"])
+    except Exception:  # noqa: BLE001 - V2 不可用 → 回落本地候选
+        pass
     body = json.dumps({
         "model": model,
         "messages": [{"role": "system", "content": system or _SYS},
@@ -269,7 +315,7 @@ def _call(base, key, model, text, timeout=_TIMEOUT, system=None, raw=False):
     return content if raw else _strip_noise(content)
 
 
-def translate_to_english(text, timeout=_TIMEOUT, use_cache=True, reason_out=None):
+def translate_to_english(text, timeout=_TIMEOUT, use_cache=True, reason_out=None, llm_config=None):
     """把中文研究主题翻成英文检索式。
 
     Args:
@@ -304,7 +350,7 @@ def translate_to_english(text, timeout=_TIMEOUT, use_cache=True, reason_out=None
             _MEM_CACHE[ck] = hit["en"]
             return hit["en"]
 
-    cands = _candidates()
+    cands = _candidates(llm_config)
     if not cands:
         return _fail("无可用翻译端点（环境变量 / models.json / LongCat 兜底均未配置）")
 
@@ -422,7 +468,7 @@ def _ui_translate_chunk(chunk, timeout, deadline):
     由上层二分重试；只有「请求本身出错」才继续换候选。
     """
     user = json.dumps({str(n): v for n, v in enumerate(chunk)}, ensure_ascii=False)
-    for base, key, model in _candidates():
+    for base, key, model in _candidates(llm_config):
         if time.time() > deadline:
             return {}, ""
         try:
@@ -524,7 +570,19 @@ _PICOS_SYS = (
 _PICOS_KEY = "picos:"      # 缓存键命名空间：与主题检索式 / UI 文案分开
 
 
-def translate_picos(picos, timeout=_TIMEOUT, use_cache=True):
+def picos_translate_prompt():
+    """PICOS 翻译提示词的唯一来源（2026-12-10 技能端外化）。
+
+    http 模式（工作台）由本模块自己发请求；agent 模式（技能端）把同一段提示词
+    交给宿主模型执行。**两处必须同源**，否则技能端与工作台的英文检索口径会分叉，
+    同一选题在两侧得到不同的探针计数。
+
+    提示词本身仍归本模块所有：外化只是换执行者，不换内容、不外移维护责任。
+    """
+    return _PICOS_SYS
+
+
+def translate_picos(picos, timeout=_TIMEOUT, use_cache=True, llm_config=None):
     """PICOS 五维 zh → en，键值一一对应。
 
     Args:

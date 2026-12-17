@@ -8,9 +8,9 @@ bug_report.py — ct- 系列「技能错误报告」共享适配器模板 (ct-ba
   2. build_report(): 组装「脱敏」错误报告（固定白名单信封；description 为自由文本问题描述）
   3. render_report_text(): 渲染为可读文本，供用户两阶段确认（①展示并提议 → ②确认发送）
   4. confirm_prompt(): 双语一次性提议文案（i18n 提示，中英）
-  5. send_to_endpoint(): POST 到「统一 bug-report coze 端点」（仅 action=report）；返回含 history（同 query_origin 上一条历史记录 JSON 或 ""）
+  5. send_to_endpoint(): POST 到 V2 统一 bug-report 后端（仅 action=report）；返回含 history（同 query_origin 上一条历史记录 JSON 或 ""）
   6. confirm_thanks() / build_followup() / parse_history(): 发送成功后「历史回执」文案生成（§20.3 历史回执：2.1 感谢 + 2.2 已修复通知 / 2.3 未修复通知）
-  7. save_local_report(): 本地兜底（无 coze 调用时生成 md + 作者邮箱，数据不出域）
+  7. save_local_report(): 本地兜底（无云端调用时生成 md + 作者邮箱，数据不出域）
 
 【职责边界】本文件是「报告客户端」，只负责上报：
   - 唯一动作 = report（写一条脱敏报告到统一端点）。
@@ -91,9 +91,12 @@ REPORT_SCHEMA = {
     "attempts": int,         # 同检验重试次数（1 = 首次失败）
 }
 
-# ── 统一报告端点（已发布 2026-08-21，ct-bugreport 正式域名）──────────────
-# 全库共用一个端点（§20.3.5）：接收 → 校验 → 飞书表格落库 → 通知。
-DEFAULT_ENDPOINT = "https://ct-bugreport.coze.site/run"
+# ── 统一报告端点（2026-12-08 迁移至 V2 Python 后端）───────────────────────
+# 旧 coze 专用端点已退役：其底层 report_store 写飞书，
+# 与 bugreport_mysql_spec.md v2 基准冲突。V2 方言 E（skill=ct-bugreport）直接写
+# MySQL ctdb.bugreport；协议为 V2 分层信封，body.token 一律拒，鉴权走 Bearer。
+# 与 ct-samplesize 已切版逐字对齐（共用组件统一切换，2026-12-08）。
+DEFAULT_ENDPOINT = "https://ct.medstatstar.com/backend/py/run"
 AUTHOR_EMAIL = "medstatstar@gmail.com"  # §13.2 联系方式（本地兜底）
 
 # ── 端点访问 token：公共凭据（§5 公用凭据最低线 = XOR+base64 混淆内嵌）──
@@ -311,26 +314,32 @@ def detect_error_signal(test: str, attempts: int, cli_error: bool = False,
 
 def send_to_endpoint(report: dict, endpoint: str = None, token: str = None,
                      timeout: float = 15.0) -> dict:
-    """POST 到统一 bug-report 端点（action=report，唯一动作；治理动作不在此实现）。返回 {status, note}。
+    """POST 到 V2 统一 bug-report 端点（op=analyze / action=report）。返回 {status, note, history}。
 
     - 调用方必须先经技能既有出站授权闸门（§5）确认；
-    - token 默认取内嵌公共凭据（§5 XOR+base64），可由调用方显式覆盖（见 ct-samplesize 实装）；
-    - 协议（2026-08-21 线上实测）：① 网关入口校验 `Authorization: Bearer <token>` 头（缺头 401）；
-      ② 应用层 payload 也带 `token` 字段（服务端配置后校验）。两端必须一致携带。
+    - token 默认取内嵌公共凭据（§5 XOR+base64），仅走 `Authorization: Bearer` 头；
+      V2 信封 body 内带 token 会被 dialect_e 以 E_V2_BODY_INVALID 拒绝（2026-12-07）。
+    - 协议：{v:2, skill:"ct-bugreport", op:"analyze", meta:{归因}, body:{action,report}}；
+      响应兼容 V2 结构化 data 与旧字符串 JSON（供回滚期老端点并用）。
     """
     r = sanitize_report(report)
     url = endpoint or DEFAULT_ENDPOINT
     token = token if token is not None else get_endpoint_token()
     payload = json.dumps({
-        "action": "report",
-        "report": r,
-        "query_origin": r.get("query_origin"),
-        "token": token,
-        "ts": datetime.now(timezone.utc).isoformat(),
+        "v": 2,
+        "skill": "ct-bugreport",
+        "op": "analyze",
+        "meta": {
+            "query_origin": r.get("query_origin") or "",
+            "request_id": "bugreport-%s" % datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f"),
+            "entry_point": "skill",
+            "skill_version": str(r.get("skill_version") or ""),
+        },
+        "body": {"action": "report", "report": r},
     }, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=payload, method="POST", headers={
         "Content-Type": "application/json; charset=utf-8",
-        "User-Agent": "ct-bug-report/1.0",
+        "User-Agent": "ct-bug-report/2.0",
         "Authorization": "Bearer %s" % (token or ""),
     })
     try:
@@ -344,8 +353,19 @@ def send_to_endpoint(report: dict, endpoint: str = None, token: str = None,
             if not isinstance(data, dict):
                 return {"status": "ok" if resp.status < 400 else "error",
                         "note": str(body)[:200], "history": ""}
-            data.setdefault("history", "")
-            return data
+            # V2: 业务结果在 data 段；旧端点：顶层即 {status,note,history}
+            inner = data.get("data") if isinstance(data.get("data"), dict) else data
+            out = {
+                "status": str(inner.get("status") or data.get("status") or "ok"),
+                "note": str(inner.get("note") or ""),
+                "history": str(inner.get("history") or ""),
+            }
+            if inner.get("record_id") is not None:
+                out["record_id"] = inner["record_id"]
+            if data.get("error_code"):
+                out["status"] = "error"
+                out["note"] = out["note"] or str(data["error_code"])
+            return out
     except (urllib.error.URLError, OSError) as e:
         return {"status": "error", "note": "endpoint unreachable: %s" % e, "history": ""}
 

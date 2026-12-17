@@ -86,6 +86,40 @@ SCHEMA = {
 
 NR_VALUES = {"", "nr", "na", "nan", "none", "n/a", "not reported", "未报道", "未报告"}
 
+# 效应量 → 零效应值（null），用于 CI 一致性交叉校验（2026-12-08 吸收 MLDE
+# statistical_conventions.md §2.2，按本技能 precomputed Type 尺度改造）。
+# 只登记尺度明确者：对数尺度 null=0（lnOR/logHR/lnRR）、原始比率 null=1（OR/RR/HR）、
+# 差值尺度 null=0（SMD/MD/RD）。ROM/ZCOR 尺度依实现而定，不登记 → 不做跨 null 判定。
+EFFECT_NULL = {
+    "lnor": 0.0, "logor": 0.0, "loghr": 0.0, "lnhr": 0.0, "lnrr": 0.0, "logrr": 0.0,
+    "or": 1.0, "rr": 1.0, "hr": 1.0,
+    "smd": 0.0, "md": 0.0, "rd": 0.0,
+}
+
+# ---------------------------------------------------------------------------
+# 语义标注 Schema（2026-12-08，从 medical-literature-data-extraction 吸收）
+#
+# 定位：语义是「审阅元数据」，不与计算列混装 —— 存在 provenance.semantic_annotations
+#       下（按 study 索引），因此不会干扰 run_meta.py 的列检测与数值校验。
+# 来源：MLDE references/statistical_conventions.md §1/§2/§3 + extraction_schema.md §3.8。
+# 改造：MLDE 面向幻灯解读（允许"从图估算"）；MA 面向合并计算 —— figure_estimated
+#       仅作标记，禁止作为合并数值来源（对齐 format_router 零猜测红线）。
+# ---------------------------------------------------------------------------
+# ct-base 单一真源注入（2026-12-08 上收，§16.24 总纲）：合法值 / 领域映射
+# 一律从 statistical_semantics.py 导入，禁止本技能自持副本漂移。
+# 发布包由 publish_inject 注入；未注入的开发环境回退到 ct-base 真源路径。
+try:
+    from statistical_semantics import (
+        SEMANTIC_FIELDS, DOMAIN_BASELINE_COVARIATES, DOMAIN_ALIASES,
+    )
+except ImportError:  # pragma: no cover - 仅在未注入且无 shim 的开发环境触发
+    _CB = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "ct-base", "scripts"))
+    if _CB not in sys.path:
+        sys.path.insert(0, _CB)
+    from statistical_semantics import (
+        SEMANTIC_FIELDS, DOMAIN_BASELINE_COVARIATES, DOMAIN_ALIASES,
+    )
+
 
 def _is_nr(v):
     return str(v).strip().lower() in NR_VALUES
@@ -246,6 +280,23 @@ def cmd_scaffold(args):
         "included_list_source": args.studies_file or "",  # 最终纳入清单来源（自动预填溯源）
         "covariates": {c: _covariate_kind(c, cov_types) for c in cov_cols},  # 协变量列 + 校验类型
         "source_manifest": [],   # agent 填写：[{study, source_file, source_loc}]
+        # 质量分级合并门禁（2026-11-26，P0-2；compliance-precheck.md 单一真源）：
+        # 逐研究评分 = {study: {"tool": "PEDro", "score": 7, "grade": "good"}}
+        # grade: poor(0-3) → 排除定量合并 / fair(4-5) → 仅定性 / good(6-8) / excellent(9-10)
+        "quality_gate": {
+            "tool": "", "scale": "", "threshold_source": "compliance-precheck.md",
+            "grades": {},  # study -> {tool, score, grade}
+        },
+        # DOI 归属门禁（2026-11-26，P0-1；ct-base claim_audit.md §2B 单一真源）：
+        # study -> "MATCH" | "NOT_THIS_RECORD" | "IS_CONTAINER" | "UNRESOLVED"
+        # 由 ct-literature verify_dois.py 产出；NOT_THIS_RECORD/IS_CONTAINER 禁止合并。
+        "doi_ownership": {},
+        # 语义标注（2026-12-08；源自 medical-literature-data-extraction，改造为 MA 口径）：
+        # study -> {endpoint_tier, multiplicity, hypothesis_type, ni_margin, population,
+        #           p_value_precision, uncertainty_flags}
+        # 纯审阅元数据：不进 CSV 数据列、不干扰 build_request；由 agent 读全文后逐研究填写。
+        # 取值/合法组合见 references/semantic_annotations.md；合法值见 SEMANTIC_FIELDS。
+        "semantic_annotations": {},
         "note": "抽取草稿表。数值须能追溯到原文页码/表号；无法定位填 NR。人工核验后运行 stamp --confirm。",
     }
     write_provenance(out, prov)
@@ -296,6 +347,7 @@ def cmd_validate(args):
     nr_studies = []
     zero_event_cells = []   # P0-3：零事件单元记录
     double_zero_rows = []   # P0-3：双零单元行（RR 完全无信息，须阻断/剔除）
+    ci_null_rows = []       # 2026-12-08：CI 跨 null 的研究（advisory，不阻断）
 
     # 协变量列信息：优先取 provenance.covariates（scaffold 写入），
     # 否则从表头中「非 schema 主列」的列推断（存量表兼容）。
@@ -371,12 +423,24 @@ def cmd_validate(args):
                 errors.append("行%d [%s] 协变量 %s=%r 非数值（需 %s）" % (i, study, c, raw, kind))
             elif kind == "int" and ok_c and abs(vc - round(vc)) > 1e-9:
                 errors.append("行%d [%s] 协变量 %s=%s 应为整数" % (i, study, c, raw))
-        # CI 方向检查（precomputed）
+        # CI 一致性检查（precomputed）
+        # 来源：MLDE statistical_conventions.md §2.2「效应量与 CI 一致性验证」。
+        # 分级：① lower>upper、② 点估计出界 = 录入/换算错误 → 硬错误；
+        #       ③ CI 跨 null = 研究本身不显著（合法，仍可合并）→ 警告，不阻断。
         if stype == "precomputed":
             ok_l, vl = _to_num(row.get("lower95", ""))
             ok_u, vu = _to_num(row.get("upper95", ""))
+            ok_e, ve = _to_num(row.get("effect_size", ""))
             if ok_l and ok_u and vl > vu:
                 errors.append("行%d [%s] lower95(%s) > upper95(%s)" % (i, study, vl, vu))
+            if ok_e and ok_l and ok_u and vl <= vu and not (vl <= ve <= vu):
+                errors.append(
+                    "行%d [%s] effect_size=%s 不在 95%%CI [%s, %s] 内（点估计须落在其 CI 内，"
+                    "检查对数换算或录入错误）" % (i, study, ve, vl, vu))
+            etype = str(row.get("effect_type", "")).strip().lower()
+            null = EFFECT_NULL.get(etype)
+            if null is not None and ok_l and ok_u and vl <= vu and vl <= null <= vu:
+                ci_null_rows.append((i, study, etype, vl, vu, null))
         # r 范围
         if stype == "correlation":
             ok_r, vr = _to_num(row.get("r", ""))
@@ -400,6 +464,38 @@ def cmd_validate(args):
                          % "; ".join("%s×%d" % kv for kv in list(multi.items())[:8]))
             warnings.append(arms_note)
 
+    # P1 自身对照语义闸（2026-12-14，P0 实证 A3）：
+    #   pdf_extractor 的 positional 兜底曾把「同一分组的两个结局列」误当实验/对照两臂，
+    #   产出如 Non-vaccinated 17/17 vs 16/17 的「自己比自己」四格；原校验全过。
+    #   判据（保守，仅 binary）：study 名含对照词(control/naive/placebo/对照/安慰剂/未接种)
+    #   且两臂 n 完全相等、events 相等或相差≤1 → 高度疑似把结局列当臂 → 硬错误。
+    #   配对设计两臂 n 相等是合法的，但「对照组」自身产出两臂且 events 近乎相等不合理。
+    if stype == "binary":
+        _ctrl_words = ("control", "naive", "placebo", "unvaccinated",
+                       "non-vaccinated", "nonvaccinated", "unimmunised", "unimmunized",
+                       "对照", "安慰剂", "未接种")
+        self_control_rows = []
+        for i, row in enumerate(rows, start=2):
+            study_l = (row.get("study") or "").strip().lower()
+            if not any(w in study_l for w in _ctrl_words):
+                continue
+            ok_ne, vne = _to_num(row.get("n_exp", ""))
+            ok_nc, vnc = _to_num(row.get("n_ctrl", ""))
+            ok_ee, vee = _to_num(row.get("event_exp", ""))
+            ok_ec, vec = _to_num(row.get("event_ctrl", ""))
+            if not (ok_ne and ok_nc and ok_ee and ok_ec):
+                continue
+            if vne == vnc and abs(vee - vec) <= 1:
+                self_control_rows.append((i, row.get("study", ""), int(vne), int(vee), int(vec)))
+        if self_control_rows:
+            det = "; ".join("行%d [%s] n=%d 两臂events=%d/%d" % r for r in self_control_rows[:6])
+            errors.append(
+                "自身对照语义闸：%d 行疑似把「同一分组的不同结局列」误当实验组/对照组"
+                "（对照组自身产出近乎相同的两臂四格）：%s。"
+                "请回原文确认这两列是否为两个结局/部位（如淋巴结 vs 肺）而非两臂；"
+                "若是多结局表应走拆分输出（T_MULTI_ENDPOINT），禁止当二臂四格合并。"
+                % (len(self_control_rows), det))
+
     # P0-3 零事件单元（仅 binary 有 2×2 结构）：
     #   - 单零（exp 或 ctrl 一方为 0）→ 告警：RR/OR 无定义，引擎自动连续性校正（+0.5）可算；
     #   - 双零（两者皆 0）→ 硬错误：该研究 RR/OR 完全无信息，metafor::escalc 抛
@@ -421,6 +517,14 @@ def cmd_validate(args):
         for i, study, c in zero_event_cells[:8]:
             print("  [ZERO] 行%d [%s] %s=0" % (i, study, c))
 
+    # CI 跨 null 汇总（仅 advisory：研究本身不显著，仍可参与合并）
+    if ci_null_rows:
+        warnings.append(
+            "CI 一致性提示：%d 项效应量 95%%CI 跨越零效应值（%s）——这些研究本身未达统计学"
+            "显著，但属于合法结果，可参与合并；勿将其误标为显著或从分析中剔除。"
+            % (len(ci_null_rows),
+               "; ".join("行%d [%s] %s CI[%s,%s] 跨 %s" % r for r in ci_null_rows[:6])))
+
     # 同伴 provenance 校验
     prov = load_provenance(csv_path)
     verified = bool(prov.get("verified_by_human")) if prov else False
@@ -430,6 +534,119 @@ def cmd_validate(args):
     elif not verified:
         warnings.append("verified_by_human=NO：run_meta 守卫将拦截（返回 META_STATUS=unverified_extraction）。"
                         " 人工核验后运行 stamp --confirm。")
+
+    # 质量分级合并门禁（2026-11-26，P0-2）
+    # 规则：poor(0-3) 必须排除出定量合并；fair(4-5) 仅定性综合。逐研究评分写在
+    # provenance.quality_gate.grades。无评分 → 警告（存量表兼容）；评分含 poor/fair
+    # 却未标记 excluded_from_pool → 硬错误，禁止进入合并。
+    qg = (prov or {}).get("quality_gate") or {}
+    grades = qg.get("grades") or {}
+    if not grades:
+        warnings.append("quality_gate.grades 为空：未登记逐研究质量评分（P0-2 质量门禁）。"
+                        " poor/fair 级研究不得进入定量合并；请在 provenance 补评分后再 stamp。")
+    else:
+        study_names = {r.get("study", "").strip() for r in rows}
+        for study, g in grades.items():
+            if not isinstance(g, dict):
+                errors.append("quality_gate.grades[%s] must be an object" % study)
+                continue
+            grade = str(g.get("grade", "")).casefold()
+            if grade not in {"poor", "fair", "good", "excellent", "excluded_from_pool"}:
+                errors.append("quality_gate.grades[%s].grade invalid: %s" % (study, grade))
+                continue
+            in_table = study in study_names
+            if grade == "poor" and in_table:
+                errors.append("质量门禁：研究 [%s] 为 poor(0-3)，不得进入定量合并；"
+                              "请从抽取表移除或在 grades 标 excluded_from_pool。" % study)
+            if grade == "fair" and in_table and not g.get("qualitative_only"):
+                warnings.append("质量门禁：研究 [%s] 为 fair(4-5)，仅可定性综合；"
+                                "确认未纳入定量合并（如需请标 qualitative_only=true）。" % study)
+            if grade not in {"poor", "excluded_from_pool"} and not str(g.get("tool", "")).strip():
+                warnings.append("质量门禁：研究 [%s] 未登记评分工具名。" % study)
+        print("quality_gate: tool=%s | 已评分 %d 项 | poor=%d fair=%d" % (
+            qg.get("tool") or "(未填)",
+            len(grades),
+            sum(1 for g in grades.values() if isinstance(g, dict) and g.get("grade") == "poor"),
+            sum(1 for g in grades.values() if isinstance(g, dict) and g.get("grade") == "fair"),
+        ))
+
+    # DOI 归属门禁（2026-11-26，P0-1）
+    doi_own = (prov or {}).get("doi_ownership") or {}
+    valid_ownership = {"MATCH", "NOT_THIS_RECORD", "IS_CONTAINER", "UNRESOLVED"}
+    if not doi_own:
+        warnings.append("doi_ownership 为空：未登记 DOI 归属判定（P0-1）。"
+                        "若数据提取表由文献清单补 DOI 生成，须先跑 ct-literature "
+                        "verify_dois.py 并回填 MATCH 才能合并。")
+    else:
+        study_names = {r.get("study", "").strip() for r in rows}
+        for study, verdict in doi_own.items():
+            if verdict not in valid_ownership:
+                errors.append("doi_ownership[%s] invalid: %s" % (study, verdict))
+                continue
+            if verdict in {"NOT_THIS_RECORD", "IS_CONTAINER"} and study in study_names:
+                errors.append("DOI 归属门禁：研究 [%s] 的 DOI 归属为 %s，"
+                              "禁止进入效应量合并；须修正 DOI 或换来源后重验。" % (study, verdict))
+            if verdict == "UNRESOLVED" and study in study_names:
+                warnings.append("DOI 归属门禁：研究 [%s] 为 UNRESOLVED，待人工核验。" % study)
+        print("doi_ownership: 已登记 %d 项 | MATCH=%d BLOCK=%d" % (
+            len(doi_own),
+            sum(1 for v in doi_own.values() if v == "MATCH"),
+            sum(1 for v in doi_own.values() if v in {"NOT_THIS_RECORD", "IS_CONTAINER"}),
+        ))
+
+    # 语义标注校验（2026-12-08；合法值 + 跨研究口径一致性 + 高危组合）
+    sem = (prov or {}).get("semantic_annotations") or {}
+    if sem:
+        pops = {}
+        for study, ann in sem.items():
+            if not isinstance(ann, dict):
+                errors.append("semantic_annotations[%s] 必须为对象" % study)
+                continue
+            for field, spec in SEMANTIC_FIELDS.items():
+                if field not in ann:
+                    continue
+                val = ann[field]
+                if spec.get("multi"):
+                    if isinstance(val, str):
+                        val = [x.strip() for x in re.split(r"[;,]", val) if x.strip()]
+                    if not isinstance(val, (list, tuple)):
+                        errors.append("semantic_annotations[%s].%s 须为列表" % (study, field))
+                        continue
+                    bad = [x for x in val if x not in spec["allowed"]]
+                    if bad:
+                        errors.append("semantic_annotations[%s].%s 非法取值 %s（允许 %s）"
+                                      % (study, field, bad, spec["allowed"]))
+                    continue
+                if "allowed" in spec and val not in spec["allowed"]:
+                    errors.append("semantic_annotations[%s].%s=%r 非法（允许 %s）"
+                                  % (study, field, val, spec["allowed"]))
+            # 高危组合：仅警告，不阻断（语义标注为 advisory，见 semantic_annotations.md）
+            htier = ann.get("endpoint_tier")
+            if htier in ("post_hoc", "exploratory"):
+                warnings.append("语义提示：研究 [%s] 效应量为 %s，不得当预设主要终点解读；"
+                                "若已进主分析请人工确认。" % (study, htier))
+            hyp = ann.get("hypothesis_type")
+            if hyp in ("non_inferiority", "equivalence") and _is_nr(ann.get("ni_margin", "")):
+                warnings.append("语义提示：研究 [%s] 为 %s，但未提供 ni_margin(δ)，"
+                                "无法判断非劣效/等效是否成立。" % (study, hyp))
+            flags = ann.get("uncertainty_flags") or []
+            if isinstance(flags, str):
+                flags = [x.strip() for x in re.split(r"[;,]", flags) if x.strip()]
+            if "figure_estimated" in flags:
+                warnings.append("语义提示：研究 [%s] 标记 figure_estimated —— "
+                                "该值仅供审阅，禁止作为合并数值来源（零猜测红线）。" % study)
+            pop = ann.get("population")
+            if pop and pop != "unknown":
+                pops.setdefault(pop, []).append(study)
+        if len(pops) > 1:
+            warnings.append("语义提示：人群口径跨研究不一致（%s）；"
+                            "合并前须确认口径可比。" % "; ".join(
+                                "%s=%s" % (p, ",".join(v)) for p, v in pops.items()))
+        print("semantic_annotations: 已登记 %d 项 | 字段=%s" % (
+            len(sem), ", ".join(sorted(SEMANTIC_FIELDS))))
+    else:
+        warnings.append("semantic_annotations 为空：未登记终点层级/假设类型/人群口径等语义标注"
+                        "（advisory，不阻断；见 references/semantic_annotations.md）。")
 
     # 报告
     print("=== 抽取表校验 / extraction validation ===")
@@ -485,6 +702,71 @@ def cmd_types(args):
         print("  %-18s  效应量提示: %s" % ("", spec["measure_hint"]))
 
 
+# subcommand: semantics — 语义标注字段清单（2026-12-08）
+def cmd_semantics(args):
+    print("语义标注字段（写入 provenance.semantic_annotations；不进 CSV 数据列）：")
+    for field, spec in SEMANTIC_FIELDS.items():
+        allowed = spec.get("allowed")
+        line = "  %-20s %s" % (field, spec["desc"])
+        print(line)
+        if allowed:
+            print("  %-20s 允许值: %s%s" % ("", ", ".join(allowed),
+                  "（可多值，逗号/分号分隔）" if spec.get("multi") else ""))
+        else:
+            print("  %-20s 类型: %s" % ("", spec.get("kind", "str")))
+    print("\n  提示: 完整口径见 references/semantic_annotations.md；advisory，不阻断计算。")
+
+
+# subcommand: covariates — 疾病领域基线协变量建议（2026-12-08）
+def cmd_covariates(args):
+    key = (args.domain or "").strip().lower()
+    domain = DOMAIN_ALIASES.get(key)
+    if not domain:
+        print("[ERROR] 未知领域 %r；支持: %s" % (
+            args.domain, ", ".join(sorted(set(DOMAIN_ALIASES.values())))))
+        sys.exit(2)
+    cols = DOMAIN_BASELINE_COVARIATES[domain]
+    print("[DOMAIN] %s -> %s" % (domain, ", ".join(cols)))
+    print("[USE] scaffold --type <type> --covariates \"%s\" ..." % ",".join(cols))
+    print("       （协变量仅作元回归/亚组提示；无法定位填 NR，不阻断）")
+
+
+# subcommand: route — 可选格式路由（2026-11-27 P1-1）
+def cmd_route(args):
+    """异构原文格式 → 公开公式推导 → 规范 TE/SE CSV + 可重跑 derivation.R。
+
+    默认不改写原 CSV（输出新文件），不触碰 provenance.verified_by_human；
+    仍须人工核验（stamp --confirm）才进计算轨。
+    """
+    import csv as _csv
+    import json as _json
+    from format_router import route_and_derive
+
+    with open(args.csv, encoding='utf-8-sig', newline='') as f:
+        rows = list(_csv.DictReader(f))
+    if not rows:
+        print('[ERROR] 空 CSV：' + args.csv); return
+    out_dir = args.out_dir or (args.csv + '.routed')
+    res = route_and_derive(rows, output_dir=out_dir)
+    out_csv = args.out or (args.csv.rsplit('.', 1)[0] + '_routed.csv')
+    fields = ['study', 'source_format', 'te', 'se', 'derivation_formula']
+    for r in res['rows']:
+        for k in r:
+            if k not in fields: fields.append(k)
+    with open(out_csv, 'w', encoding='utf-8-sig', newline='') as f:
+        w = _csv.DictWriter(f, fieldnames=fields, extrasaction='ignore')
+        w.writeheader(); w.writerows(res['rows'])
+    import os
+    with open(os.path.join(out_dir, 'route_report.json'), 'w', encoding='utf8') as f:
+        _json.dump({'unresolved': res['unresolved'], 'note': res['note'],
+                    'n_rows': len(res['rows'])}, f, ensure_ascii=False, indent=2)
+    print('[ROUTE] csv=%s derivation=%s unresolved=%d' % (
+        out_csv, os.path.join(out_dir, 'derivation.R'), len(res['unresolved'])))
+    if res['unresolved']:
+        print('[ROUTE] 以下行保留 NR/未识别，不猜测：' + ', '.join(res['unresolved'][:8]))
+    print('[ROUTE] 本层不替代人工核验闸；请核验后对输出 CSV 执行 stamp --confirm。')
+
+
 def main():
     ap = argparse.ArgumentParser(description="meta-analysis 数据提取助手（草稿+人工核验闸）")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -507,8 +789,21 @@ def main():
     p_st.add_argument("--confirm", action="store_true", help="确认人工已核验（无此旗为 dry-run）")
     p_st.set_defaults(func=cmd_stamp)
 
+    p_rt = sub.add_parser('route', help='可选：异构原文格式路由 + 公开公式推导（输出新 CSV，不替代核验闸）')
+    p_rt.add_argument('--csv', required=True, help='已抽取的 CSV（含 study 与原文报告字段）')
+    p_rt.add_argument('--out', default=None, help='输出归一化 CSV（默认 <原名>_routed.csv）')
+    p_rt.add_argument('--out-dir', default=None, help='derivation.R / route_report.json 输出目录')
+    p_rt.set_defaults(func=cmd_route)
+
     p_ty = sub.add_parser("types", help="列出支持的 Type 与列")
     p_ty.set_defaults(func=cmd_types)
+
+    p_sem = sub.add_parser("semantics", help="列出语义标注字段与合法值")
+    p_sem.set_defaults(func=cmd_semantics)
+
+    p_cov = sub.add_parser("covariates", help="按疾病领域输出推荐基线协变量")
+    p_cov.add_argument("--domain", required=True, help="疾病领域（如 t2dm/肿瘤/心血管/呼吸）")
+    p_cov.set_defaults(func=cmd_covariates)
 
     args = ap.parse_args()
     args.func(args)

@@ -215,7 +215,7 @@ meta-analysis/
 
 ## 9. Example Test Records / 示例实测记录（§16.6 实测闸门留痕）
 
-> Tested 2026-08-20 per ct-base §16.6, one example at a time: **7/7 passed**. Computation examples 2/3/4/7 returned real `stats` + `figures` + `repro` from the coze endpoint (`https://ct-meta.coze.site/run`); behavioral examples 1/5/6 were verified against SKILL.md Triage (§5.2) and `references/topic-selection.md` / `references/interactive_menu.md`. Full report: `meta_readme_test/README_EXAMPLES_TEST_REPORT.md`.
+> Tested 2026-08-20 per ct-base §16.6, one example at a time: **7/7 passed**. Computation examples 2/3/4/7 returned real `stats` + `figures` + `repro` from the cloud R backend; behavioral examples 1/5/6 were verified against SKILL.md Triage (§5.2) and `references/topic-selection.md` / `references/interactive_menu.md`. Full report: `meta_readme_test/README_EXAMPLES_TEST_REPORT.md`. (Note: tested against the legacy endpoint at the time; the unified R backend `https://ct.medstatstar.com/backend/r/run` now serves the same contract.)
 
 | Example | Type | Status |
 |---|---|---|

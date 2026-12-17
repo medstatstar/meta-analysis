@@ -21,10 +21,13 @@ _REDLINE_GATES）。所有网络动作在 execute_tool_cards 内部，测试可 
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
 import sys
+import threading
+import time
 import uuid
 
 import coze_client as cc
@@ -35,6 +38,234 @@ import registry_probe as _registry_probe
 import topic_assess
 import prospero_probe as _prospero_probe
 import literature_probe as _literature_probe
+
+# ── 付费期刊判定（ct-base 共享母本，2026-12-13 上收）────────────────────
+# 复用与 ct-literature 同一份期刊清单（66 订阅期刊 + OA override），下载前判定
+# 「本篇是否已知付费期刊 / 有无 OA 信号」，作为诊断+审计字段随 fetch_log / per_doc
+# 透出。**不据此跳过下载**：meta 的 coze publisher_pdf 补充链内置
+# Unpaywall → PPR(bioRxiv/medRxiv) → arXiv 预印本检索，跳过它等于砍掉付费期刊文献
+# 唯一的合法获取通道。判定只用于可解释性（为何慢/为何需上传）与后续路由优化数据。
+_PAYWALL_MOD = {"mod": None, "tried": False}
+
+
+def _paywall_diagnose(study):
+    """返回付费期刊诊断 dict（可为空）；判定模块不可用/异常一律静默返回 {}。
+
+    输出字段：paywall_journal(期刊名|None) / paywall_tier / paywall_matched_by /
+    oa_signal(bool) / oa_override(bool)。不改下载行为，仅随结果透出供审计。
+    """
+    if _PAYWALL_MOD["tried"] and _PAYWALL_MOD["mod"] is None:
+        return {}
+    try:
+        if not _PAYWALL_MOD["tried"]:
+            _PAYWALL_MOD["tried"] = True
+            try:
+                import paywall_journal as _pj  # 注入副本（同目录）
+            except Exception:  # noqa: BLE001
+                _pj = None
+            _PAYWALL_MOD["mod"] = _pj
+        pj = _PAYWALL_MOD["mod"]
+        if pj is None or not isinstance(study, dict):
+            return {}
+        info = pj.classify(study)
+        out = {}
+        if info.get("paywall"):
+            out["paywall_journal"] = info.get("name")
+            out["paywall_tier"] = info.get("tier")
+            out["paywall_matched_by"] = info.get("matched_by")
+        if info.get("oa_override"):
+            out["oa_override"] = True
+        out["oa_signal"] = bool(pj.has_oa_signal(study))
+        return out
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+# ── 付费门控 + 撞墙期刊登记（2026-12-14 用户裁定）────────────────────────
+# 原 `paywall_journal.classify` 只做审计（"不据此跳过下载"），现按用户新决策升级为
+# 硬门控：命中已知付费期刊（静态清单 ∪ MySQL 撞墙登记表）且无 OA 信号 → 不下载。
+# OA 覆盖 / OA 信号一律优先放行；连不上库时退化为仅静态清单，不阻断主流程。
+_MA_STORE = {"mod": None, "tried": False}
+
+
+def _ma_store():
+    """按路径加载 workbench/vendor/ma_store.py（共享连接层），不可用返回 None。"""
+    if _MA_STORE["tried"]:
+        return _MA_STORE["mod"]
+    _MA_STORE["tried"] = True
+    try:
+        import importlib.util
+        here = os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(here, os.pardir, "workbench", "vendor", "ma_store.py")
+        path = os.path.abspath(path)
+        if not os.path.exists(path):
+            path = os.path.expanduser(
+                "~/.workbuddy/skills/meta-analysis/workbench/vendor/ma_store.py")
+        if not os.path.exists(path):
+            return None
+        spec = importlib.util.spec_from_file_location("_ma_store_shared", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _MA_STORE["mod"] = mod
+        return mod
+    except Exception:
+        return None
+
+
+def _is_paid_journal(study):
+    """返回 (is_paid, info)。info 含 journal/tier/source/oa_override/oa_signal。
+
+    判定顺序：静态清单（paywall_journal.classify）→ MySQL 撞墙登记表。
+    OA 覆盖 / OA 信号 → 一律 False（与 paywall_journal 共享设计红线一致）。
+    """
+    info = {"journal": None, "tier": None, "source": None,
+            "oa_override": False, "oa_signal": False}
+    try:
+        diag = _paywall_diagnose(study)
+        info.update({k: diag.get(k) for k in ("oa_override", "oa_signal")})
+        if info["oa_override"] or info["oa_signal"]:
+            return False, info
+        if diag.get("paywall_journal"):
+            info.update(journal=diag["paywall_journal"],
+                        tier=diag.get("paywall_tier"),
+                        source=diag.get("paywall_matched_by") or "静态清单")
+            return True, info
+    except Exception:
+        pass
+    # 静态未命中 → 查 MySQL 撞墙登记（按 dedup_key 精确匹配本篇）
+    try:
+        mod = _ma_store()
+        if mod is None:
+            return False, info
+        import pdf_fetch_cache as pfc
+        key = pfc.cache_key_for((study or {}).get("doi"),
+                                (study or {}).get("pmid"),
+                                (study or {}).get("title"))
+        if not key:
+            return False, info
+        hits = mod.lookup_paywall_journals([study])
+        hit = hits.get(key)
+        if hit:
+            info.update(journal=hit.get("journal"), tier=hit.get("tier"),
+                        source=hit.get("source") or "撞墙登记")
+            return True, info
+    except Exception:
+        pass
+    return False, info
+
+
+def _register_paywall(study, reason=""):
+    """撞墙期刊入库；任何异常静默（不影响下载主流程）。"""
+    try:
+        mod = _ma_store()
+        if mod is None:
+            return False
+        # 只登记明确付费墙；网络/查不到不登记（classify_failure 的口径）
+        import pdf_fetch_cache as pfc
+        if pfc.classify_failure(reason) != pfc.ST_PAYWALLED:
+            return False
+        # OA 覆盖 / OA 信号的文献绝不登记（防误伤合法 OA）
+        diag = _paywall_diagnose(study)
+        if diag.get("oa_override") or diag.get("oa_signal"):
+            return False
+        return bool(mod.register_paywall(study, reason=reason or "paywalled"))
+    except Exception:
+        return False
+
+# ── PDF 预印本补充链统一母本接入（ct-base 共享规范，2026-12-13 上收）──────
+# 与 ct-literature 共用同一份编排契约（pdf_supplement.find_open_copy）：
+#   L1 Unpaywall OA 直链 → L2 PPR(bioRxiv/medRxiv)+arXiv 候选 → L3 作者级同篇校验
+# 在调昂贵 coze publisher_pdf 之前先跑这条链——命中直接下载（省一次云端浏览器
+# 抓取），未命中仍走 coze（保住服务端补充链 + 浏览器兜底，能力不倒退）。
+# 所有 I/O（Unpaywall 查询 / 预印本检索 / 同篇校验）复用 meta 现成实现，仅做形状适配。
+_SUPP_MOD = {"mod": None, "tried": False}
+
+
+def _pdf_supplement_rescue(doi, title, study, out_path, log=None):
+    """补充链救援：命中可下载开放副本并落盘到 out_path → True；否则 False。
+
+    纯诊断式救援——任何异常/不可用一律 False（交还调用方走 coze），不抛、不阻断。
+    """
+    log = log or (lambda m: None)
+    if not (doi or title):
+        return False
+    try:
+        if not _SUPP_MOD["tried"]:
+            _SUPP_MOD["tried"] = True
+            import pdf_supplement as _m
+            _SUPP_MOD["mod"] = _m
+        supp = _SUPP_MOD["mod"]
+        if supp is None:
+            return False
+        import pdf_fetch as _pf
+        import v2_client as _v2
+
+        # L1 回调：Unpaywall → 母本期望的 dict（is_oa + best_oa_location）
+        def _upw(d):
+            if not d:
+                return None
+            try:
+                u = ("https://api.unpaywall.org/v2/%s?email=%s"
+                     % (urllib.parse.quote(d),
+                        urllib.parse.quote(getattr(_pf, "DEFAULT_EMAIL", "research@local"))))
+                return json.loads(_pf._get(u).decode("utf-8"))
+            except Exception:  # noqa: BLE001
+                return None
+
+        # L2 回调：聚合 PPR + arXiv 候选（两者返回均含 pdf_url + authors）
+        def _cands(t):
+            out = []
+            try:
+                out.extend(_pf._epmc_preprint_search(t) or [])
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                out.extend(_pf._arxiv_search(t) or [])
+            except Exception:  # noqa: BLE001
+                pass
+            return out
+
+        # L3 回调：V2 lit_preprint_check → 归一成 {projects:[{passed,url,reason}]}
+        # literature_ops 返回 match 嵌套且无 url；graph 真源返回顶层 passed/url。
+        # 两种形状都兼容：从 checks 里按 url 回填，保证命中有下载地址。
+        def _check(checks, log_fn):
+            try:
+                final = _v2.run_analyze("lit_preprint_check", checks)
+            except Exception as e:  # noqa: BLE001
+                log_fn(f"[supplement] 同篇校验不可用: {type(e).__name__}: {e}")
+                return None
+            if not isinstance(final, dict):
+                return None
+            projs = final.get("projects")
+            if not isinstance(projs, list):
+                data = final.get("data")
+                projs = (data or {}).get("projects") if isinstance(data, dict) else None
+            if not isinstance(projs, list):
+                return None
+            norm = []
+            for i, r in enumerate(projs):
+                if not isinstance(r, dict):
+                    continue
+                m = r.get("match") if isinstance(r.get("match"), dict) else r
+                url = m.get("url") or r.get("url")
+                if not url and i < len(checks):
+                    url = ((checks[i].get("candidate") or {}).get("url"))
+                norm.append({"passed": bool(m.get("passed")),
+                             "url": url, "reason": m.get("reason")})
+            return {"projects": norm}
+
+        hit = supp.find_open_copy(
+            doi=(doi or ""), title=(title or ""), work=study or {},
+            unpaywall_lookup=_upw, preprint_candidates=_cands,
+            author_check=_check, log=log)
+        if not hit:
+            return False
+        kind, url = hit
+        log(f"[supplement] 补充链命中({kind}): {url}")
+        return bool(url and _pf.download(url, out_path) and _is_pdf(out_path))
+    except Exception as e:  # noqa: BLE001
+        log(f"[supplement] 救援异常（交还 coze）: {type(e).__name__}: {e}")
+        return False
 
 # 0.3.99 归一内核统一：标题归一 `_norm_title` 直接复用 lit_norm_core 单一真源
 # （本模块原 `_norm_title` 与 lit_norm_core 的 ASCII 分支逐字节一致；meta-analysis
@@ -59,14 +290,17 @@ _CT_BASE_SCRIPTS = os.path.expanduser("~/.workbuddy/skills/ct-base/scripts")
 A1 = "A1.topic_selection"
 A2 = "A2.literature_search"
 # 用户裁定（2026-09-17）：A3 恢复为**独立节点 = PDF 全文下载**（从 A4 拆出）；
-# A4（数据提取）保留但默认隐藏备用（见 features.a4_extraction）。
+# A4（数据获取）自 2026-12-16 起为正式阶段编码（挂 review tab，见 form_schema）；
+# 但 fullflow 自动抽取执行仍受 features.a4_extraction 控制并保持 False（走 tab 人工路径）。
 # ⚠️ A3 有两代含义，务必区分：
 #   A3_LEGACY = "A3.screening"     —— 旧「初筛」阶段（2026-09-10 已并入 A2）；
 #                                     仅用于**旧会话兼容回读**，不得用于新编排。
 #   A3        = "A3.pdf_download"  —— 新「PDF 全文下载」独立阶段。
 A3_LEGACY = "A3.screening"  # 旧会话兼容专用（并入 A2 前的历史快照仍停在它上面）
 A3 = "A3.pdf_download"      # PDF 全文下载（2026-09-17 从 A4 拆出的独立节点）
-A4 = "A4.data_extraction"   # 数据提取（隐藏备用，features.a4_extraction 开启时启用）
+A4 = "A4.data_extraction"   # 数据获取（2026-12-16 起为正式阶段编码，挂 review tab；
+                            # 本常量的 fullflow 自动抽取执行仍受 features.a4_extraction 闸门控制，
+                            # 该闸门保持 False，执行走 review tab 人工路径，避免重复抽取）
 BLOCK_A_SEQUENCE = [A1, A2, A3, A4]
 BLOCK_A_TOTAL = len(BLOCK_A_SEQUENCE)
 
@@ -199,6 +433,9 @@ def _try_coze_topic_assessment(topic, picos, missing, assess_draft, registry_pro
         return None
 
 
+_lg = logging.getLogger("meta.landscape")
+
+
 def _enrich_candidate_landscape(semantic, topic_en=None, picos=None, lang="zh"):
     """把 Coze 给的候选**语义**补成完整 candidate_landscape（2026-11-20）。
 
@@ -227,23 +464,63 @@ def _enrich_candidate_landscape(semantic, topic_en=None, picos=None, lang="zh"):
         # review_type 过滤），与原题 gap 探针同口径，候选与原题才可比。
         pico_terms = _literature_probe.boolean_to_pico_terms(query)
         if not pico_terms:
+            _lg.info("[landscape] skip: 无法从 query 提取 PICO 词 terms=%r", query[:60])
             return None
+
+        # 2026-12-12（用户第 2 次反馈「候选方向表仍全 —」）：原实现把探针失败与
+        # 云端判定失败一并 `except: return None` **静默吞掉**，且判定不可用就丢弃整个
+        # 候选 → 上层回退语义候选 → 表格四列全「—」，服务器侧也无从诊断。
+        # 现改为：① 逐步记录失败原因；② 判定不可用时**仍返回候选**并带上探针拿到的
+        # 命中数（只给原始数字，不自造 verdict），让表格至少有数可看、可定位。
+        co = pm = None
+        gap = None
+        _err = ""
+        _t0 = time.time()
         try:
             # 两路探针彼此无依赖，并行
             with ThreadPoolExecutor(max_workers=2) as _ex:
-                f_co = _ex.submit(_literature_probe.probe, pico_terms, layer="cochrane",
-                                  max_results=1, topic_en=pico_terms, picos=picos)
-                f_pm = _ex.submit(_literature_probe.probe, pico_terms, layer="pubmed",
-                                  review_type="meta-analysis", max_results=1,
-                                  topic_en=pico_terms, picos=picos)
+                # 走统一源选择入口：META_PROBE_PRIMARY=ncbi 时与快检同源（NCBI），
+                # 无果自动回退 EPMC。默认 auto 下行为与原先完全一致。
+                f_co = _ex.submit(_literature_probe.probe_primary, pico_terms,
+                                  layer="cochrane", max_results=1,
+                                  topic_en=pico_terms, picos=picos, log=_lg)
+                f_pm = _ex.submit(_literature_probe.probe_primary, pico_terms,
+                                  layer="pubmed", review_type="meta-analysis",
+                                  max_results=1, topic_en=pico_terms, picos=picos,
+                                  log=_lg)
                 co, pm = f_co.result(), f_pm.result()
             dedup_like = {"layers": {"cochrane": co, "pubmed_meta": pm}}
             gap = topic_assess.judge_gap(dedup_like, None, topic=query)
-        except Exception:  # noqa: BLE001 - 单候选失败跳过，不阻断其它候选
-            return None
-        if not isinstance(gap, dict) or gap.get("verdict") in (None, "unverified"):
-            return None
+        except Exception as e:  # noqa: BLE001 - 单候选失败不阻断其它候选
+            _err = "%s: %s" % (type(e).__name__, str(e)[:120])
+            _lg.warning("[landscape] 候选处理失败（%.1fs）query=%r err=%s",
+                        time.time() - _t0, query[:60], _err)
+
+        _co_n = (co or {}).get("hit_count")
+        _pm_n = (pm or {}).get("hit_count")
+        _verdict = gap.get("verdict") if isinstance(gap, dict) else None
+        _ok = isinstance(gap, dict) and _verdict not in (None, "unverified")
+
+        if not _ok:
+            # 判定不可用（云端失败 / unverified）：保留候选，仅给探针原始命中数。
+            # 渲染层见到 verdict 为空即按「仅命中数」展示，不会当成判定结论。
+            _lg.info("[landscape] 判定不可用，降级为原始命中数 query=%r co=%s pm=%s",
+                     query[:50], _co_n, _pm_n)
+            return {
+                "label": str(c.get("label") or query)[:80],
+                "broad_n": _pm_n,
+                "narrow_pubmed": _pm_n,
+                "ratio": None,
+                "cochrane": _co_n,
+                "verdict": None,
+                "disposition": str(c.get("disposition") or "")[:80],
+                "_degraded": True,
+                "_probe_error": _err or ("versus=%s" % _verdict),
+            }
+
         _n = gap.get("narrow") or {}
+        _lg.info("[landscape] ok（%.1fs）query=%r verdict=%s broad=%s",
+                 time.time() - _t0, query[:50], _verdict, gap.get("broad_n"))
         return {
             "label": str(c.get("label") or query)[:80],
             "broad_n": gap.get("broad_n"),
@@ -264,6 +541,10 @@ def _enrich_candidate_landscape(semantic, topic_en=None, picos=None, lang="zh"):
             for _r in _ex.map(_one, cands):
                 if _r is not None:
                     out.append(_r)
+        if out:
+            _n_deg = sum(1 for r in out if r.get("_degraded"))
+            _lg.info("[landscape] 汇总：%d 候选，其中 %d 个为降级（仅命中数）",
+                     len(out), _n_deg)
     out.sort(key=lambda r: (r.get("broad_n") if isinstance(r.get("broad_n"), int) else 10**9))
     return out
 
@@ -338,12 +619,17 @@ def _try_coze_reconstruction(assess, topic, outcome=None, lang="zh",
     Cochrane/PROSPERO/RCT 计数。没有这些数字，模型只能写「已饱和、得分低」，
     写了也等于没写。
 
-    开关：`META_TOPIC_RECONSTRUCTION=1`（默认关闭，未部署云端节点时不影响现有流程）。
+    开关：`META_TOPIC_RECONSTRUCTION=1`（默认关闭，未配置 Python 后端端点时不影响现有流程）。
+    2026-11-26 起走 Python 后端 `ct-meta` 独立技能（方言 M）；端点/鉴权由
+    `CT_PY_BACKEND_ENDPOINT` / `CT_PY_BEARER_TOKEN` 环境变量注入，代码不内嵌密钥。
     失败策略（用户裁定）：返回 None → 本地 `reconstruction` 不注入 → 报告整块不渲染 Part Two，
     **不降级本地模板**。
     """
     if not os.environ.get("META_TOPIC_RECONSTRUCTION"):
         return None
+    # 2026-12-13：下方 picos_gap_hint 英译需要界面语言布尔；此前误用未定义的 _en，
+    # 触发 NameError 被本函数 try 吞掉 → 整个 Part Two 云端重构在 EN 下静默失效。
+    _en = str(lang or "zh").lower().startswith("en")
     try:
         scores = (assess or {}).get("scores") or {}
         anchors = (assess or {}).get("score_anchors") or {}
@@ -395,7 +681,9 @@ def _try_coze_reconstruction(assess, topic, outcome=None, lang="zh",
             "weakest_dimension": weak or "",
             "direction": direction,
             # 2026-11-19：缺项压分时，把补 PICOS 的指令透传给 Part Two prompt
-            "picos_gap_hint": _dir.get("picos_gap_hint") or "",
+            # 2026-12-13 EN 界面：云端引擎返回的 hint 里维度名是中文标签，EN 下就地英译
+            # （只替换维度名，不动引擎判定的英文句式与数值）。
+            "picos_gap_hint": _localize_gap_hint(_dir.get("picos_gap_hint") or "", _en),
             "missing_picos": _dir.get("missing_picos") or [],
             # 2026-11-20 修复：assess() 的返回结构里**没有 picos 字段**（见
             # scoring_engine.assess 的 assessment dict），旧版从这里取值恒为 {}，
@@ -437,37 +725,44 @@ def _try_coze_reconstruction(assess, topic, outcome=None, lang="zh",
             _inc.append("设计：以「%s」为基线，核对是否有更合适的研究设计"
                         % str(_pa["S"]).strip())
         data["increment_angles"] = _inc
-        res = cc.run_meta("topic_reconstruction", data=data,
-                          params={"user_language": lang}, timeout=60,
-                          query="%s reconstruction" % (topic or ""))
+        # 2026-11-26：改为调用 Python 后端 ct-meta（独立技能，方言 M）。
+        # 原 R 后端 skill=meta / task=topic_reconstruction 的 doubao 节点已清除，
+        # R 引擎只做数值计算，不再承载 LLM 文字判断。
+        res = cc.run_meta_llm(
+            "topic_reconstruction", data=data,
+            params={"user_language": lang}, timeout=60,
+            query_origin=None,  # 客户端自动生成，保证归因非空
+        )
         if not isinstance(res, dict):
             return None
-        # 云节点输出封装在 result JSON 字符串里（topic_finalize 同模式）
-        payload = res.get("result")
-        if isinstance(payload, str):
-            try:
-                payload = json.loads(payload)
-            except Exception:  # noqa: BLE001
-                return None
-        if not isinstance(payload, dict):
-            payload = res
-        rec = payload.get("reconstruction")
+        # ct-meta 直接返回算子结果 dict（reconstruction/engine/direction/error），
+        # 不再是 R 侧 result JSON 字符串封装。
+        rec = res.get("reconstruction")
         return rec if isinstance(rec, dict) else None
     except Exception:  # noqa: BLE001 -- 云端不可用 → 不注入 → 整块不渲染
         return None
 
 
-def _clinical_cache_key(topic, picos=None, scores=None):
-    """临床价值评估磁盘缓存 key（2026-11-20 审计修复）。
+_CLINICAL_CACHE_TTL = 30 * 24 * 3600   # 30 天：超期条目视为未命中，重新评估
+_CLINICAL_CACHE_MAX = 500              # 条目上限：写入时按 ts 淘汰最旧条目
 
-    原 key 只按 topic，跨 PICOS / 证据状态复用旧 rationale——用户改 PICOS 后仍
-    看到旧评估结论。现按「topic + 非空 picos 规范化 JSON + deterministic_scores
-    指纹」生成；无 picos 时沿用旧 topic-only key 以兼容历史缓存。
 
-    Returns: (key, fallback_keys)。picos 存在时不给 fallback，确保改 PICOS /
-    证据状态后必定重新评估。
+def _clinical_cache_key(topic, picos=None, scores=None, topic_en=None, model_id=None, lang="zh"):
+    """临床价值评估磁盘缓存 key（2026-11-20 审计修复；2026-12-10 加固；2026-12-13 i18n）。
+
+    2026-12-10：原 key 不含英文检索口径与模型来源——只改英文题名、或系统默认模型
+    切换后仍会复用旧 rationale。现纳入 topic_en 与 model_id，并升版本前缀 ck-v3
+    使历史缓存自然失效（宁可多评一次，不可套错口径）。同时取消无 picos 场景的
+    legacy fallback：旧 key 同样缺口径/模型维度，命中即错。
+
+    2026-12-13：key 纳入界面语言 lang，并升 ck-v4——否则英文界面会命中此前中文
+    界面写入的缓存，拿到中文 rationale（用户实测反馈）。中英两份依据按语言隔离。
+
+    Returns: (key, [])。不再提供 fallback_keys，调用方保持原契约即可。
     """
     _topic = "%s" % (topic,)
+    _en = str(topic_en or "").strip().lower()
+    _model = str(model_id or "default").strip().lower()
     _nonempty = {}
     for _k, _v in (picos or {}).items():
         _s = str(_v or "").strip()
@@ -479,38 +774,79 @@ def _clinical_cache_key(topic, picos=None, scores=None):
         "data": _scores.get("data"),
         "novelty": _scores.get("novelty"),
     }, sort_keys=True, ensure_ascii=False, default=str)
-    if _nonempty:
-        _key = hashlib.sha1(("%s|%s|%s" % (
-            _topic, json.dumps(_nonempty, sort_keys=True, ensure_ascii=False), _fp
-        )).encode("utf-8")).hexdigest()
-        return _key, []
-    # 无 picos：保留 legacy topic-only key；再兼容旧 topic|picos key。
-    _legacy = hashlib.sha1(_topic.encode("utf-8")).hexdigest()
-    _old = hashlib.sha1(("%s|%s" % (_topic, json.dumps(
-        picos or {}, sort_keys=True, ensure_ascii=False))).encode("utf-8")).hexdigest()
-    return _legacy, ([_old] if _old != _legacy else [])
+    _lang = "en" if str(lang or "zh").lower().startswith("en") else "zh"
+    _key = hashlib.sha1(("ck-v4|%s|%s|%s|%s|%s|%s" % (
+        _topic, _en, json.dumps(_nonempty, sort_keys=True, ensure_ascii=False),
+        _fp, _model, _lang
+    )).encode("utf-8")).hexdigest()
+    return _key, []
 
 
-def _llm_clinical_fallback(topic, picos, missing, draft):
+def _clinical_prompt(topic, picos, missing, draft, lang="zh"):
+    """临床价值评估提示词的唯一来源（2026-12-10 技能端外化）。
+
+    返回 (system_prompt, user_json)。
+
+    http 模式（工作台 / 技能端未外化时）由 `_llm_clinical_fallback` 发出去；
+    agent 模式（技能端外化）把同一份内容交给宿主模型执行。**必须同源**：
+    提示词一旦分叉，同一选题在技能端与工作台会得到不同的临床分，进而污染
+    六维总分与方向判定（2026-11-20 曾因两侧链路不同实测 clinical 3 vs 2）。
+
+    2026-12-13（用户反馈「英文界面 rationale 仍是中文」）：rationale 语言随
+    lang 走——英文界面要求一句英文依据。分数判定规则不变，只改依据的产出语言。
+    """
+    sc = (draft or {}).get("scores") or {}
+    _en = str(lang or "zh").lower().startswith("en")
+    _role = ("You are an expert in clinical trial methodology and clinical-value assessment. "
+             "For the given systematic review / meta-analysis topic, assess the **clinical value** "
+             "dimension (0–5: does it address a real clinical decision need — drug, dose, population, "
+             "outcome affecting practice; is it already well answered). "
+             "Weigh the topic, PICOS, and the deterministic score evidence. ") if _en else (
+        "你是临床试验方法学与临床价值评估专家。对给定的系统综述/Meta 分析选题，"
+        "评估其**临床价值**维度（0-5 分：是否回应真实临床决策需求——药物、剂量、"
+        "人群、结局是否影响实践；是否已被充分回答）。"
+        "综合提供的选题、PICOS 与确定性评分佐证信息。")
+    _fmt = ('Output one JSON object only: {"score": <integer 0-5>, '
+            '"rationale": "<one-sentence rationale in English, under 80 words>"}'
+            ) if _en else (
+        '只输出一个 JSON 对象：{"score": <0-5 整数>, "rationale": "<一句话中文依据，不超过80字>"}')
+    sys_prompt = _role + _fmt + "，不要解释、不要代码围栏。" if not _en else (
+        _role + _fmt + " Do not explain; no code fences.")
+    user = json.dumps({
+        "topic": topic, "picos": picos, "missing_picos": missing,
+        "deterministic_scores": {"method": sc.get("feasibility"),
+                                 "data": sc.get("data"),
+                                 "novelty": sc.get("novelty")},
+    }, ensure_ascii=False)
+    return sys_prompt, user
+
+
+def _llm_clinical_fallback(topic, picos, missing, draft, llm_config=None, topic_en=None, lang="zh"):
     """临床价值维度的后台大模型评估（ct-base §12；2026-09-25 用户指令）。
 
-    背景：coze 路径（META_TOPIC_COZE）默认关，发布版 sandbox 里没有 Agent/coze 在
-    回路 → 此前临床价值只能取「默认中值 + 需人工」提示。现改为走 topic_translate
-    同款端点梯队（本地 models.json 快源优先；云端唯一候选 = LongCat-2.5 混淆 key），
-    产 {score, rationale} 作 clinical_override。任何失败返回 None，维持原中值降级。
+    2026-12-09：ct-base §29.13「配置即生效」——用户在系统选项填齐 base_url /
+    api_key / model 后，临床价值评分**直接调用该模型**（支持 OpenAI 兼容与
+    Anthropic 双格式），不再只走固定端点梯队。用户模型不可用时仍按原梯队降级。
 
-    磁盘缓存 key 见 _clinical_cache_key（2026-11-20 审计修复）：topic + 非空 picos
-    规范化 JSON + deterministic_scores 指纹。无 picos 时沿用旧 topic-only key。
-    返回值带 cache_hit 标记供前端区分秒回/新评估。
+    磁盘缓存 key 见 _clinical_cache_key：topic + 英文检索口径 + 非空 picos + 评分指纹 + 模型来源。
+    用户模型与系统默认模型的缓存互相隔离；30 天 TTL、500 条上限。
+    返回值带 cache_hit 标记供前端区分「复用评分」与「本次新评估」。
     """
     import time as _time
     try:
         import topic_translate as _tt
-        cands = _tt._candidates()
-        if not cands:
-            return None
+        try:
+            import user_llm as _ul
+            _uc = _ul.user_override_config(llm_config)
+        except Exception:  # noqa: BLE001
+            _ul, _uc = None, None
         sc = draft.get("scores") or {}
-        key, fallback_keys = _clinical_cache_key(topic, picos, sc)
+        # 2026-12-10：模型来源并入 key（用户模型=base_url|model，系统默认=v2-default），
+        # 不再靠事后加后缀；英文检索口径也进 key，改题名不再复用旧 rationale。
+        _model_id = ("%s|%s" % (_uc.get("base_url"), _uc.get("model"))) if _uc else "v2-default"
+        key, fallback_keys = _clinical_cache_key(topic, picos, sc,
+                                                  topic_en=topic_en, model_id=_model_id,
+                                                  lang=lang)
         cache_p = os.path.join(_tt._local_dir(), "clinical_cache.json")
         try:
             with open(cache_p, "r", encoding="utf-8") as f:
@@ -519,45 +855,44 @@ def _llm_clinical_fallback(topic, picos, missing, draft):
                 cache = {}
         except Exception:
             cache = {}
-        hit = cache.get(key)
-        if not (isinstance(hit, dict) and isinstance(hit.get("score"), int)):
-            for _fk in fallback_keys:
-                _h = cache.get(_fk)
-                if isinstance(_h, dict) and isinstance(_h.get("score"), int):
-                    hit = _h
-                    break
-        if isinstance(hit, dict) and isinstance(hit.get("score"), int):
+        # 2026-12-10：TTL + 容量上限。旧条目（无 ts / 超 30 天）一律视为未命中，
+        # 宁可多评一次，也不拿过期证据状态的结论套当前选题。
+        def _fresh(_h):
+            if not (isinstance(_h, dict) and isinstance(_h.get("score"), int)):
+                return False
+            try:
+                return int(_h.get("ts") or 0) > _time.time() - _CLINICAL_CACHE_TTL
+            except (TypeError, ValueError):
+                return False
+
+        hit = cache.get(key) if _fresh(cache.get(key)) else None
+        for _fk in fallback_keys:   # 当前 _clinical_cache_key 不返回 fallback，保留扩展位
+            if hit is None and _fresh(cache.get(_fk)):
+                hit = cache.get(_fk)
+        if hit is not None:
             return {"score": hit["score"], "rationale": hit.get("rationale") or None,
                     "cache_hit": True}
-        sys_prompt = (
-            "你是临床试验方法学与临床价值评估专家。对给定的系统综述/Meta 分析选题，"
-            "评估其**临床价值**维度（0-5 分：是否回应真实临床决策需求——药物、剂量、"
-            "人群、结局是否影响实践；是否已被充分回答）。"
-            "综合提供的选题、PICOS 与确定性评分佐证信息。"
-            '只输出一个 JSON 对象：{"score": <0-5 整数>, "rationale": "<一句话中文依据，不超过80字>"}'
-            "，不要解释、不要代码围栏。")
-        user = json.dumps({
-            "topic": topic, "picos": picos, "missing_picos": missing,
-            "deterministic_scores": {"method": sc.get("feasibility"),
-                                      "data": sc.get("data"),
-                                      "novelty": sc.get("novelty")},
-        }, ensure_ascii=False)
-        for base, k, model in cands:
-            try:
-                raw = _tt._call(base, k, model, user, timeout=35,
-                                system=sys_prompt, raw=True)
-            except Exception:  # noqa: BLE001 - 逐候选降级
-                continue
+        # 2026-12-10：提示词改由 _clinical_prompt() 单一提供，技能端 agent 模式
+        # 复用同一份内容（外化只换执行者，不换提示词，避免两侧评分分叉）。
+        sys_prompt, user = _clinical_prompt(topic, picos, missing, draft, lang=lang)
+
+        def _accept(raw, model):
             got = _tt._loads_json_obj(raw)
             try:
                 score = int(got.get("score"))
             except (TypeError, ValueError):
-                continue
+                return None
             if not 0 <= score <= 5:
-                continue
+                return None
             rationale = str(got.get("rationale") or "").strip()[:200] or None
             cache[key] = {"score": score, "rationale": rationale,
                           "model": model, "ts": int(_time.time())}
+            # 淘汰过期条目 + 超限时按 ts 丢最旧的，避免缓存文件无限增长。
+            for _k in [k for k in list(cache) if not _fresh(cache.get(k))]:
+                cache.pop(_k, None)
+            while len(cache) > _CLINICAL_CACHE_MAX:
+                _oldest = min(cache, key=lambda k: int(cache[k].get("ts") or 0))
+                cache.pop(_oldest, None)
             try:
                 os.makedirs(os.path.dirname(cache_p), exist_ok=True)
                 with open(cache_p, "w", encoding="utf-8") as f:
@@ -565,19 +900,121 @@ def _llm_clinical_fallback(topic, picos, missing, draft):
             except Exception:
                 pass  # 缓存写失败不阻断
             return {"score": score, "rationale": rationale, "cache_hit": False}
+
+        # ① 统一入口（2026-12-09 家族 V2 收口）：用户配置优先直连；未配置走 V2 网关
+        try:
+            import v2_llm_client as _v2
+            reply = _v2.chat([
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user},
+            ], llm_config=llm_config, timeout=35)
+            if reply.get("ok") and reply.get("content"):
+                got = _accept(reply["content"], reply.get("model") or _v2.endpoint())
+                if got:
+                    return got
+        except Exception:  # noqa: BLE001 - V2 不可用 → 走本地候选兜底
+            pass
+        # ② 本地候选兜底（离线调试 / V2 不可达）
+        for base, k, model in _tt._candidates():
+            try:
+                raw = _tt._call(base, k, model, user, timeout=35,
+                                system=sys_prompt, raw=True)
+            except Exception:  # noqa: BLE001 - 逐候选降级
+                continue
+            got = _accept(raw, model)
+            if got:
+                return got
         return None
     except Exception:  # noqa: BLE001 - 兜底评估失败维持中值
         return None
 
 
-def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_assessment=True, topic_en=None, picos_override=None, lang="zh", rct_probe=None, picos_cleared=None, gate_decision=None):
+def agent_picos_en_task(picos):
+    """agent 模式：PICOS 翻译待办（返回 (fingerprint, task|None)）。
+
+    task 为 None 表示宿主 Agent 已回填且校验通过，无需再做。
+
+    单独抽出来的理由：翻译是整条链的第一步（探针与评分都以英文口径为前提），
+    入口脚本必须在**联网跑探针之前**就能判断缺不缺件。若等到 a1_topic_selection
+    内部才发现，会白跑一轮 PubMed/Europe PMC 探针，而这些请求对同一主题完全
+    可以避免。
+    """
+    from llm_prefill import (fingerprint as _fp, read_result as _rd,
+                             make_task as _mk)
+    fp = _fp("picos_en", picos)
+    if _rd("picos_en", fp) is not None:
+        return fp, None
+    from topic_translate import picos_translate_prompt as _ptp
+    task = _mk(
+        "picos_en",
+        system=_ptp(),
+        user=json.dumps({k: v for k, v in (picos or {}).items()
+                         if isinstance(v, str) and v.strip()}, ensure_ascii=False),
+        schema={"P": "英文", "I": "英文", "C": "英文", "O": "英文", "S": "英文"},
+        note=("只返回有值的维度；已是英文的原样返回；不得含中日韩字符；"
+              "保留数字/单位/药名/缩写（RCT、OR、SMD、I² 等）；不要解释、不要代码围栏"),
+    )
+    return fp, task
+
+
+# 2026-12-13：EN 模式下云端评分引擎返回的 picos_gap_hint 里维度名是中文标签，
+# 只替换维度名/固定短语，不动引擎判定的句式、缩写与数值（fail-safe：未知串原样保留）。
+_GAP_HINT_EN = {
+    "干预(I)": "Intervention (I)", "对照(C)": "Comparator (C)",
+    "结局(O)": "Outcome (O)", "研究设计(S)": "Study design (S)",
+    "人群(P)": "Population (P)", "干预": "Intervention", "对照": "Comparator",
+    "结局": "Outcome", "研究设计": "Study design", "人群": "Population",
+    "、": ", ",  # 中文顿号 → 英文逗号（仅在此 hint 内替换，不碰用户文本）
+    "维缺失，须显式补出": " missing; specify explicitly",
+    "缺失维度": "missing dimensions", "须显式补出": "specify explicitly",
+}
+
+
+def _localize_gap_hint(text, en):
+    """EN 下英译 gap hint 里的中文维度名；ZH 或未命中原样返回。"""
+    if not en or not text or not isinstance(text, str):
+        return text
+    out = text
+    for zh, en_v in _GAP_HINT_EN.items():
+        if zh in out:
+            out = out.replace(zh, en_v)
+    return out
+
+
+def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_assessment=True, topic_en=None, picos_override=None, lang="zh", rct_probe=None, picos_cleared=None, gate_decision=None, llm_config=None, llm_mode="http"):
+    """选题评估主链。
+
+    llm_mode（2026-12-10 技能端外化）：
+      "http"（默认）—— 脚本自己发 LLM 请求。**工作台恒用此值**，行为与本参数
+                       引入前逐字节一致，不引入任何新文件依赖。
+      "agent"       —— 技能端（发布包）用。翻译与临床价值两处不调模型，改读
+                       宿主 Agent 回填的结果文件（见 adapters/llm_prefill.py）；
+                       缺件时抛 LLMNeedRequired，由入口输出待办清单并以 exit 3
+                       结束，Agent 完成后重跑即可。
+
+    六维评分**不在**外化范围：判定规则是核心 IP（.clawhubignore 排除
+    adapters/coze/），本地 fail-closed 转发云端，两种模式一致。
+    """
     # 2026-11-20 上下文提示词交互审计：对话态确认门的 ready 断言需要落点。
     # 工作台不传 gate_decision（已有 A1 人工确认面板），保持原行为；
     # 对话态传 picos_confirm_gate 的决策载荷后，未确认即在此处硬停。
     if gate_decision is not None:
         if not isinstance(gate_decision, dict) or not gate_decision.get("ready"):
             raise RuntimeError("PICOS 未确认：禁止跑探针或生成报告（gate_decision.ready=False）")
+    # 2026-12-10（ct-base §23.8.7 R16.10）：用户显式配置了自己的大模型 → 按 §29.13
+    # 「配置即生效」优先直连，**不再外化**。外化的收益是「宿主模型顺手做掉、少一次
+    # 出站」；用户指定模型时出站目标已是他自己的端点，既非泄密、也无需代劳。
+    # 判定放在函数入口一次算完，避免两个分支各判一次出现不一致。
+    try:
+        import user_llm as _ul_mode
+        _user_llm_valid = _ul_mode.is_valid(llm_config)
+    except Exception:  # noqa: BLE001 - 模块缺失/异常一律按「未配置」处理
+        _user_llm_valid = False
+    _agent_active = (llm_mode == "agent" and not _user_llm_valid)
     _en = str(lang or "zh").lower().startswith("en")
+    # 2026-12-13：_en 在下方 PROSPERO 循环里被复用为「维度英译字符串」，会污染
+    # 函数尾部的界面语言判断（nha.prompt）。此处固化一份界面语言布尔专供尾段使用。
+    _en_ui = _en
 
     def _tr(zh, en):
         return en if _en else zh
@@ -604,11 +1041,19 @@ def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_a
     if isinstance(picos_override, dict) or picos_cleared:
         missing = [k for k, v in picos.items() if not v]
     # 范围预警：过短/过长或缺失维度过多 → 提示收窄
+    # 2026-12-13：EN 界面固定文案双语化（用函数入口已有的 _tr），避免快评结果残留中文。
     scope_warning = None
     if len(topic or "") < 6:
-        scope_warning = "选题过短，可能检索噪声过大，建议补充 P/I/C/O 维度。"
+        scope_warning = _tr("选题过短，可能检索噪声过大，建议补充 P/I/C/O 维度。",
+                            "Topic is too short and may yield noisy search results; "
+                            "please specify the P/I/C/O dimensions.")
     elif missing and len(missing) >= 3:
-        scope_warning = f"PICOS 缺失维度过多（{', '.join(missing)}），建议先明确研究问题。"
+        scope_warning = (
+            "PICOS 缺失维度过多（%s），建议先明确研究问题。" % ', '.join(missing)
+        ) if not _en else (
+            "Too many missing PICOS dimensions (%s); clarify the research question first."
+            % ', '.join(missing)
+        )
     report = {
         "topic": topic,
         "picos": picos,
@@ -618,7 +1063,10 @@ def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_a
         "missing_dimensions": missing,
         "scope_warning": scope_warning,
         "coze_ready": False,
-        "note": "本地启发式兜底；双库（Cochrane/PubMed）探针评分与 PROSPERO 查重需 coze 或 ct-registry 支持。",
+        "note": _tr(
+            "本地启发式兜底；双库（Cochrane/PubMed）探针评分与 PROSPERO 查重需 coze 或 ct-registry 支持。",
+            "Local heuristic fallback; dual-database (Cochrane/PubMed) probe scoring and "
+            "PROSPERO deduplication require Coze or ct-registry."),
         # 新增：选题可行性评估（拥挤度 / 证据量 / 方向稀缺度）
         "feasibility": {"crowding": "unknown", "expected_studies": None, "risk_alert": None},
         # 2026-11-03：临床价值 LLM 评估的缓存命中标记（True=复用缓存秒回，False=本次新评估，
@@ -629,11 +1077,22 @@ def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_a
     # prospero_probe.probe 会跳过非 ASCII 的 I/C 值——此前传原始中文 picos
     # 导致中文 I/C 完全失效。先翻译一次（磁盘缓存，重复调用不额外花钱），
     # 结果同时供 report.picos_en 回显与 PROSPERO 检索式使用。
-    try:
-        from topic_translate import translate_picos as _translate_picos
-        report["picos_en"] = _translate_picos(picos)
-    except Exception as _pte:  # noqa: BLE001 - 翻译不可用 → 回落中文，PROSPERO 优雅降级
-        report["picos_en"] = {}
+    if _agent_active:
+        # 2026-12-10 技能端外化：翻译改由宿主 Agent 完成，脚本不发任何请求。
+        # 翻译在探针之前（PROSPERO 只认英文 I/C），缺件必须立刻停——若带着中文
+        # PICOS 继续跑，探针计数会偏低，缺口判定被误读成「没人做过」。
+        from llm_prefill import read_result as _lread, LLMNeedRequired as _LNeed
+        _pfp, _ptask = agent_picos_en_task(picos)
+        if _ptask is not None:
+            raise _LNeed([_ptask], _pfp)
+        report["picos_en"] = _lread("picos_en", _pfp) or {}
+        report["llm_engine_picos_en"] = "agent"
+    else:
+        try:
+            from topic_translate import translate_picos as _translate_picos
+            report["picos_en"] = _translate_picos(picos)
+        except Exception as _pte:  # noqa: BLE001 - 翻译不可用 → 回落中文，PROSPERO 优雅降级
+            report["picos_en"] = {}
     _picos_for_prospero = dict(picos or {})
     for _k in ("I", "C"):
         _en = (report.get("picos_en") or {}).get(_k)
@@ -651,10 +1110,13 @@ def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_a
         # I/C，原始中文值会被其 _clean_words 直接丢弃，中文 I/C 完全失效。
         # ⚠️ 此处的 _prospero 会作为 prospero= 传给 topic_assess.assess，故 assess 内
         #    的 probe 兜底分支不会执行——PICOS 参数必须加在这里（2026-11-03 实测修复）。
-        _prospero = _prospero_probe.probe(topic_en or topic, picos=_picos_for_prospero)
+        _prospero = _prospero_probe.probe(topic_en or topic, picos=_picos_for_prospero,
+                                          lang=lang)
     except Exception as _pe:  # noqa: BLE001
         _prospero = {"status": "unavailable", "hit_count": None, "sample": [],
-                     "error": f"PROSPERO 探针失败: {_pe}", "manual_url": None, "note": ""}
+                     "error": (("PROSPERO probe failed: %s" % _pe) if _en
+                               else ("PROSPERO 探针失败: %s" % _pe)),
+                     "manual_url": None, "note": ""}
     # 2026-10-30：rct_probe 为 None 时本地直连 Europe PMC 取已发表 RCT 数
     # 2026-11-19：必须传 picos——窄口径按 PICOS 的 P AND I 生成检索式，否则
     # 只吃题名裸串，同一题目会因英文写得长短而命中 22/42/104 跳变。
@@ -725,20 +1187,67 @@ def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_a
             # 此时**跳过本地 _llm_clinical_fallback**，避免二次覆盖云端结果（双重 LLM 调用
             # 且本地分会盖掉云端分，导致 v149 白部署）。旧云端仍标 "judgment"，保持原覆盖行为。
             _cloud_clinical = ((_assess or {}).get("evidence_tags") or {}).get("clinical") == "llm"
-            if not _cloud_clinical:
+            # 2026-12-09 §29.13.2：系统选项里填齐用户大模型 → 用户模型优先于云端默认 LLM，
+            # 用户端点不可用才回落到云端已评的分；未配置则完全保持原行为。
+            _user_llm_on = bool(llm_config and llm_config.get("base_url")
+                                and llm_config.get("api_key") and llm_config.get("model"))
+            # 2026-12-10 技能端外化：临床价值分改由宿主 Agent 给出。
+            # 云端 topic_scoring 已自带 LLM 临床判断时（evidence_tags.clinical=="llm"）
+            # 直接沿用云端结果，不再多问 Agent 一次——同一维度两套口径会互相覆盖。
+            if _agent_active and not _cloud_clinical and not _clinical:
+                from llm_prefill import (fingerprint as _cfp, read_result as _cread,
+                                         make_task as _cmk, LLMNeedRequired as _CNeed)
+                _cf = _cfp("clinical", topic, picos, missing,
+                           (_assess or {}).get("scores"))
+                _cl = _cread("clinical", _cf, required_keys=("score",))
+                _cscore = None
+                if _cl is not None:
+                    try:
+                        _cscore = int(_cl.get("score"))
+                    except (TypeError, ValueError):
+                        _cscore = None
+                    if _cscore is not None and not 0 <= _cscore <= 5:
+                        _cscore = None       # 越界分数不可信，当作没给
+                if _cscore is None:
+                    _csys, _cuser = _clinical_prompt(topic, picos, missing, _assess, lang=lang)
+                    # 已存在但非法 → 只降级不重抛，否则 Agent 写错一次就死循环。
+                    if _cl is None:
+                        raise _CNeed([_cmk(
+                            "clinical",
+                            system=_csys,
+                            user=_cuser,
+                            schema={"score": "0-5 整数",
+                                    "rationale": "一句话依据，不超过 80 字"},
+                            note=("score 必须是 0-5 的整数；rationale 必填；"
+                                  "不要解释、不要代码围栏"),
+                        )], _cf)
+                    report["clinical_engine"] = "agent-invalid"
+                    report["clinical_note"] = "Agent 回填的临床分越界或非整数，已忽略"
+                else:
+                    _clinical = {"score": _cscore,
+                                 "rationale": (str(_cl.get("rationale") or "").strip()
+                                               or None)}
+                    report["clinical_engine"] = "agent"
+                    report["clinical_model"] = "host-agent"
+            if _user_llm_on or not _cloud_clinical:
                 if not _clinical:
-                    _clinical = _llm_clinical_fallback(topic, picos, missing, _assess)
+                    _clinical = _llm_clinical_fallback(topic, picos, missing, _assess,
+                                                       llm_config=llm_config,
+                                                       topic_en=topic_en, lang=lang)
                     if _clinical:
                         report["clinical_cache_hit"] = _clinical.get("cache_hit")
-            else:
+            elif _cloud_clinical:
                 report["clinical_engine"] = "cloud+llm"   # 溯源：临床分来自云端 LLM
-            if _clinical and not _cloud_clinical:
+            if _clinical and (_user_llm_on or not _cloud_clinical):
                 _assess = topic_assess.assess(
                     topic=topic, picos=picos, missing=missing,
                     dedup=dedup_probe, registry=registry_probe, prospero=_prospero,
                     clinical_override=_clinical, curation=_curation, lang=lang,
                     rct=rct_probe, topic_en=topic_en,
                 )
+                if _user_llm_on and _clinical:
+                    report["clinical_engine"] = "user-llm"
+                    report["clinical_model"] = llm_config.get("model")
             # 2026-11-18：Part Two 重构路径**全部上移云端大模型**（方向校验在云上完成）。
             # 云端不可用/未启用 → 不注入 → 渲染层整块不渲染 Part Two（不降级本地模板）。
             # 2026-11-20 修复：outcome 此前恒为 None → prompt 永远写「原题主要结局（未指定）」，
@@ -769,6 +1278,17 @@ def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_a
                     report["candidate_landscape_error"] = str(_ce)[:200]
             report["topic_analysis"] = _assess
         except Exception as _ae:  # noqa: BLE001
+            # 2026-12-10：agent 模式的「缺件待办」不是错误，必须穿透到入口，
+            # 否则会被这里当成评分失败、包装成 topic_analysis.error，Agent 永远
+            # 看不到待办清单（实测表现：exit 1 + 「评分失败：need_llm: clinical」）。
+            # 注意这段在 **http 模式**同样会执行（任何评分异常都走这里），所以
+            # import 必须容错：模块缺失时不能让 ImportError 盖掉真正的评分错误。
+            try:
+                from llm_prefill import LLMNeedRequired as _NeedPass
+            except ImportError:
+                _NeedPass = None
+            if _NeedPass is not None and isinstance(_ae, _NeedPass):
+                raise
             report["topic_analysis"] = {"error": f"评分服务不可用: {_ae}"}
 
     # 供工作台 A1 面板「PICOS 报告」文本框预填（editable_payload.report 的源）
@@ -777,12 +1297,14 @@ def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_a
     # 预填**只保留 PICOS 五维表格**（缺失=（待填），解析时自动跳过），保证
     # 「原始主题（输入）」干净。缺失维度/拥挤度/注册库探针/后续步骤等系统信号
     # 改由 A1 只读面板（系统检查 / 可行性信号）展示，不再混进可编辑文本。
-    _rep = ["| 维度 | 内容 |", "| --- | --- |"]
+    _rep_en = str(lang or "zh").lower().startswith("en")
+    _rep = [("| Dimension | Content |" if _rep_en else "| 维度 | 内容 |"), "| --- | --- |"]
     # 五维全空 → P 行放原始主题（用户仍能看到自己的选题，其余行待填）；否则按推断值。
-    _p_val = picos.get("P") or (topic if not any(picos.values()) else "（待填）")
+    _to_fill = "(to be filled)" if _rep_en else "（待填）"
+    _p_val = picos.get("P") or (topic if not any(picos.values()) else _to_fill)
     _rep.append(f"| P | {_p_val} |")
     for _k in ("I", "C", "O", "S"):
-        _rep.append(f"| {_k} | {picos.get(_k) or '（待填）'} |")
+        _rep.append(f"| {_k} | {picos.get(_k) or _to_fill} |")
     report["report"] = "\n".join(_rep)
     # 2026-11-20：picos_en 已在函数前段提前生成（供 PROSPERO 用英文检索），
     # 此处不再重复翻译（避免二次 LLM 调用 / 缓存覆盖）。
@@ -809,8 +1331,11 @@ def a1_topic_selection(topic, registry_probe=None, dedup_probe=None, run_local_a
         report["dedup_layers"] = dict(_layers) if isinstance(_layers, dict) else {}
     nha = {
         "type": "confirm",
-        "prompt": f"选题闸门（本地启发式）{'+ ct-registry 查重' if registry_probe else ''}：{topic}。"
-                  f"{scope_warning or '维度基本完整，请确认方向。'}",
+        "prompt": (f"A1 gate (local heuristic){' + ct-registry dedup' if registry_probe else ''}: {topic}. "
+                   f"{scope_warning or 'Dimensions largely complete; please confirm direction.'}"
+                   if _en_ui else
+                   f"选题闸门（本地启发式）{'+ ct-registry 查重' if registry_probe else ''}：{topic}。"
+                   f"{scope_warning or '维度基本完整，请确认方向。'}"),
         "required": True,
         "gate": "none",
     }
@@ -903,8 +1428,39 @@ def a1_registry_check(topic, max_results=10, workdir=None):
 # ---------------------------------------------------------------------------
 # A2 检索委派 ct-literature（真实本地执行，不经 coze）
 # ---------------------------------------------------------------------------
+_VALID_STUDY_DESIGNS = frozenset((
+    "all", "systematic-review", "scoping-review", "meta-analysis",
+    "rct", "case-report", "cohort", "case-control",
+))
+
+
+def normalize_study_design(value):
+    """研究设计值归一为逗号串（ct-literature --review-type 的取值）。
+
+    2026-12-10 用户裁定研究设计可复选：前端传 "rct,cohort" 或列表，
+    这里校验后透传给 ct-literature 拼 OR。非法值回落 "all"，保持旧行为；
+    单值原样返回，零回归。
+    """
+    if not value:
+        return "all"
+    if isinstance(value, (list, tuple)):
+        items = [str(x).strip().lower() for x in value if str(x).strip()]
+    else:
+        s = str(value).strip().lower()
+        if "," not in s:
+            return s if s in _VALID_STUDY_DESIGNS else "all"
+        items = [x.strip() for x in s.split(",") if x.strip()]
+    if "all" in items:
+        return "all"
+    items = [x for x in dict.fromkeys(items) if x in _VALID_STUDY_DESIGNS]
+    return ",".join(items) if items else "all"
+
+
 def a2_build_tool_card(topic, max_results=50, year_from=None, out_dir=".",
-                       include_reviews=False, sources=None):
+                       include_reviews=False, sources=None,
+                       verify_mode="top", verify_top_n=15,
+                       include_preprint_fallback=False,
+                       year_to=None, study_design="all"):
     """Build the ct-literature tool card for A2 retrieval.
 
     include_reviews (default False): when False, review-type publications are
@@ -912,18 +1468,42 @@ def a2_build_tool_card(topic, max_results=50, year_from=None, out_dir=".",
     retrieval quota is spent on original studies rather than reviews that would
     be excluded by A3 review-guard anyway. Set True for umbrella-review or
     scoping-review scenarios where reviews are the target evidence.
-    sources (default None): 检索数据源子集，如 ["OpenAlex","EuropePMC"]（规范名见
-    AVAILABLE_SOURCES）。None = ct-literature 默认全量；非空则序列化为逗号串写入
-    params.sources，经 tool_mapping 的 "sources": "--sources" 透传给 ct-literature。"""
+    sources: 检索数据源子集（规范名见 AVAILABLE_SOURCES）。2026-12-09 用户裁定
+    Meta 分析核心源固定为 OpenAlex + EuropePMC；**2026-12-14 改为 OpenAlex + PubMed**
+    （用户裁定 EPMC 端点过载治理：实测同一主题 EPMC 单请求 10–41s、间歇 503，
+    而 PubMed 同口径 0.3–1.5s；EPMC 降为补位源，由 ct-literature 的
+    --europepmc-backup 在 PubMed 0 命中时补位）。未显式指定时即用这两源，不再
+    跟随 ct-literature 默认全量（含预印本/SemanticScholar 等延伸源）。前端勾选的
+    源经 cfg["sources"] 显式传入时以传入值为准（如加 Cochrane 或 EuropePMC）。
+    """
+    # 引文验证档位（2026-12-09 用户裁定）：默认 top15 而非 ct-literature 的 all。
+    # 实测 200 篇全量验证 ~57s（占管线 88%），top15 只验前 15 篇 ~5s，其余标
+    # unverified_sampled；反幻觉红线（ct-base §17.1）仍满足——none 不可选。
+    # 预印本回退：默认关（提速）。ct-literature 侧 2026-12-17 起也改为默认关（opt-in）：
+    # --preprint-fallback 才开启。coze_client 对 include_preprint_fallback 现按正向语义处理
+    # （True→追加 --preprint-fallback，False→不加即默认关，见 coze_client.execute_tool_cards）。
+    # 其余 include-* 布尔仍走旧约定（默认 True、False 加 --no-）。已从 fixed_flags
+    # 移除硬关闭开关，改为前端勾选控制。
     params = {"topic": topic, "max": max_results, "out_dir": out_dir,
-              "include_reviews": include_reviews}
+              "include_reviews": include_reviews,
+              "verify": verify_mode, "verify_top_n": verify_top_n,
+              "include_preprint_fallback": bool(include_preprint_fallback)}
     if year_from is not None:
         params["year_from"] = year_from
-    if sources:
-        # execute_tool_cards 对 arg_map 值做 str(val)；列表会被序列化成 "['A', 'B']"，
-        # ct-literature 的 --sources 无法解析。故此处归一为逗号分隔串。
-        params["sources"] = (sources if isinstance(sources, str)
-                             else ",".join(str(s) for s in sources))
+    # 2026-12-10：截止年 + 研究设计限定 → ct-literature --year-to / --review-type。
+    # arg_map（tool_mapping_meta.json）必须同步登记这两个键，否则会被 coze_client 丢弃。
+    if year_to is not None:
+        params["year_to"] = year_to
+    # 2026-12-10：研究设计可复选，归一后透传（ct-literature 侧按方言拼 OR）。
+    params["review_type"] = normalize_study_design(study_design)
+    # execute_tool_cards 对 arg_map 值做 str(val)；列表会被序列化成 "['A', 'B']"，
+    # ct-literature 的 --sources 无法解析。故此处归一为逗号分隔串。
+    # 2026-12-14：A2 UI 已把 bioRxiv/medRxiv 合并为单一 "Preprints" 复选框，
+    # ct-literature --sources 只认 biorxiv/medrxiv → 此处展开（云端路径同口径）。
+    _src = sources if sources else ("OpenAlex", "PubMed")
+    _src = _expand_preprints(_src)
+    params["sources"] = (_src if isinstance(_src, str)
+                         else ",".join(str(s) for s in _src))
     return {
         "card_ref": "A2-ct-literature",
         "need_tool": "ct-literature",
@@ -994,68 +1574,214 @@ def _normalize_works(works):
             "cited_by_count": w.get("cited_by_count"),
             "keywords": w.get("keywords") if isinstance(w.get("keywords"), list) else None,
             "relevance_score": w.get("relevance_score"),
+            # 2026-12-13：相关性打分依据（title=..,abs=..）此前在归一化时被丢弃，
+            # 导致导出的「相关性依据」列整列空。ct-literature 原始 work 里已有此值，
+            # 此处捞回，缺值一律 None（不臆造）。与 relevance_score 同源同批。
+            "relevance_basis": w.get("relevance_basis"),
             "language": w.get("language"),
             "is_safety": bool(w.get("is_safety")),
         })
+    _enrich_openalex_journals(studies)  # 2026-12-11：补云端 OpenAlex 空刊名
     return studies
+
+
+# 2026-12-11：云端 ct-search 的 OpenAlex work 只回传空 journal_iso（实测 ''），
+# 真实刊名在 OpenAlex 原始 work 的 primary_location.source.display_name。
+# A3 裁决表「刊名」因此整列空。此处按 DOI 批量补齐：只补 source=openalex 且
+# journal 为空的条目，失败静默不臆造，进程内缓存避免重复出站。
+_OA_JOURNAL_CACHE = {}
+
+
+def _enrich_openalex_journals(studies, batch=25, timeout=20):
+    """按 DOI 从 OpenAlex 公开 API 批量补回真实刊名（只填空，不改已有值）。"""
+    try:
+        targets = []
+        for s in studies or []:
+            if not isinstance(s, dict):
+                continue
+            if str(s.get("source") or "").lower() not in ("openalex", "open alex"):
+                continue
+            if str(s.get("journal") or "").strip():
+                continue
+            doi = str(s.get("doi") or "").strip().lower()
+            doi = re.sub(r"^https?://(dx\.)?doi\.org/", "", doi)
+            if doi and doi not in _OA_JOURNAL_CACHE:
+                targets.append(doi)
+        if not targets:
+            return studies
+        import urllib.parse
+        import urllib.request
+        for i in range(0, len(targets), batch):
+            chunk = targets[i:i + batch]
+            filt = "doi:" + "|".join("https://doi.org/" + d for d in chunk)
+            url = "https://api.openalex.org/works?" + urllib.parse.urlencode({
+                "filter": filt, "per-page": batch,
+                "select": "doi,primary_location",
+            })
+            try:
+                req = urllib.request.Request(
+                    url, headers={"User-Agent": "meta-analysis-skill/2.1.1"})
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                for w in (data.get("results") or []):
+                    wd = re.sub(r"^https?://(dx\.)?doi\.org/", "",
+                                str(w.get("doi") or "").strip().lower())
+                    src = (w.get("primary_location") or {}).get("source") or {}
+                    name = str(src.get("display_name") or "").strip()
+                    if wd and name:
+                        _OA_JOURNAL_CACHE[wd] = name
+            except Exception:
+                continue
+        for s in studies or []:
+            if not isinstance(s, dict) or str(s.get("journal") or "").strip():
+                continue
+            if str(s.get("source") or "").lower() not in ("openalex", "open alex"):
+                continue
+            doi = re.sub(r"^https?://(dx\.)?doi\.org/", "",
+                         str(s.get("doi") or "").strip().lower())
+            if doi and _OA_JOURNAL_CACHE.get(doi):
+                s["journal"] = _OA_JOURNAL_CACHE[doi]
+        return studies
+    except Exception:
+        return studies
 
 
 # 云端 ct-search（search_literature）支持的 source 列表（与 ct_literature 共用 Coze 端点）
 _CLOUD_SOURCE_ALIASES = {
     "openalex": "openalex", "OpenAlex": "openalex",
     "europepmc": "europepmc", "EuropePMC": "europepmc", "europe pmc": "europepmc",
-    "pubmed": "europepmc", "PubMed": "europepmc",  # europepmc 覆盖 PubMed 内容
-    "biorxiv": "biorxiv", "medrxiv": "medrxiv",
+    # 2026-12-14：PubMed 不再归并到 europepmc。云端 ct-search 已有独立 pubmed 节点
+    # （见 ctsearch_client 的 source 白名单），归并会让 A2 的核心源在云端回退路径上
+    # 又绕回 EPMC 节点——而 EPMC 正是本次要降级的那个端点。
+    "pubmed": "pubmed", "PubMed": "pubmed",
+    # 2026-12-14：A2 web 页把 bioRxiv / medRxiv 两个复选框合并为一路
+    # "Preprints"（与 ct-literature 的 fetch_both 合并同口径）。云端 ct-search
+    # 白名单无合并源名，故在此把一个 UI 源展开为两个云端源。
+    # 旧别名 bioRxiv / medRxiv 保留：兼容历史 cfg / A2 指纹缓存 / 手工 sources 参数。
+    "preprints": "_PREPRINTS", "Preprints": "_PREPRINTS",
+    "biorxiv": "biorxiv", "bioRxiv": "biorxiv",
+    "medrxiv": "medrxiv", "medRxiv": "medrxiv",
     "semantic_scholar": "semantic_scholar", "arxiv": "arxiv",
 }
 
+_PREPRINT_CLOUD_SOURCES = ["biorxiv", "medrxiv"]
+
+
+def _expand_preprints(sources):
+    """把 UI 合并源 "Preprints" 展开为 ct-literature --sources 认的两个源名。
+
+    本地 CLI 与云端 ct-search 两条路径共用：云端白名单无合并源名，本地
+    --sources 也只认 biorxiv / medrxiv。UI 层已合并为单一复选框，展开在此收口。
+    旧别名 bioRxiv / medRxiv 原样保留（兼容历史 cfg / A2 指纹缓存）。
+    """
+    out = []
+    for s in (sources if isinstance(sources, (list, tuple)) else [sources]):
+        if s is None:
+            continue
+        s = str(s)
+        if _src_key(s) == "preprints":
+            for _p in ("biorxiv", "medrxiv"):
+                if _p not in out:
+                    out.append(_p)
+        elif s not in out:
+            out.append(s)
+    return out
+
 
 def _map_sources_to_cloud(sources):
-    """把 A2 的 sources 子集（如 ["OpenAlex","EuropePMC"]）映射为云端支持的 source 列表。
-    None/空 → 默认 [europepmc, openalex]（合并两源更全）；PubMed 归并到 europepmc。
+    """把 A2 的 sources 子集（如 ["OpenAlex","PubMed"]）映射为云端支持的 source 列表。
+    None/空 → 默认 [pubmed, openalex]（2026-12-14 起 PubMed 为主力，EPMC 降为补位）。
     """
     if not sources:
-        return ["europepmc", "openalex"]
+        return ["pubmed", "openalex"]
     out = []
     for s in (sources if isinstance(sources, list) else [sources]):
         key = _CLOUD_SOURCE_ALIASES.get(s if isinstance(s, str) else str(s))
-        if key and key not in out:
+        if key == "_PREPRINTS":
+            # 一个 UI 源 → 两个云端源（去重按 key）
+            for _p in _PREPRINT_CLOUD_SOURCES:
+                if _p not in out:
+                    out.append(_p)
+        elif key and key not in out:
             out.append(key)
-    return out or ["europepmc"]
+    return out or ["pubmed"]
 
 
-def _cloud_literature_search(topic, max_results=50, year_from=None, sources=None):
+def _cloud_literature_search(topic, max_results=50, year_from=None, sources=None,
+                             on_line=None):
     """云端 ct-search 回退检索（与 a2_build_tool_card 本地 subprocess 路径互斥）。
 
     当本地 ct-literature 技能不可用（沙箱/未安装场景）时启用：
     直接调用 ctsearch_client.search_literature()——纯 urllib，走公开 token，
     无需在沙箱里安装 ct-literature 技能。返回归一化 studies[]。
+
+    2026-12-12：新增 on_line 进度回调。云端多源检索单源可达 45s，旧实现
+    除开头「本地脚本未部署」一行外全程静默，前端后台输出直到检索完成才有
+    更新。现在逐源上报「启动 / 单源完成（条数+耗时）/ 汇总完成」。
     """
+    def _say(msg, level=""):
+        if not on_line:
+            return
+        # [WARN]/[ERR] 必须留在开头供 SSE 分级；[A2] 供前端顶部进度条识别阶段。
+        if level:
+            on_line("[%s] [A2] %s" % (level, msg))
+        else:
+            on_line("[A2] %s" % msg)
+
+    # 2026-12-12 S5：云端检索子步骤耗时埋点（复用 fullflow 的 timing logger）。
+    _tlog = logging.getLogger("meta.fullflow.timing")
+    _t0 = time.time()
     try:
         from ctsearch_client import search_literature
     except Exception:
+        _say("云端检索模块不可用，已跳过", "WARN")
         return []
     srcs = _map_sources_to_cloud(sources)
     if not srcs:
+        _say("未配置可检索的数据源，已跳过", "WARN")
         return []
+    _say("云端检索启动：%d 个数据源（%s），单源超时 45s"
+         % (len(srcs), "、".join(srcs)))
     collected = []
     seen_keys = set()
 
     def _one(src):
+        _s0 = time.time()
         try:
-            return search_literature(
+            res = search_literature(
                 keyword=topic, source=src, max_results=max_results,
-                year_from=year_from, timeout=300)
-        except Exception:
+                year_from=year_from, timeout=45)
+            _ok = bool(res and not res.get("error"))
+            _n = len((res or {}).get("works") or []) if _ok else 0
+            _cached = bool(res and (res.get("from_cache") or res.get("from_long_cache")))
+            _tlog.info("session=cloud_sub stage=A2.literature_search event=cloud_search"
+                       " source=%s elapsed_ms=%d status=%s works=%d",
+                       src, (time.time() - _s0) * 1000,
+                       "ok" if _ok else "error", _n)
+            _say("数据源 %s 完成：%d 篇（%.1fs%s）"
+                 % (src, _n, time.time() - _s0,
+                    "，缓存命中" if _cached else ""),
+                 "" if _ok else "WARN")
+            return res
+        except Exception as e:
+            _tlog.info("session=cloud_sub stage=A2.literature_search event=cloud_search"
+                       " source=%s elapsed_ms=%d status=error err_type=%s",
+                       src, (time.time() - _s0) * 1000, type(e).__name__)
+            _say("数据源 %s 检索失败（%s），已跳过该源" % (src, type(e).__name__), "WARN")
             return None
 
     if len(srcs) == 1:
         _results = [_one(srcs[0])]
     else:
-        # 多源并发：总耗时 ≈ 最慢单源（原本为各源之和），逐源容错不互相阻塞
-        from concurrent.futures import ThreadPoolExecutor
+        # 多源并发：总耗时 ≈ 最慢单源。as_completed 逐源上报，不被慢源阻塞；
+        # 结果按 srcs 原序回填，保证下游去重顺序稳定。
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        _slots = [None] * len(srcs)
         with ThreadPoolExecutor(max_workers=min(8, len(srcs))) as _ex:
-            _results = list(_ex.map(_one, srcs))
+            _futures = {_ex.submit(_one, src): i for i, src in enumerate(srcs)}
+            for _f in as_completed(_futures):
+                _slots[_futures[_f]] = _f.result()
+        _results = _slots
     for res in _results:
         if not isinstance(res, dict):
             continue
@@ -1066,6 +1792,13 @@ def _cloud_literature_search(topic, max_results=50, year_from=None, sources=None
             if k and k not in seen_keys:
                 seen_keys.add(k)
                 collected.append(s)
+    _tlog.info("session=cloud_sub stage=A2.literature_search event=cloud_search_all"
+               " sources=%d works=%d elapsed_ms=%d status=ok",
+               len(srcs), len(collected), (time.time() - _t0) * 1000)
+    _say("云端检索完成：%d 源去重后 %d 篇%s"
+         % (len(srcs), len(collected),
+            "" if collected else "（未命中可用文献，请检查主题或数据源）"),
+         "" if collected else "WARN")
     return collected
 
 
@@ -1094,7 +1827,8 @@ def _read_literature_dir(out_dir):
 
 
 def a2_search_fingerprint(translated_query, max_results, year_from,
-                          include_reviews, sources):
+                          include_reviews, sources, include_preprint_fallback=False,
+                          year_to=None, study_design="all"):
     """A2 检索指纹（2026-09-20）：本次检索输入的确定性摘要，用于回退时判断能否复用上次结果。
 
     覆盖**全部会改变检索结果的输入**：优化翻译后的检索式、结果上限、年限、是否纳入综述、
@@ -1109,14 +1843,39 @@ def a2_search_fingerprint(translated_query, max_results, year_from,
         "q": str(translated_query or "").strip(),
         "max_results": max_results,
         "year_from": year_from,
+        # 2026-12-10：截止年与研究设计会改变结果集，必须入指纹，否则勾选后仍复用旧结果。
+        "year_to": year_to,
+        "study_design": study_design,
         "include_reviews": bool(include_reviews),
         "sources": sorted(str(s) for s in (sources or [])),
+        # 2026-12-09：预印本回退开关会改变检索结果集（非 OA 篇目的预印本替代），
+        # 必须入指纹，否则勾选后指纹不变 → 复用上次无预印本的结果，勾选无效。
+        "include_preprint_fallback": bool(include_preprint_fallback),
     }, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
+def _ct_literature_script_ready():
+    """本地 ct-literature CLI 脚本是否已部署（2026-12-12 S2 快速探测）。
+
+    与 coze_client.execute_tool_cards 用的 tool_mapping 同一路径
+    （`{skill_dir}/scripts/ct_literature.py`，skill_dir 经 resolve_skill_dir 解析）。
+    脚本不存在时 A2 不必发起注定失败的本地子进程，直接云端回退即可——
+    省掉每次 ~110s 的本地超时白试。仅当**确实不存在**时跳过；脚本存在
+    仍优先本地（§20.19.7 红线 2：不取消本地引擎能力）。
+    """
+    try:
+        skill_dir = cc.resolve_skill_dir("~/.workbuddy/skills/ct-literature")
+        script = os.path.join(skill_dir, "scripts", "ct_literature.py")
+        return os.path.isfile(script) and os.path.getsize(script) > 0
+    except Exception:  # noqa: BLE001 — 探测失败按「存在」处理，保持旧行为不误伤
+        return True
+
+
 def a2_literature_search(topic, max_results=50, year_from=None, out_dir=".",
-                         on_line=None, include_reviews=False, sources=None):
+                         on_line=None, include_reviews=False, sources=None,
+                         include_preprint_fallback=False,
+                         year_to=None, study_design="all"):
     """构建 ct-literature tool_card → execute_tool_cards 本地执行 → 解析文献列表。
 
     include_reviews：是否允许综述类文献进入检索结果。默认 False（源头排除），
@@ -1124,10 +1883,34 @@ def a2_literature_search(topic, max_results=50, year_from=None, out_dir=".",
     sources：要检索的数据库子集（如 ["OpenAlex","EuropePMC","PubMed"]）。None = 用
     ct-literature 默认全量；非空则作为 scope 写入 tool_card params，供 ct-literature
     按选定库检索（其支持时生效；不支持时该字段作为声明性 scope 保留，便于审计）。
+
+    2026-12-12：本地/云端两条检索路径都通过 on_line 上报阶段进度，避免长检索期
+    后台输出空白（云端回退此前只有一行「脚本未部署」后即静默）。
     """
+    def _emit(msg):
+        if on_line:
+            on_line(msg)
+
+    _src_names = [str(s) for s in (sources or DEFAULT_SOURCES)]
+    _emit("[A2] 开始检索文献：上限 %d 篇，数据源 %s"
+          % (max_results, "、".join(_src_names)))
     card = a2_build_tool_card(topic, max_results, year_from, out_dir=out_dir,
-                              include_reviews=include_reviews, sources=sources)
-    outs = cc.execute_tool_cards([card], out_dir=out_dir, on_line=on_line)
+                              include_reviews=include_reviews, sources=sources,
+                              include_preprint_fallback=include_preprint_fallback,
+                              year_to=year_to, study_design=study_design)
+    # 2026-12-12 S2：脚本确实未部署 → 不发注定失败的本地子进程，直接云端回退。
+    # 构造与 execute_tool_cards 同形态的 out（status=error + 明确 marker），
+    # 供下游 _a2_coverage_nha 的 cli_note 区分「未部署」与「检索异常」。
+    _local_skipped = not _ct_literature_script_ready()
+    if _local_skipped:
+        _emit("[A2] 本地 ct-literature 脚本未部署 → 跳过本地尝试，直接走云端检索")
+        outs = [{"card_ref": card.get("card_ref"), "need_tool": "ct-literature",
+                 "status": "error",
+                 "result": {"local_script_missing": True,
+                            "error": "本地脚本未部署（ct_literature.py 不存在），已跳过本地执行"}}]
+    else:
+        _emit("[A2] 本地检索脚本已就绪 → 启动本地多库检索")
+        outs = cc.execute_tool_cards([card], out_dir=out_dir, on_line=on_line)
     studies = []
     if outs:
         o = outs[0]
@@ -1135,25 +1918,36 @@ def a2_literature_search(topic, max_results=50, year_from=None, out_dir=".",
             studies = _extract_studies(o.get("result") or {})
         if not studies:  # 真实 ct-literature：读 --out-dir 文件
             studies = _read_literature_dir(out_dir)
+        if o.get("status") == "ok":
+            _emit("[A2] 本地检索返回 %d 篇（归一化前）" % len(studies))
     # 云端 ct-search 回退：本地 ct-literature 技能不可用（沙箱/未安装）时，
     # 直接走 ctsearch_client.search_literature() 云端检索，无需嵌入兄弟技能。
     if not studies:
-        studies = _cloud_literature_search(topic, max_results, year_from, sources)
+        if not _local_skipped:
+            _emit("[A2] 本地未取得可用结果 → 启用云端检索回退")
+        studies = _cloud_literature_search(topic, max_results, year_from, sources,
+                                           on_line=on_line)
+    _emit("[A2] 文献检索结束：%d 篇进入规则初筛" % len(studies))
     return studies, outs, card
 
 
 # ---------------------------------------------------------------------------
 # A3 筛选（本地启发式：去重 + 简单纳入标记；coze 部署后由其接管 AI 筛选）
 # ---------------------------------------------------------------------------
-def _heuristic_include(study, inclusion_hints=None):
+def _heuristic_include(study, inclusion_hints=None, exclusion_terms=None):
     """极简纳入启发式（离线兜底）：排除关键词命中则剔除；若提供纳入关键词，
     则要求标题或摘要片段命中至少一项才纳入，否则标为待人工核验。
-    摘要 abstract_snippet 现已透传进 study，故此判断已具备摘要级依据。"""
+    摘要 abstract_snippet 现已透传进 study，故此判断已具备摘要级依据。
+    2026-12-10：exclusion_terms 为用户在文献准备页填的额外排除词（初筛阶段生效，
+    不进数据库检索式）；支持中英文逗号/分号分隔。"""
     text = " ".join(str(v) for v in (study or {}).values() if isinstance(v, (str, int)))
     text = text.lower()
     exclude = ["retracted", "撤稿", "abstract only", "protocol", "letter"]
     if any(k in text for k in exclude):
         return False, "命中排除关键词（离线启发式）"
+    _extra = [str(x).strip().lower() for x in (exclusion_terms or []) if str(x).strip()]
+    if _extra and any(k in text for k in _extra):
+        return False, "命中用户额外排除词"
     hints = [str(h).lower() for h in (inclusion_hints or []) if h]
     if hints:
         if any(h in text for h in hints):
@@ -1295,16 +2089,20 @@ def _bundled_skill_dir(skill_name):
 def _ct_scripts_dir():
     """ct-literature/scripts 绝对路径（跨技能懒加载；兼容 SkillHub 安装命名）。
 
-    技能树优先（开发机）；沙箱内技能树不存在 → 回落载荷 bundled 子集（2026-09-17）。
-    同一解析同时服务 doc_type_filter（文献类型预填）与 export_xlsx（合并表导出），
-    它们的 import 在沙箱里同样曾因本机路径失配而静默走弱回退。
+    2026-12-11：载荷 bundled 子集优先（仅当其中真有 export_xlsx.py）。独立站
+    服务器没有 ct-literature 技能树；即使账号下误装了残缺副本，也优先用随载荷
+    自带的完整模板，避免 A3「下载裁决表」再因 No module named export_xlsx 报 400。
+    开发机没有 bundled 目录 → 行为不变，仍走技能树权威版。
     """
+    b = _bundled_skill_dir("ct-literature")
+    bs = os.path.join(b, "scripts") if b else None
+    if bs and os.path.isfile(os.path.join(bs, "export_xlsx.py")):
+        return bs
     d = cc.resolve_skill_dir("~/.workbuddy/skills/ct-literature")
     if os.path.isdir(os.path.join(d, "scripts")):
         return os.path.join(d, "scripts")
-    b = _bundled_skill_dir("ct-literature")
-    if b:
-        return os.path.join(b, "scripts")
+    if bs:
+        return bs
     return os.path.join(d, "scripts")
 
 
@@ -1378,7 +2176,13 @@ DECISION_UNCERTAIN = "uncertain"
 
 def decision_of(entry):
     """从一条 screened 记录推导三态决策（人工显式 decision 优先，否则按
-    include + reason 推导）。返回 include/exclude/uncertain 之一。"""
+    include + reason 推导）。返回 include/exclude/uncertain 之一。
+
+    2026-11-27 纪律（Rayyan 模式）：`relevance_score` / `ai_relevance` /
+    `ai_relevance_suggestion` 是**建议字段，绝不参与本函数判定**——
+    AI 相关性只排序、只提示，纳入/排除由人裁决。本函数签名与三态输出不变，
+    PRISMA 计数、include 布尔、Excel 导出等所有下游行为零变化。
+    """
     if not isinstance(entry, dict):
         return DECISION_UNCERTAIN
     d = entry.get("decision")
@@ -1390,11 +2194,91 @@ def decision_of(entry):
     return DECISION_INCLUDE if entry.get("include") else DECISION_EXCLUDE
 
 
+def screening_conflict(entry):
+    """Covidence 模式：双人独立裁决是否分歧（2026-11-27）。
+
+    独立函数，**不改写 decision_of 三态**——冲突标记是并行的审阅状态，
+    不影响 PRISMA 计数与下游 include 布尔。
+
+    契约：
+      - 第二人字段 `decision_reviewer2` 未填（None/""）→ 未启用双审，返回 False；
+      - 两人裁决不同 → True（冲突，须人工消解）；
+      - 消解后写 `conflict_resolved_by` / `conflict_resolution_reason` → 返回 False
+        （历史分歧留痕仍在字段里，不删除）。
+      - 不等同于单人 `uncertain`（犹豫态）：uncertain 是"一人拿不准"，conflict 是
+        "两人判定相反"，两者语义不可混用。
+    """
+    if not isinstance(entry, dict):
+        return False
+    d2 = entry.get("decision_reviewer2")
+    if d2 is None or (isinstance(d2, str) and not d2.strip()):
+        return False
+    if entry.get("conflict_resolved_by"):
+        return False
+    d1 = decision_of(entry)
+    return d2 != d1
+
+
+def _backend_score_relevance(studies, topic, log_fn=None):
+    """2026-12-13：相关性分数**统一调用后端公用算子** lit_score_relevance。
+
+    算法真源在 ct-py-backend/src/handlers/relevance_ops.py（ct-literature 亦调同一
+    action），本地不重造轮子。后端不可用 → 原样返回 studies + 显式告警，不伪造分数。
+    """
+    if not studies:
+        return studies
+    try:
+        import v2_client as _v2
+        payload = {"works": list(studies), "topic": topic or ""}
+        final = _v2.run_analyze("lit_score_relevance", payload, timeout_sec=180)
+        # 2026-12-14 修复：run_analyze() 返回的是后端解包后的 data 本体
+        # （{"works":[...], "count":N}），不含 "data" 键。此前多套一层
+        # .get("data") 使 scored 恒为 None → 裁决表「相关性」列恒空。
+        # 兼容两种形状：直接 works（现行契约）+ 嵌套 data.works（旧/网关形状）。
+        scored = None
+        if isinstance(final, dict):
+            scored = final.get("works")
+            if not isinstance(scored, list):
+                _nested = final.get("data")
+                scored = (_nested or {}).get("works") if isinstance(_nested, dict) else None
+        if isinstance(scored, list) and len(scored) == len(studies):
+            if log_fn:
+                log_fn("[A2] 相关性打分完成（后端 lit_score_relevance，%d 篇）" % len(scored))
+            return scored
+    except Exception as exc:  # noqa: BLE001
+        if log_fn:
+            log_fn("[A2][WARN] 相关性打分服务不可用，本次未打分（%s: %s）"
+                   % (type(exc).__name__, str(exc)[:100]))
+        return studies
+    if log_fn:
+        log_fn("[A2][WARN] 相关性打分服务未返回有效结果，本次未打分")
+    return studies
+
+
+def ai_relevance_suggestion(entry):
+    """Rayyan 模式：AI/启发式相关性建议值（只读呈现，不参与裁决）。
+
+    优先取显式 `ai_relevance_suggestion`，否则回落 ct-literature 已产出的
+    `relevance_score`（标题 0.6 + 摘要 0.4 的确定性打分）。
+    返回值仅用于前台排序/提示；调用方禁止把它写进 decision/include。
+    """
+    if not isinstance(entry, dict):
+        return None
+    v = entry.get("ai_relevance_suggestion")
+    if v is None:
+        v = entry.get("relevance_score")
+    try:
+        f = float(v)
+        return round(f, 4) if 0 <= f <= 1 else None
+    except (TypeError, ValueError):
+        return None
+
+
 # A3 逐条决策要展示的元数据字段（全部来自 ct-literature work，缺值为 None）。
 # 集中定义，供 a3_screening / _a3_nha_from_screened 复用，避免两处漂移。
 _A3_META_KEYS = ("journal", "authors", "publication_date", "volume", "issue",
                  "page", "study_type", "type", "cited_by_count", "keywords",
-                 "relevance_score", "language", "is_safety", "pmid",
+                 "relevance_score", "relevance_basis", "language", "is_safety", "pmid",
                  "abstract_snippet", "year", "doi", "source", "url",
                  "is_retracted")
 
@@ -1416,7 +2300,11 @@ def _a3_meta(s):
     for k in _A3_META_KEYS:
         for name in _A3_META_ALIASES.get(k, (k,)):
             v = s.get(name)
-            if v is not None:
+            # 2026-12-10（刊名列为空排查）：原判据是 `v is not None` —— 一旦上游把
+            # `journal` 写成**空字符串**（旧版本归一化会这么留），这里取到 "" 就 break，
+            # 别名 publication / venue / journal_name 里明明有值也不再尝试 → 表格整列空。
+            # 现把「空字符串 / 纯空白」视同缺失，继续往下一个别名找。
+            if v is not None and str(v).strip():
                 out[k] = v
                 break
     return out
@@ -1446,10 +2334,45 @@ def _a3_decision_row(s):
         "doc_type_source": s.get("doc_type_source") or "rule",
     }
     row.update(_a3_meta(s))
+    # 2026-11-27（Rayyan + Covidence 模式）：建议值与冲突标记均为**附加字段**，
+    # 只在有值时才写入，既有行形状不变（decision/include/reason 全部保持原语义）。
+    _sug = ai_relevance_suggestion(s)
+    if _sug is not None:
+        row["ai_relevance"] = _sug
+    # 2026-12-13：打分依据一并透传到前台（导出「相关性依据」列同源），缺值不写
+    _basis = s.get("relevance_basis")
+    if _basis is not None:
+        row["relevance_basis"] = _basis
+    _d2 = s.get("decision_reviewer2")
+    if _d2 is not None and str(_d2).strip():
+        row["decision_reviewer2"] = _d2
+        row["reason_reviewer2"] = s.get("reason_reviewer2")
+        row["screening_conflict"] = screening_conflict(s)
+        if s.get("conflict_resolved_by"):
+            row["conflict_resolved_by"] = s["conflict_resolved_by"]
+            row["conflict_resolution_reason"] = s.get("conflict_resolution_reason")
     return row
 
 
-def a3_screening(studies, inclusion_hints=None):
+def _split_exclusion_terms(text):
+    """用户排除词输入归一：中英文逗号/分号/换行分隔 → 去空去重小写列表。"""
+    if not text:
+        return []
+    if isinstance(text, (list, tuple, set)):
+        raw = [str(x) for x in text]
+    else:
+        raw = re.split(r"[,，;；\n]+", str(text))
+    out, seen = [], set()
+    for x in raw:
+        v = x.strip().lower()
+        if v and v not in seen:
+            seen.add(v)
+            out.append(v)
+    return out
+
+
+def a3_screening(studies, inclusion_hints=None, exclusion_terms=None):
+    _extra_excl = _split_exclusion_terms(exclusion_terms)
     seen = set()
     screened = []
     for s in studies:
@@ -1459,7 +2382,7 @@ def a3_screening(studies, inclusion_hints=None):
         if not key or key in seen:
             continue
         seen.add(key)
-        inc, reason = _heuristic_include(s, inclusion_hints)
+        inc, reason = _heuristic_include(s, inclusion_hints, _extra_excl)
         is_rev, rev_reason = is_likely_review(s)
         if is_rev and inc:
             # review-guard：命中综述特征 → 默认排除（从源头不送 A4 抽取，综述本无原始 2×2）。
@@ -1571,6 +2494,20 @@ _DECISION_ALIAS = {
     "uncertain": "uncertain",
 }
 
+# 导出显示标签（2026-12-14）：下拉只给当前界面语言的三项，预填值同步转成同一
+# 语言的标签，避免英文 internal 值在中文三项下拉中触发校验红标。
+# 回读端 _norm_decision 中英别名都认，故不影响裁决准确性与上传解析。
+_DECISION_LABEL_ZH = {"include": "纳入", "exclude": "排除", "uncertain": "低置信"}
+_DECISION_LABEL_EN = {"include": "include", "exclude": "exclude", "uncertain": "uncertain"}
+
+
+def _decision_display(v, labels):
+    """导出单元格显示值：canonical → 当前语言标签；未识别值原样保留。"""
+    if v is None:
+        return ""
+    d = _norm_decision(v)
+    return labels.get(d, v) if d else v
+
 
 def _norm_decision(v):
     """把 Excel 单元格里的裁决值归一为 include/exclude/uncertain，无法识别返回 None。"""
@@ -1635,6 +2572,7 @@ def export_screening_xlsx(session_path, out_path, lang="zh"):
     不重造模板。返回 (out_path, n_works)。
     """
     from fullflow import FullflowSession
+    _labels = _DECISION_LABEL_ZH if not str(lang).startswith("en") else _DECISION_LABEL_EN
     sess = FullflowSession.load(session_path)
     st = _a2_stage_of(sess)
     sr = (st or {}).get("stage_result") or {}
@@ -1667,7 +2605,7 @@ def export_screening_xlsx(session_path, out_path, lang="zh"):
             ct_decisions.append({
                 "title": w.get("title"),
                 "doi": w.get("doi"),
-                "decision": d.get("decision") or decision_of(d),
+                "decision": _decision_display(d.get("decision") or decision_of(d), _labels),
                 "reason": d.get("reason") or "",
                 # 文献类型预填：以底层 work 全字段（含 pub_types）过规则；规则无从判
                 # （unknown）而 A3 已有值时沿用 A3 值，绝不留空让人重填。
@@ -1676,11 +2614,17 @@ def export_screening_xlsx(session_path, out_path, lang="zh"):
     # 兜底：底表为空或匹配不到时，直接以 decisions 为 works（至少能导出裁决）
     if not ct_decisions:
         ct_decisions = [{"title": d.get("title"), "doi": d.get("doi"),
-                         "decision": d.get("decision") or decision_of(d),
+                         "decision": _decision_display(d.get("decision") or decision_of(d), _labels),
                          "reason": d.get("reason") or "",
                          "doc_type": _doc_type_cell_for_export(None, d, lang)}
                         for d in decisions]
-        works = [{"title": d.get("title"), "doi": d.get("doi")} for d in decisions]
+        # 2026-12-13：兜底路径此前只重建 title/doi，把裁决行里已有的相关性分数与
+        # 依据丢了 → 导出的「相关性 / 相关性依据」两列恒空。按用户裁定「改调用而非
+        # 删列」，此处从 decisions 回填这两个字段（值本来就在，不能丢）。
+        works = [{"title": d.get("title"), "doi": d.get("doi"),
+                  "relevance_score": ai_relevance_suggestion(d),
+                  "relevance_basis": d.get("relevance_basis")}
+                 for d in decisions]
     # 懒加载 ct-literature 导出模块（不硬依赖，跨技能复用）
     # 兼容 SkillHub 安装命名（ct-literature__skillhub）：经 cc.resolve_skill_dir 解析。
     _ct = _ct_scripts_dir()
@@ -1695,9 +2639,10 @@ def export_screening_xlsx(session_path, out_path, lang="zh"):
             "max_results": cov.get("max_results"),
             "year_from": cov.get("year_from"),
             "stage": A2}
-    # 裁决列下拉选项：中文显示标签 + 英文 internal 值，与 _DECISION_ALIAS 口径
-    # 一致（parse_screening_xlsx 经 _norm_decision 归一）。双标签兼容预填英文值。
-    decision_options = ["纳入", "排除", "低置信", "include", "exclude", "uncertain"]
+    # 裁决列下拉：只给当前界面语言的三项（2026-12-14，用户裁定不再混列六项）。
+    # 预填值已由 _decision_display 转成同一语言标签；回读端 _norm_decision 中英
+    # 别名都认，切换语言/人工改填都不会影响裁决归一结果。
+    decision_options = list(_labels.values())
     # 附加列「文献类型确认」（D17-A）：规则预填 → 人工在此列确认/改判 → 回传成
     # 权威 doc_type，A4 只读。扩展位在 ct-literature export_xlsx 侧（通用、向后兼容）。
     doc_type_options = (list(DOC_TYPE_LABELS.values())
@@ -1710,10 +2655,13 @@ def export_screening_xlsx(session_path, out_path, lang="zh"):
         "options": doc_type_options,
         "error_message": "请从下拉选择文献类型：原创研究 / 综述·Meta / 指南·共识 / 研究方案 / 不确定",
     }]
+    _dec_err = ("请从下拉选择：纳入 / 排除 / 低置信" if _labels is _DECISION_LABEL_ZH
+                else "Select one: include / exclude / uncertain")
     ex.export_workbook({"count": len(works), "works": works, "meta": meta},
                        out_path, lang=lang, decisions=ct_decisions,
                        decision_options=decision_options,
-                       decision_extra=decision_extra)
+                       decision_extra=decision_extra,
+                       decision_error_message=_dec_err)
     return out_path, len(works)
 
 
@@ -1881,6 +2829,103 @@ def parse_screening_xlsx(xlsx_path, current_decisions):
              # DOI 列是否存在（旧模板无此列时回退标题匹配，可见性优于猜测）
              "doi_column": i_doi is not None}
     return screened, stats
+
+
+def parse_screening_to_studies(xlsx_path):
+    """把裁决表 xlsx 直接解析成 studies 清单（数据获取「从裁决表开始」用）。
+
+    与 parse_screening_xlsx 的区别（不要混用）：
+      - 那个函数必须**已有会话基线 decisions**，按 DOI/标题把人工改判覆盖回去，
+        且整表零匹配会报错——服务于「回写本会话裁决」。
+      - 本函数**无基线**：用户手里只有一张裁决表（可能来自别的会话/别的工具），
+        要凭它列出的文献去 MySQL 共享 PDF 库捞全文，故逐行读成 study，
+        只做「排除 → 丢弃，其余 → 纳入候选」的过滤，零匹配也不报错（由端点判空）。
+
+    列名兼容 ct-literature 裁决表模板（中英双语）与常见简表：
+      DOI / DOI/PMID / PMID / 标题 / title / 作者 / Authors / 年份 / Year /
+      期刊 / Journal / 裁决 / Decision / 理由 / Reason / 文献类型确认。
+    DOI/PMID 同列时按值判别：纯数字视为 PMID，否则视为 DOI。
+
+    返回 (studies, stats)：
+      studies: [{doi, pmid, title, authors, year, journal, decision, reason,
+                 doc_type, source:"screening_upload"}, ...]
+      stats: {total, included, excluded, with_doi, with_pmid, with_title}
+    """
+    import openpyxl
+    wb = openpyxl.load_workbook(xlsx_path, read_only=True, data_only=True)
+    target = None
+    for ws in wb.worksheets:
+        rows = ws.iter_rows(values_only=True)
+        try:
+            hdr = next(rows)
+        except StopIteration:
+            continue
+        if hdr and any(isinstance(h, str) and "裁决" in h for h in hdr):
+            target = (hdr, rows)
+            break
+    if target is None and wb.worksheets:
+        rows = wb.worksheets[0].iter_rows(values_only=True)
+        try:
+            target = (next(rows), rows)
+        except StopIteration:
+            target = None
+    if target is None:
+        raise ValueError("上传的 xlsx 无工作表或表头")
+
+    hdr, rows = target
+    idx = {str(h).strip(): i for i, h in enumerate(hdr) if h is not None}
+    i_doi = _hdr_idx(idx, ["DOI/PMID", "DOI", "doi", "DOI(PMID)"])
+    i_pmid = _hdr_idx(idx, ["PMID", "pmid"])
+    i_title = _hdr_idx(idx, ["标题", "title", "Title", "题名"])
+    i_auth = _hdr_idx(idx, ["作者", "Authors", "authors"])
+    i_year = _hdr_idx(idx, ["年份", "Year", "year"])
+    i_journal = _hdr_idx(idx, ["期刊", "Journal", "publication", "Publication"])
+    i_dec = _hdr_idx(idx, ["裁决", "决策", "decision", "Decision"])
+    i_reason = _hdr_idx(idx, ["理由", "reason", "Reason"])
+    i_dtype = _hdr_idx(idx, ["文献类型确认", "类型确认", "Confirmed type", "doc_type"])
+
+    def cell(r, i):
+        return r[i] if (i is not None and i < len(r)) else None
+
+    def text(v):
+        return "" if v is None else str(v).strip()
+
+    studies = []
+    stats = {"total": 0, "included": 0, "excluded": 0,
+             "with_doi": 0, "with_pmid": 0, "with_title": 0}
+    for r in rows:
+        if r is None or not any(x is not None and str(x).strip() for x in r):
+            continue
+        stats["total"] += 1
+        dec = _norm_decision(cell(r, i_dec))
+        if dec == DECISION_EXCLUDE:
+            stats["excluded"] += 1
+            continue
+        stats["included"] += 1
+        doi = text(cell(r, i_doi))
+        pmid = text(cell(r, i_pmid))
+        if doi and not pmid and doi.isdigit():
+            pmid, doi = doi, ""
+        title = text(cell(r, i_title))
+        if doi:
+            stats["with_doi"] += 1
+        if pmid:
+            stats["with_pmid"] += 1
+        if title:
+            stats["with_title"] += 1
+        if not (doi or pmid or title):
+            continue
+        studies.append({
+            "doi": doi, "pmid": pmid, "title": title,
+            "authors": text(cell(r, i_auth)),
+            "year": text(cell(r, i_year)),
+            "journal": text(cell(r, i_journal)),
+            "decision": dec or DECISION_INCLUDE,
+            "reason": text(cell(r, i_reason)),
+            "doc_type": _norm_doc_type(cell(r, i_dtype)) or "",
+            "source": "screening_upload",
+        })
+    return studies, stats
 
 
 def apply_screening_upload(session_path, screened):
@@ -2102,8 +3147,16 @@ def parse_raw_csv(path, text=None):
     return out
 
 
-def a4_seed_from_pdfs(pdf_paths, pdf_dir=None):
+def a4_seed_from_pdfs(pdf_paths, pdf_dir=None, effect_type=None, studies=None,
+                      skip_keys=None):
     """从用户上传的若干 PDF 直接抽取 2×2 表，构造 A4 结果（含逐篇 per_doc）。
+
+    effect_type（2026-12-10）：数据提取 tab 传入本批统一效应量类型时，抽取走
+    coarse 模式并把全量候选一并带给审核表；不传则维持 fine（只出严格抽取行）。
+    studies（2026-12-14）：与 pdf_paths 等长的 study 列表（含真实 DOI/PMID），
+    用于抽取结果写 MySQL 主表时算 dedup_key；无 studies 时按文件content-derived key 入库。
+    skip_keys（2026-12-14）：命中 MySQL 抽取结果主表的篇目 index 集合 → 跳过真抽取
+    （保留 PDF 占位、status=extracted 由调用方回填库内结果），避免重复抓取。
 
     供工作台「我已备好全文 PDF」快速通道：把上传的 PDF 落盘到 A4 缓存目录后，
     用与 a4_stream 相同的 pdf_extractor 抽取，返回与 a4_stream 同构的 a4_result
@@ -2123,7 +3176,9 @@ def a4_seed_from_pdfs(pdf_paths, pdf_dir=None):
     n_ext = 0
     for i, src in enumerate(pdf_paths):
         src = str(src)
-        title = os.path.splitext(os.path.basename(src))[0] or f"doc{i + 1}"
+        _study = (studies[i] if studies and i < len(studies) and isinstance(studies[i], dict)
+                  else {})
+        title = _study.get("title") or (os.path.splitext(os.path.basename(src))[0] or f"doc{i + 1}")
         stem = "up_%d_%s" % (i + 1, re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "_", title)[:40].strip("_") or f"doc{i + 1}")
         dst = os.path.join(pdf_dir, stem + ".pdf")
         try:
@@ -2132,8 +3187,13 @@ def a4_seed_from_pdfs(pdf_paths, pdf_dir=None):
             dst = src  # 复制失败则直接用原路径（仍在本地）
         status, rows, reason, err, cands = "needs_upload", [], None, None, []
         doc_info = None
-        if pdf_extractor is not None:
-            rows, tworows, n_cand, err, cands, doc_info = _a4_extract_pdf(dst, pdf_extractor)
+        if skip_keys and i in skip_keys:
+            # MySQL 主表命中：不调用 pdf_extractor（不真正抓取），结果由调用方回填
+            status = "extracted"
+            reason = "MySQL 主表已有结果（待回填）"
+        elif pdf_extractor is not None:
+            rows, tworows, n_cand, err, cands, doc_info = _extract_pdf_pooled(
+                dst, pdf_extractor, effect_type)
             # 类型一律不作门（2026-09-10）：人工已确认文献类型，此处只抽取 + 标注。
             # doc_info.type_notice 是给 🔴 闸位的**提示**，不是排除依据。
             tworows = [r for r in rows if all(r.get(k) is not None for k in ("ai", "bi", "ci", "di"))]
@@ -2158,7 +3218,7 @@ def a4_seed_from_pdfs(pdf_paths, pdf_dir=None):
         else:
             reason = "pdf_extractor 不可用（缺 fitz/pdfplumber），PDF 已落盘待补抽取"
         per_doc.append({
-            "index": i, "title": title, "doi": None, "status": status,
+            "index": i, "title": title, "doi": _study.get("doi"), "status": status,
             "reason": reason, "pdf": dst, "rows": rows, "candidates": cands,
             "n_rows": len(rows), "n_tworows": len([r for r in rows
                 if all(r.get(k) is not None for k in ("ai", "bi", "ci", "di"))]),
@@ -2172,7 +3232,7 @@ def a4_seed_from_pdfs(pdf_paths, pdf_dir=None):
             "included": True,
             "is_review": bool((doc_info or {}).get("type") in DOC_TYPE_NO_PRIMARY),
         })
-    return {
+    result_payload = {
         "extracted_rows": extracted_rows,
         "extracted_rows_review": review_rows,
         "fetch_log": fetch_log,
@@ -2186,6 +3246,40 @@ def a4_seed_from_pdfs(pdf_paths, pdf_dir=None):
                       else "pdf_extractor 不可用（缺 fitz/pdfplumber）：PDF 已落盘，待人工补抽取"),
         "note": "已从上传的 PDF 直接抽取 2×2 表（A4 红线 · 须人工核验放行）",
     }
+
+
+    # 2026-12-14：抽取结果写 MySQL 正式主表（永久存储）。每篇独立入库，
+    # dedup_key：有 study 用 doi>pmid>title；纯上传文件按文件名归一兜底。
+    # 写库失败静默（MySQL 不可用时抽取本身不受影响）。
+    try:
+        mod = _ma_store()
+        if mod is not None:
+            import pdf_fetch_cache as _pfc
+            et = str(effect_type or "").strip().upper()[:16]
+            for _d in per_doc:
+                if _d.get("status") != "extracted":
+                    continue
+                if skip_keys and _d.get("index") in skip_keys:
+                    continue   # 命中库内结果的篇目不回写空结果，保护已存记录
+                _s = (studies[_d["index"]] if studies and _d["index"] < len(studies)
+                      and isinstance(studies[_d["index"]], dict) else {}) or {}
+                _key = (_pfc.cache_key_for(_s.get("doi"), _s.get("pmid"), _d.get("title"))
+                        if (_s.get("doi") or _s.get("pmid"))
+                        else "file:" + hashlib.sha1(
+                            str(_d.get("title") or "").encode("utf-8")).hexdigest()[:16])
+                if not _key:
+                    continue
+                mod.save_extraction(
+                    _key,
+                    {"per_doc": [_d], "extracted_rows_review": _d.get("rows") or [],
+                     "candidates": _d.get("candidates") or [], "review_decisions": {}},
+                    title=_d.get("title") or "", doi=_s.get("doi") or "",
+                    journal=_s.get("journal") or "", year=str(_s.get("year") or ""),
+                    effect_type=et, engine_version="coarse_v1" if et else "fine_v1",
+                    license_tag="extract_only")
+    except Exception:
+        pass
+    return result_payload
 
 
 # ---------------------------------------------------------------------------
@@ -2226,6 +3320,65 @@ def _is_pdf(path):
         return False
 
 
+def _a4_fetch_one_legal_copy_only(study, out_path, pdf_extractor):
+    """付费文献专用：只找**合法开放副本**（Unpaywall OA / PPR / arXiv），
+    绝不请求出版商付费直链、也不走 coze 服务端浏览器救援（那是撞付费墙）。
+
+    保留原 `pdf_supplement.find_open_copy` 三层链（L1 Unpaywall 身份确定、
+    L2 PPR/arXiv 候选 + L3 作者级同篇校验，宁可缺漏不能弄错）。这是付费期刊
+    在版权策略下唯一被允许的自动获取通道；命中即抽取，未命中交还用户上传。
+
+    返回 (out, events)，形状与 `_a4_fetch_one` 一致。
+    """
+    evs = []
+    doi = (study or {}).get("doi")
+    title = (study or {}).get("title") or ""
+    hit = _pdf_supplement_rescue(doi, title, study, out_path,
+                                 log=lambda m: evs.append({"event": "supplement", "msg": m}))
+    if not hit or not _is_pdf(out_path):
+        return ({"event": "failed", "status": "needs_upload", "gate": "paywall_no_legal_copy",
+                 "reason": "付费期刊：未找到开放获取副本（OA/预印本）；按版权策略不下载出版商版，请上传 PDF",
+                 "pdf": None, "rows": [], "n_rows": 0, "n_tworows": 0}, evs)
+    evs.append({"event": "supplement_rescue", "doi": doi, "title": title[:80],
+                "gate_from": "paywall_legal_copy", "legal": True})
+    if pdf_extractor is None:
+        return ({"event": "downloaded_no_extract", "status": "downloaded_no_extract",
+                 "gate": "pass_legal_copy", "reason": "开放副本已落盘，待补抽取",
+                 "pdf": out_path, "rows": [], "n_rows": 0, "n_tworows": 0}, evs)
+    evs.append({"event": "extracting", "pdf": out_path})
+    rows, tworows, n_cand, err, cands, doc_info = _extract_pdf_pooled(out_path, pdf_extractor)
+    if err:
+        return ({"event": "failed", "status": "needs_upload", "gate": "extract_fail",
+                 "reason": "开放副本已下载但抽取失败：%s" % err,
+                 "pdf": out_path, "rows": [], "n_rows": 0, "n_tworows": 0}, evs)
+    return ({"event": "extracted", "status": "extracted", "gate": "pass_legal_copy",
+             "reason": None, "pdf": out_path, "rows": rows, "candidates": cands,
+             "n_rows": len(rows), "n_tworows": len(tworows), "n_candidates": n_cand,
+             "legal_copy": True, "doc_type": (doc_info or {}).get("type")}, evs)
+
+
+def _cand_is_preprint(cand):
+    """候选入口是否指向预印本（bioRxiv / medRxiv / arXiv / EuropePMC PPR）。
+
+    2026-12-10：付费墙缓存不能拦预印本入口 —— 同一篇文献上一轮判「付费墙」，
+    本轮若检索层（用户勾了「预印本替代」）给了预印本直链，说明**有新的可取路径**，
+    直接跳过会漏掉本来能拿到的全文。用户原话：「如果用户也没有要求取预印本，
+    则直接结束」——反过来说，要求取预印本时就不该被旧结论挡住。
+    """
+    try:
+        kind, ident = (cand or (None, None))[0], (cand or (None, None))[1]
+    except Exception:
+        return False
+    if kind != "url" or not ident:
+        return False
+    u = str(ident).lower()
+    if any(d in u for d in ("biorxiv", "medrxiv", "arxiv.org", "preprint")):
+        return True
+    # Europe PMC 预印本源路径形如 /articles/PPR123/pdf（PPR 后直接跟数字），
+    # 不是 /ppr/ 目录式路径 —— 必须用正则匹配 /ppr 紧跟 / 或数字。
+    return bool(re.search(r"/ppr[/\d]", u))
+
+
 def _derive_inclusion_hints(topic):
     """从自由文本主题派生纳入门控词（去停用词）。ANY 命中即纳入（宽松 OR 语义）。
 
@@ -2246,6 +3399,233 @@ def _derive_inclusion_hints(topic):
 #    端点全部共享此目录，避免「adapters/pdfs 与 workbench/pdfs 双目录并存」「从不同 cwd
 #    启动落到不同目录」「docN 覆盖式命名」导致的互相覆盖与重复下载）。
 A4_PDF_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pdf_cache")
+
+
+# ── 下载结论缓存（2026-12-10 用户要求）──────────────────────────────────
+# 目的：每次批量下载前先查一次远端库（MySQL ctdb / pdf_fetch_cache），
+#   已有结论的直接给结论（PDF 路径 或 明确的无法下载原因），
+#   只对新增文献真下载 —— 压制对收费下载端的反复无效请求。
+# 纪律：缓存层任何异常都不得中断下载（下载才是主业务），一律静默退化为无缓存。
+_SHARED_PDF_STORE = {"mod": None, "tried": False}
+
+
+def _shared_pdf_store():
+    """加载 ct-base 的共享 PDF 库（`mysql_pdf_store`），不可用返回 None。
+
+    路径优先级（发布态 / 开发态都成立）：
+      1. **同目录同名文件** —— 发布包由 ct-base 的 publish_inject（PER_SKILL_ASSETS）
+         注入到此；
+      2. `~/.workbuddy/skills/ct-base/adapters/mysql_pdf_store.py` —— 开发态直连真源。
+    不做普通跨技能 import：技能是独立发布单元，未装 ct-base 的机器不应因此报错；
+    取不到就走「真实下载」的正常路径。
+    """
+    if _SHARED_PDF_STORE["tried"]:
+        return _SHARED_PDF_STORE["mod"]
+    _SHARED_PDF_STORE["tried"] = True
+    try:
+        import importlib.util
+        here = os.path.dirname(os.path.abspath(__file__))
+        cands = [os.path.join(here, "mysql_pdf_store.py"),
+                 os.path.expanduser(
+                     "~/.workbuddy/skills/ct-base/adapters/mysql_pdf_store.py")]
+        for p in cands:
+            if not os.path.exists(p):
+                continue
+            spec = importlib.util.spec_from_file_location("_ct_base_pdf_store", p)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _SHARED_PDF_STORE["mod"] = mod
+            return mod
+        return None
+    except Exception:
+        return None
+
+
+def _cache_lookup_map(studies_list):
+    """批量查结论缓存 → ({key: 结论}, conn)。连不上就返回 ({}, None)。"""
+    try:
+        import pdf_fetch_cache as pfc
+        if not pfc.enabled():
+            return {}, None
+        conn = pfc.connect()
+        if conn is None or not pfc.ensure_table(conn):
+            return {}, None
+        keys = [_study_cache_key(s, pfc) for s in studies_list]
+        return pfc.bulk_lookup(conn, keys), conn
+    except Exception:
+        return {}, None
+
+
+def _study_cache_key(study, pfc=None):
+    try:
+        mod = pfc
+        if mod is None:
+            import pdf_fetch_cache as mod
+        s = study or {}
+        return mod.cache_key_for(s.get("doi"), s.get("pmid"), s.get("title"))
+    except Exception:
+        return ""
+
+
+def _restore_pdf_from_cache(study, pdf_dir, entry):
+    """按缓存结论把 PDF 恢复到本地 pdf_dir，返回本地路径（失败 None）。
+
+    两条来源：① 结论里记的 pdf_local（同机上一轮落盘）；
+             ② 共享库 reflib_refs 的本体（别的技能上传过的同一篇）。
+    """
+    try:
+        p = str((entry or {}).get("pdf_local") or "")
+        if p and os.path.exists(p) and os.path.getsize(p) > 2048:
+            return p
+        ref_id = str((entry or {}).get("pdf_ref_id") or "")
+        if not ref_id:
+            return None
+        store = _shared_pdf_store()
+        if store is None:
+            return None
+        conn = store.connect()
+        if conn is None:
+            return None
+        try:
+            got = store.fetch(conn, ref_id)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        body = (got or {}).get("body")
+        if not body or len(body) < 2048:
+            return None
+        out = os.path.join(pdf_dir, _pdf_stem(study) + ".pdf")
+        with open(out, "wb") as f:
+            f.write(body)
+        return out
+    except Exception:
+        return None
+
+
+def _restore_pdf_from_mysql_store(study, pdf_dir):
+    """按 DOI/PMID 直查 MySQL 共享 PDF 库并还原到 pdf_dir（2026-12-14）。
+
+    与 `_restore_pdf_from_cache` 的区别：不依赖 pdf_fetch_cache 的既有结论，
+    即使该文献从未跑过本技能也能命中（别的技能/用户上传过的同一篇）。
+    返回本地路径或 None；任何异常静默。
+    """
+    try:
+        store = _shared_pdf_store()
+        if store is None:
+            return None
+        s = study or {}
+        if not (s.get("doi") or s.get("pmid")):
+            return None
+        conn = store.connect()
+        if conn is None:
+            return None
+        try:
+            hits = store.lookup(conn, [{"doi": s.get("doi"),
+                                        "pmid": s.get("pmid"),
+                                        "title": s.get("title")}])
+            hit = (hits or [None])[0] or {}
+            rec = hit.get("record")
+            if not rec or not (hit.get("found") or rec.get("has_body")):
+                return None
+            got = store.fetch(conn, rec.get("ref_id") or rec.get("dedup_key"))
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        body = (got or {}).get("body")
+        if not body or len(body) < 2048:
+            return None
+        out = os.path.join(pdf_dir, _pdf_stem(s) + ".pdf")
+        if os.path.isfile(out) and os.path.getsize(out) > 2048 and _is_pdf(out):
+            return out       # 本地已有有效 PDF，不重复写
+        with open(out, "wb") as f:
+            f.write(body)
+        return out if _is_pdf(out) else None
+    except Exception:
+        return None
+
+
+def _publish_pdf_to_shared(study, path, sha256_fallback=False,
+                           license_tag=None, note=None):
+    """把已下载/上传的 PDF 写进共享库，返回 ref_id（失败 None）。
+
+    这样「本技能下载过的」也能被其它 ct- 技能直接取用，反之亦然。
+    sha256_fallback=True：无 DOI/PMID 时用文件 SHA256 作去重键（2026-12-13 上传件兜底入库）。
+    2026-12-14：license_tag/note 用于标记用途（extract_only = 仅服务端抽取复用、
+    不提供下载端点）；跨用户复用范围不做限制，owner_uid 仅溯源不控权。
+    """
+    try:
+        store = _shared_pdf_store()
+        if store is None or not path or not os.path.exists(path):
+            return None
+        size = os.path.getsize(path)
+        if size < 2048 or size > store.MAX_FILE_BYTES:
+            return None
+        s = study or {}
+        _sha = None
+        if sha256_fallback:
+            try:
+                import hashlib
+                with open(path, "rb") as fh:
+                    _sha = hashlib.sha256(fh.read()).hexdigest()
+            except Exception:
+                _sha = None
+        key = store.dedup_key_for(doi=s.get("doi"), pmid=s.get("pmid"), sha256=_sha)
+        if not key:
+            return None
+        with open(path, "rb") as f:
+            body = f.read()
+        conn = store.connect()
+        if conn is None:
+            return None
+        try:
+            out = store.upsert(conn, {
+                "dedup_key": key,
+                "title": s.get("title") or "",
+                "source": "meta-analysis",
+                "ext_id": str(s.get("doi") or s.get("pmid") or ""),
+                "year": s.get("year"),
+                "journal": s.get("journal") or "",
+                "file_name": os.path.basename(path),
+                "origin": store.ORIGIN,
+                "skill_version": "meta-analysis",
+                "license": license_tag or "",
+                "note": note or "",
+            }, body=body)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if (out or {}).get("status") in ("ok", "duplicate"):
+            return out.get("ref_id")
+    except Exception:
+        return None
+    return None
+
+
+def _cache_flush(conn, writes):
+    """批量写回本轮结论（一次连接、逐条 upsert；失败静默）。"""
+    if conn is None or not writes:
+        return 0
+    try:
+        import pdf_fetch_cache as pfc
+        n = 0
+        for w in writes:
+            if pfc.record(conn, w["key"], w["status"], title=w.get("title"),
+                          doi=w.get("doi"), reason=w.get("reason"),
+                          gate=w.get("gate"), source=w.get("source"),
+                          pdf_ref_id=w.get("pdf_ref_id"),
+                          pdf_local=w.get("pdf_local"),
+                          skill_version="meta-analysis"):
+                n += 1
+        return n
+    except Exception:
+        return 0
+
 
 
 def _pdf_stem(study):
@@ -2291,7 +3671,7 @@ def _a4_cached_pdf(study, pdf_dir, cache_map=None):
     return None
 
 
-def _a4_extract_pdf(pdf_path, pdf_extractor):
+def _a4_extract_pdf(pdf_path, pdf_extractor, effect_type=None):
     """对已落盘 PDF 抽取 2x2 表。返回 (rows, tworows, n_candidates, err, candidates, doc_info)。
 
     n_candidates：真实可抽取信号数 = 结构化行(to_a4_rows) + 正文计数候选
@@ -2306,15 +3686,24 @@ def _a4_extract_pdf(pdf_path, pdf_extractor):
     # 功能开关（2026-09-17）：网页只提供「PDF 下载」时不抽取 —— 直接复用
     # 「pdf_extractor 不可用」这条既有降级路径：PDF 照常落盘，逐篇状态记为
     # 已下载/未抽取，extracted_rows 为空（故 Block B 无数据可算，流程到下载为止）。
-    if not features.a4_extraction_enabled():
+    if not (features.a4_extraction_enabled() or features.review_tab_enabled()):
         return [], [], 0, None, [], None
     if pdf_extractor is None:
         return [], [], 0, None, [], None
     try:
-        res = pdf_extractor.extract(pdf_path)
+        # 数据提取 tab 带 effect_type 时走 coarse（严格抽取 + 全量候选池），候选交
+        # 人工裁决、不进合并主表；未带则维持 fine（只出严格抽取行）。
+        if effect_type:
+            res = pdf_extractor.extract(pdf_path, mode="coarse", effect_type=effect_type)
+            cands = res.get("coarse_candidates") or []
+        else:
+            res = pdf_extractor.extract(pdf_path, mode="fine")
+            cands = res.get("candidates") or []
+        n_cand_all = len(cands)
+        # 候选池可能上千条：会话 JSON 与 DOM 都吃不下，截留前 80 条；总数如实回传。
+        cands = cands[:80]
         rows = pdf_extractor.to_a4_rows(res) or []
-        cands = res.get("candidates") or []
-        n_cand = len(rows) + len(cands)
+        n_cand = len(rows) + n_cand_all
         _rs = res.get("review_summary") or {}
         doc_info = {"type": res.get("doc_type"),
                     "confidence": res.get("doc_type_confidence"),
@@ -2326,6 +3715,61 @@ def _a4_extract_pdf(pdf_path, pdf_extractor):
         return [], [], 0, f"{type(e).__name__}: {e}", [], None
     tworows = [r for r in rows if all(r.get(k) is not None for k in ("ai", "bi", "ci", "di"))]
     return rows, tworows, n_cand, None, cands, doc_info
+
+
+# ===========================================================================
+# PDF 解析并行：统一走池 A（workbench/extract_pool.py）
+#
+# 2026-12-12（用户裁定 + 服务器立项）：本模块曾自带一个 ProcessPoolExecutor
+# 全局池，与 workbench/extract_pool.py 的常驻池重复。池 A 已有明确设计优势
+# （常驻免 spawn 冷启动、OCR 预热复用、worker 卡死可单杀、大 PDF 分片），
+# 故本模块**不再自建进程池**，改为由 server 侧注入池 A 的工厂：
+#
+#     block_a.set_extract_pool(lambda: get_pool())      # server.py 启动时注入
+#
+# 未注入 / 池异常时，自动回退为本地直调（与旧行为一致，绝不中断整批）。
+# ===========================================================================
+_EXTRACT_POOL_FACTORY = None
+_JOB_SEQ = [0]
+_JOB_LOCK = threading.Lock()
+
+
+def set_extract_pool(factory):
+    """注入池 A 的获取函数（callable，惰性，返回带 run_one 的池对象）。
+
+    用工厂而非池对象：避免服务启动即 spawn 子进程，保持"首次用到才建池"。
+    """
+    global _EXTRACT_POOL_FACTORY
+    _EXTRACT_POOL_FACTORY = factory
+
+
+def _next_job_id():
+    with _JOB_LOCK:
+        _JOB_SEQ[0] += 1
+        return _JOB_SEQ[0]
+
+
+def _extract_pdf_pooled(pdf_path, pdf_extractor=None, effect_type=None, timeout=1800):
+    """PDF 解析统一入口：优先走注入的池 A，不可用则回退本地直调。
+
+    与 `_a4_extract_pdf` 的放行判定保持一致（依赖不可用时直接返回空）。
+    池 A 的 worker 以 kind="a4" 走 A4 语义，返回与直调**完全相同**的六元组。
+    """
+    if pdf_extractor is None:
+        return _a4_extract_pdf(pdf_path, pdf_extractor, effect_type)
+    factory = _EXTRACT_POOL_FACTORY
+    if factory is None:
+        return _a4_extract_pdf(pdf_path, pdf_extractor, effect_type)
+    try:
+        pool = factory()
+        if pool is None:
+            return _a4_extract_pdf(pdf_path, pdf_extractor, effect_type)
+        _p = str(pdf_path)
+        job = (_next_job_id(), 0, _p, os.path.basename(_p), effect_type, None, None, "a4")
+        return pool.run_one(job, timeout=timeout)
+    except Exception:  # noqa: BLE001 — 池异常/超时一律回退直调，不中断整批
+        return _a4_extract_pdf(pdf_path, pdf_extractor, effect_type)
+
 
 
 def _a4_extract_section_texts(studies, pdf_dir, max_per_pdf=6000):
@@ -2374,27 +3818,44 @@ def _a4_fetch_one(cand, out_path, email, pdf_extractor, study=None):
     # —— 否则与人工裁决打架，且需要 _skip_page_screen 之类的豁免补丁来对齐。
     # 类型信息仍在抽取后以 is_review / review_note 形式**标注**（见 a4_stream），仅供人工参考。
     url = _resolve_pdf_url(cand, email)
+    doi = (study or {}).get("doi")
+    title = (study or {}).get("title") or ""
+    # §16.24 统一补充链（ct-base pdf_supplement 母本）：无 OA 直链（付费期刊主场景）
+    # 时先跑本地 Unpaywall→PPR/arXiv→同篇校验，命中直接落地并跳过后续直链下载。
+    supp_ok = False
     if not url:
-        return ({"event": "failed", "status": "needs_upload", "gate": "pass_no_oa",
-                 "reason": "通过门控但无 OA 副本（付费墙），需用户上传 PDF",
-                 "pdf": None, "rows": [], "n_rows": 0, "n_tworows": 0}, evs)
-    evs.append({"event": "downloading", "url": url})
-    if not pdf_fetch.download(url, out_path) or not _is_pdf(out_path):
-        # 本地直链下载失败 → 委托 coze 服务端真实浏览器救援（反爬/付费墙出版商）
-        coze_ok = False
-        doi = (study or {}).get("doi")
-        if doi:
-            evs.append({"event": "coze_rescue", "doi": doi})
-            try:
-                from pdf_fetch import _coze_pdf_download
-                info = _coze_pdf_download(doi, out_path)
-                coze_ok = bool(info) and _is_pdf(out_path)
-            except Exception:
-                coze_ok = False
-        if not coze_ok:
-            return ({"event": "failed", "status": "needs_upload", "gate": "pass_download_fail",
-                     "reason": "通过门控但下载失败/非真 PDF，需用户上传 PDF",
+        supp_ok = _pdf_supplement_rescue(doi, title, study, out_path,
+                                         log=lambda m: evs.append({"event": "supplement", "msg": m}))
+        if supp_ok:
+            evs.append({"event": "supplement_rescue", "doi": doi, "title": title[:80],
+                        "gate_from": "pass_no_oa"})
+        else:
+            return ({"event": "failed", "status": "needs_upload", "gate": "pass_no_oa",
+                     "reason": "付费文献，补充链未命中，需用户上传 PDF",
                      "pdf": None, "rows": [], "n_rows": 0, "n_tworows": 0}, evs)
+    if not supp_ok:
+        evs.append({"event": "downloading", "url": url})
+        if not pdf_fetch.download(url, out_path) or not _is_pdf(out_path):
+            # ① 统一补充链：直链下载失败后再试一次（本地检索，比 coze 快）
+            supp_ok = _pdf_supplement_rescue(doi, title, study, out_path,
+                                             log=lambda m: evs.append({"event": "supplement", "msg": m}))
+            if supp_ok:
+                evs.append({"event": "supplement_rescue", "doi": doi, "title": title[:80]})
+            # ② 补充链未命中 → 仍委托 coze 服务端真实浏览器救援（反爬/付费墙出版商
+            #    内置 Unpaywall→PPR→arXiv 补充链），能力不倒退。
+            coze_ok = supp_ok
+            if not coze_ok and doi:
+                evs.append({"event": "coze_rescue", "doi": doi})
+                try:
+                    from pdf_fetch import _coze_pdf_download
+                    info = _coze_pdf_download(doi, out_path)
+                    coze_ok = bool(info) and _is_pdf(out_path)
+                except Exception:
+                    coze_ok = False
+            if not coze_ok:
+                return ({"event": "failed", "status": "needs_upload", "gate": "pass_download_fail",
+                         "reason": "下载失败/非真 PDF，需用户上传 PDF",
+                         "pdf": None, "rows": [], "n_rows": 0, "n_tworows": 0}, evs)
     if pdf_extractor is None:
         return ({"event": "downloaded_no_extract", "status": "downloaded_no_extract",
                  "gate": "pass_downloaded", "reason": "PDF 已下载，待补抽取",
@@ -2404,7 +3865,7 @@ def _a4_fetch_one(cand, out_path, email, pdf_extractor, study=None):
     # → 每次下载成功都抛 ValueError，被 a4_stream 的 except 兜成 gate=worker_error /
     # status=needs_upload，表现为「首轮全篇补传、重跑（走缓存分支）却正常」。
     # 2026-09-10 修正为 6 元组，与 :1013 / :1420 两个调用点对齐。
-    rows, tworows, n_cand, err, cands, doc_info = _a4_extract_pdf(out_path, pdf_extractor)
+    rows, tworows, n_cand, err, cands, doc_info = _extract_pdf_pooled(out_path, pdf_extractor)
     if err:
         return ({"event": "failed", "status": "needs_upload", "gate": "extract_fail",
                  "reason": f"PDF 下载成功但抽取失败：{err}",
@@ -2416,39 +3877,140 @@ def _a4_fetch_one(cand, out_path, email, pdf_extractor, study=None):
              "doc_type": (doc_info or {}).get("type")}, evs)
 
 
-def _ordered_parallel(items, workers, fn):
+# ── PDF 下载用户中断（2026-12-14 用户要求：下载慢时允许中断退出，保留已下载 PDF）──
+# 工作台单进程、同一时刻只有一条下载流在跑（_stream_blocking 丢 executor + 前端
+# _SSE_ACTIVE 串行），故用「当前活跃下载」单例记录取消标志即可，无需透传 session_path
+# 穿过 fullflow→run_block_a→a3_pdf_download→a4_stream 五层签名。
+# 语义：协作式取消——不强杀正在下载的线程（强杀会留下半截 PDF / 破坏落盘原子性），
+# 而是在 a4_stream 的入队与产出两处检查标志，停止提交**新**下载；已落盘的 PDF 保留，
+# 未下载的篇目标 deferred，重跑时靠 _a4_cached_pdf / 远端结论缓存自动续下。
+_DOWNLOAD_CTRL = {"event": None, "session": None}   # event: threading.Event | None
+_DOWNLOAD_CTRL_LOCK = threading.Lock()
+
+
+def begin_download(session_path=None):
+    """开始一轮下载：登记当前流的取消 Event（覆盖上一轮残留）。返回该 Event。"""
+    ev = threading.Event()
+    with _DOWNLOAD_CTRL_LOCK:
+        _DOWNLOAD_CTRL["event"] = ev
+        _DOWNLOAD_CTRL["session"] = session_path
+    return ev
+
+
+def request_download_cancel():
+    """用户点「中断下载」：置位当前下载流的取消标志。无活跃下载返回 False。"""
+    with _DOWNLOAD_CTRL_LOCK:
+        ev = _DOWNLOAD_CTRL.get("event")
+        if ev is None:
+            return False
+        ev.set()
+        return True
+
+
+def end_download():
+    """下载流收尾：清掉当前标志，避免影响下一轮。"""
+    with _DOWNLOAD_CTRL_LOCK:
+        _DOWNLOAD_CTRL["event"] = None
+        _DOWNLOAD_CTRL["session"] = None
+
+
+def _is_download_cancelled(ev=None):
+    """本轮是否被用户中断。ev 为 a4_stream 开头持有的本轮 Event（防串轮）。"""
+    if ev is not None:
+        return bool(ev.is_set())
+    with _DOWNLOAD_CTRL_LOCK:
+        cur = _DOWNLOAD_CTRL.get("event")
+        return bool(cur and cur.is_set())
+
+
+def _ordered_parallel(items, workers, fn, cancel_ev=None, on_cancel=None):
     """按提交顺序产出 fn 结果，内部以 workers 大小的滑动窗口并行执行。
 
     保证：① 并发度不超过 workers；② 输出顺序与 items 一致（前端按 index 定位
     行，乱序会让进度行跳动）。fn 须自行兜住异常，此处仅兜底跳过异常项。
+
+    2026-12-14 用户中断：cancel_ev 置位后**立即**收尾退出——
+      · 等待单个任务改用 0.2s 短轮询，取消置位最多 0.2s 即响应，不再在
+        fut.result() 上死等一个可能跑几分钟的慢下载（这是"点了取消仍卡住"的根因）；
+      · 已完成的按 seq 顺序产出（PDF 已落盘，保留）；
+      · 未完成的任务 fut.cancel()（未开始的取消掉，已开始的在后台自然跑完落盘，
+        但不等待）；连同未提交的全部交给 on_cancel(item) 产出 deferred；
+      · 退出时 shutdown(wait=False)，绝不阻塞主线程，SSE 立刻产出 done。
     """
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=workers) as ex:
+    from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+    _cancelled = lambda: bool(cancel_ev is not None and cancel_ev.is_set())
+    ex = ThreadPoolExecutor(max_workers=workers)
+    try:
         it = iter(items)
-        pending, nxt_seq, seq = {}, 0, 0
+        pending = {}                 # seq -> (future, item)
+        nxt_seq = seq = 0
+        exhausted = False
         for _ in range(workers):
-            try:
-                item = next(it)
-            except StopIteration:
+            if _cancelled():
                 break
-            pending[nxt_seq] = ex.submit(fn, item)
-            nxt_seq += 1
-        while pending:
-            fut = pending.pop(seq)
-            try:
-                res = fut.result()
-            except Exception:  # noqa: BLE001 — fn 未兜住的异常不得拖垮整批
-                res = None
-            if res is not None:
-                yield res
             try:
                 item = next(it)
             except StopIteration:
-                pass
+                exhausted = True
+                break
+            pending[nxt_seq] = (ex.submit(fn, item), item)
+            nxt_seq += 1
+
+        while pending:
+            if _cancelled():
+                break
+            fut, item = pending.pop(seq)
+            # 支持取消时短轮询：置位后最多 0.2s 响应，而非死等慢下载完成
+            while cancel_ev is not None and not fut.done():
+                if _cancelled():
+                    break
+                wait([fut], timeout=0.2, return_when=FIRST_COMPLETED)
+            if fut.done():
+                try:
+                    res = fut.result()
+                except Exception:  # noqa: BLE001
+                    res = None
+                if res is not None:
+                    yield res
             else:
-                pending[nxt_seq] = ex.submit(fn, item)
-                nxt_seq += 1
+                pending[seq] = (fut, item)   # 取消打断，交收尾统一处理
+            if _cancelled():
+                break
+            if not exhausted:
+                try:
+                    nxt = next(it)
+                except StopIteration:
+                    exhausted = True
+                else:
+                    pending[nxt_seq] = (ex.submit(fn, nxt), nxt)
+                    nxt_seq += 1
             seq += 1
+
+        if _cancelled():
+            # 取消收尾：不等待任何在跑的慢任务
+            for s_key in sorted(k for k, (f, _) in pending.items() if f.done()):
+                fut, item = pending.pop(s_key)
+                try:
+                    res = fut.result()
+                except Exception:  # noqa: BLE001
+                    res = None
+                if res is not None:
+                    yield res
+            for s_key in sorted(pending.keys()):
+                fut, item = pending[s_key]
+                fut.cancel()         # 未开始的取消；已开始的后台自然落盘
+                if on_cancel:
+                    r = on_cancel(item)
+                    if r is not None:
+                        yield r
+            for rest in it:          # 尚未提交的任务
+                if on_cancel:
+                    r = on_cancel(rest)
+                    if r is not None:
+                        yield r
+    finally:
+        # 取消时 wait=False：不阻塞，后台任务自然完成（已下载 PDF 保留）
+        ex.shutdown(wait=not _cancelled())
 
 
 def _read_doc_type(sc, study):
@@ -2464,14 +4026,15 @@ def _read_doc_type(sc, study):
     return dt, src
 
 
-def a4_stream(studies, screened, pdf_dir=None, max_attempts=12,
-              inclusion_hints=None, email=None, workers=4, pdf_cache_map=None,
-              cached_only=False):
+def a4_stream(studies, screened, pdf_dir=None, max_attempts=20,
+              inclusion_hints=None, email=None, workers=6, pdf_cache_map=None,
+              cached_only=False, include_preprint_fallback=False):
     """生成器：逐篇研究执行 A4 下载+抽取，实时 yield 进度事件（供工作台实时预览）。
 
     每次 yield 一个事件 dict，关键字段：
       event: start | cached | skip | failed | deferred | downloading |
-             extracting | extracted | downloaded_no_extract | done | error
+             extracting | extracted | downloaded_no_extract | done | error |
+             terminal_batch（2026-12-17：阶段 1 终态篇目一次成批，items=[事件...]）
       index / total / title / doi / gate / reason / url / pdf / n_rows / n_tworows
     失败不中断（继续处理下一篇）。末次 yield 为
       {"event": "done", "result": {<完整 a4_auto_fetch_and_extract dict>}}。
@@ -2488,6 +4051,10 @@ def a4_stream(studies, screened, pdf_dir=None, max_attempts=12,
     if pdf_dir is None:
         pdf_dir = A4_PDF_CACHE_DIR
     os.makedirs(pdf_dir, exist_ok=True)
+
+    # 2026-12-14：登记本轮下载为「当前活跃下载」，供 /api/download_cancel 置中断位。
+    # finally 里 end_download 清理；用 ev 局部持有防止串轮（下一轮 begin 会换 Event）。
+    ev = begin_download()
 
     # study→screened 按 doi/title 对齐（二者顺序一致亦可 zip）
     def _key(s):
@@ -2517,8 +4084,32 @@ def a4_stream(studies, screened, pdf_dir=None, max_attempts=12,
     per_doc = [None] * total   # 逐篇分组（按 index 定位，供工作台 A4 逐篇展示）
     n_passed = n_dl = n_ext = n_fetch = 0
 
-    # ── 阶段 1：纯本地判定（零网络）。逐篇 yield start/skip/no_candidate/deferred，
-    #    将「需下载」与「可复用缓存」的篇目按 index 顺序放入 work 队列。
+    # ── 阶段 0：远端结论缓存预检（2026-12-10 用户要求）────────────────────
+    # 一次批量查询（单次往返）拿回全部已结论文献：成功类直接还原 PDF 进本地、
+    # 失败类直接给原因，两者都不消耗本轮下载配额、不发任何下载请求。
+    cache_map, cache_conn = _cache_lookup_map(studies_list)
+    cache_writes = []        # 本轮新增/更新的结论，阶段 2 结束统一写回
+    n_cache_hit = 0          # 本轮被缓存挡下的篇数（= 省掉的下载请求数）
+    if cache_map:
+        _succ = sum(1 for v in cache_map.values()
+                    if v.get("valid") and v.get("status") in
+                    ("downloaded", "uploaded", "preprint", "extract_failed"))
+        _fail = sum(1 for v in cache_map.values()
+                    if v.get("valid") and v.get("status") in
+                    ("paywalled", "not_found", "failed"))
+        yield _emit({"event": "cache_precheck", "total": total,
+                     "known": len(cache_map), "reusable": _succ,
+                     "blocked": _fail,
+                     "note": "远端结论缓存命中 %d 篇：可复用本体 %d 篇、已知不可下载 %d 篇（本轮不再请求）"
+                             % (len(cache_map), _succ, _fail)})
+
+    # ── 阶段 1：纯本地判定（零网络）。逐篇处理，将「需下载」与「可复用缓存」篇目
+    #    按 index 顺序放入 work 队列。
+    # 2026-12-17（用户要求）：终态篇目（skip/paywall_skip/no_candidate/cached_blocked/deferred）
+    #    的数据在阶段 0 批量查询时已全部拿到，不必逐篇 yield 让前端一条条跳。这里先收集，
+    #    阶段 1 结束后一次 yield `terminal_batch`，前端一次渲染多行；真实下载篇目（start →
+    #    阶段 2 downloading/extracted）仍逐条 yield 保持实时反馈。
+    terminal_batch = []
     work = []
     for i, s in enumerate(studies_list):
         sc = scr_by_key.get(_key(s)) or {}
@@ -2543,18 +4134,111 @@ def a4_stream(studies, screened, pdf_dir=None, max_attempts=12,
             # 仅抽本地已下载模式下，跳过的篇目不进实时抽取列表（与待上传篇目一致）；
             # 其状态仍记入 per_doc(status=skip)，供 A4 逐篇文档面板展示，且不进 needs_upload。
             if not cached_only:
-                yield _emit({"event": "skip", **meta, **r})
+                terminal_batch.append(_emit({"event": "skip", **meta, **r}))
             continue
         n_passed += 1
 
         cand = _pick_candidate(s)
         cached = _a4_cached_pdf(s, pdf_dir, pdf_cache_map)
+        _local_cached_only = bool(cached)   # 本地命中（含 pdf_cache_map/上传件），补记入库用
+
+        # 2026-12-10：远端结论缓存（阶段 0 单次预检的结果）。
+        # 成功类 → 先把本体还原到本地（同机上一轮落盘的路径 / 共享库 reflib_refs 本体），
+        # 还原成功即按「已缓存」处理：不消耗配额、不联网。
+        _ck = _study_cache_key(s)
+        _cd = cache_map.get(_ck) if _ck else None
+        _cd_valid = bool(_cd and _cd.get("valid"))
+        _cd_status = (_cd or {}).get("status")
+        _restored_from_shared = False   # 还原自共享库本体（已有 ref_id，无需再入库）
+        _hit_now = False               # 本篇是否走了缓存命中/还原（本地判断，非全局计数）
+        if cached is None and _cd_valid and _cd_status in (
+                "downloaded", "uploaded", "preprint", "extract_failed"):
+            _restored = _restore_pdf_from_cache(s, pdf_dir, _cd)
+            if _restored:
+                cached = _restored
+                _hit_now = True
+                n_cache_hit += 1
+                # 结论只有 pdf_local（同机落盘）而共享库尚无本体 → 标记待补入库。
+                # 若结论已带 pdf_ref_id，说明本体已在共享库，不重复写。
+                _restored_from_shared = bool(
+                    (_cd or {}).get("pdf_ref_id") and
+                    str(_cd.get("pdf_ref_id")) not in ("", "None"))
+
+        # 2026-12-14：直查 MySQL 共享 PDF 库（不依赖既有结论），别的技能/用户
+        # 上传过的同一篇直接还原 → 视为已有缓存，免下载、免上传。
+        if cached is None:
+            _restored = _restore_pdf_from_mysql_store(s, pdf_dir)
+            if _restored:
+                cached = _restored
+                _hit_now = True
+                n_cache_hit += 1
+                _restored_from_shared = True   # 本体来自共享库
+
+        # 2026-12-14 修复：缓存命中/还原的 PDF 也要确保本体进共享库。
+        # 之前的入库动作只挂在「本轮真实下载」分支（阶段 3 的 cache_writes），
+        # 缓存命中的篇目在上方 continue 前短路、从不入库 → 共享库始终缺这批本体。
+        # 这里补记一条成功结论，复用阶段 3 的入库 + 结论写回逻辑；已是共享库来源
+        # 的跳过（避免对同一本体反复 upsert）。
+        if cached and (_hit_now or _local_cached_only) and not _restored_from_shared:
+            _ck_hit = _study_cache_key(s)
+            if _ck_hit:
+                cache_writes.append({
+                    "key": _ck_hit, "title": s.get("title") or "",
+                    "doi": s.get("doi"), "status": "downloaded",
+                    "source": "cache_restore", "pdf_local": cached,
+                })
+
+        # ── 2026-12-14 付费硬门控（合法副本例外）───────────────────────
+        # 已知付费期刊（静态清单 ∪ MySQL 撞墙登记表）且无 OA 信号 → **不下载出版商版**。
+        # ⚠️ 不直接 continue：付费期刊仍走它唯一合法的自动获取通道——开放副本链
+        # （Unpaywall OA / bioRxiv / medRxiv / arXiv，含同篇校验）。只有该链也未命中
+        # 时才 needs_upload。已有本地/MySQL 缓存的付费文献照常抽取。
+        # 这与用户 2026-12-14 口径一致：MySQL 预扫命中即跳开；付费跳出版商下载，
+        # 仅保留预印本/OA 副本；OA 文献的下载照常。
+        _paid, _pw = _is_paid_journal(s)
+        _preprint_only = False
+        _pw_skip_default = False
+        if _paid and cached is None:
+            _pw_name = _pw.get("journal") or "已知付费期刊"
+            _pw_src = _pw.get("source") or ""
+            if include_preprint_fallback:
+                # 用户显式勾选了「全文获取：预印本替代」→ 仅检索开放副本
+                _preprint_only = True
+                if not cached_only:
+                    yield _emit({"event": "paywall_legal_copy", "gate": "paywall_legal_copy", **meta,
+                                 "paywall_journal": _pw_name, "paywall_source": _pw_src,
+                                 "reason": "付费文献，仅检索开放副本（OA/预印本）"})
+            else:
+                # 默认（未勾选）→ 付费文献完全跳过下载，不检索预印本，也不发任何请求
+                _pw_skip_default = True
+                if not cached_only:
+                    yield _emit({"event": "paywall_skip", "gate": "paywall_skip", **meta,
+                                 "paywall_journal": _pw_name, "paywall_source": _pw_src,
+                                 "reason": "付费文献，补充链未命中，需用户上传 PDF"})
+
+        # 未勾选预印本替代的付费文献：完全跳过（不发任何请求、不占配额）
+        if _pw_skip_default and cached is None:
+            _pw_name = _pw.get("journal") or "已知付费期刊"
+            r = {"title": title, "doi": doi, "gate": "paywall_skip",
+                 "reason": "付费文献，补充链未命中，需用户上传 PDF",
+                 "paywall_journal": _pw_name, "paywall_source": _pw.get("source") or ""}
+            fetch_log.append(r); needs_upload.append(r)
+            per_doc[i] = {"index": i, "title": title, "doi": doi,
+                          "status": "needs_upload", "reason": r["reason"],
+                          "pdf": None, "rows": [], "n_tworows": 0,
+                          "paywall_skip": True, **r, **_dt_anno}
+            if _ck:
+                cache_writes.append({"key": _ck, "title": title, "doi": doi,
+                                     "status": "paywalled", "gate": "paywall_skip",
+                                     "reason": r["reason"], "source": "journal_rule"})
+            n_cache_hit += 1
+            continue
 
         # 仅抽本地已下载：无 PDF 的篇目不排队、不进入实时抽取列表；
         # 仍记入 per_doc(status=needs_upload) 与 needs_upload，供 done 后「待上传」面板展示与补传。
         if cached_only and cached is None:
             r = {"title": title, "doi": doi, "gate": "no_local_pdf",
-                 "reason": "本地无已下载 PDF，本次仅抽本地已下载篇目（待上传的请在下方列表补传后重跑）"}
+                 "reason": "本地无 PDF，需上传后重跑"}
             fetch_log.append(r); needs_upload.append(r)
             per_doc[i] = {"index": i, "title": title, "doi": doi, "status": "needs_upload",
                           "reason": r["reason"], "pdf": None, "rows": [],
@@ -2565,49 +4249,100 @@ def a4_stream(studies, screened, pdf_dir=None, max_attempts=12,
 
         if not cand:
             r = {"title": title, "doi": doi, "gate": "no_candidate",
-                 "reason": "通过相关性门控但无下载入口（无 PMID/DOI/直链），需用户上传 PDF"}
+                 "reason": "无下载入口，需用户上传 PDF"}
             fetch_log.append(r); needs_upload.append(r)
             per_doc[i] = {"index": i, "title": title, "doi": doi, "status": "needs_upload",
                           "reason": r["reason"], "pdf": None, "rows": [],
                           "n_tworows": 0, **_dt_anno}
-            yield _emit({"event": "failed", **meta, **r})
+            terminal_batch.append(_emit({"event": "failed", **meta, **r}))
             continue
 
         if cached is None:
+            # 2026-12-10：已知不可下载（付费墙 / 查不到 / 其它失败）且结论未过期 →
+            # 直接给结论，**不发请求、不消耗配额**。这是「减少反复无效请求」的核心：
+            # 上一轮已判定付费墙的文献，本轮连一次 HTTP 都不发。
+            # ⚠️ 例外：候选已是预印本入口（用户开了「预印本替代」）时必须放行 ——
+            #   旧结论是「正式版付费墙」，而预印本是完全不同的一条获取路径。
+            _bypass_cache = (_cd_status == "paywalled"
+                             and _cand_is_preprint(cand))
+            if _cd_valid and _cd_status in ("paywalled", "not_found", "failed") \
+                    and not _bypass_cache:
+                r = {"title": title, "doi": doi,
+                     "gate": "cache_" + str(_cd_status),
+                     "reason": ("付费文献，补充链未命中，需用户上传 PDF" if _cd_status == "paywalled"
+                               else "下载失败/非真 PDF，需用户上传 PDF"),
+                     "cache_hit": True}
+                fetch_log.append(r); needs_upload.append(r)
+                per_doc[i] = {"index": i, "title": title, "doi": doi,
+                              "status": "needs_upload", "reason": r["reason"],
+                              "pdf": None, "rows": [], "n_tworows": 0,
+                              "cache_hit": True, **_dt_anno}
+                n_cache_hit += 1
+                terminal_batch.append(_emit({"event": "cached_blocked", **meta, **r}))
+                continue
             # 配额按「实际发起下载数」计（缓存复用不消耗；付费墙/网络失败不消耗），
             # 确保可下载的 OA 论文不被饿死
             if n_fetch >= max_attempts:
+                # 2026-12-10（用户裁定）：单轮上限 12 → 20。理由：单轮请求过多会被
+                # 出版商侧限流甚至封 IP，反而拖慢整体；配合结论缓存后，被挡下的篇目
+                # 下一轮可直接复用结论，不会重复打收费端。上限只计「真实发起下载」，
+                # 缓存复用 / 已知不可下载 / 付费墙失败都不占额度。
                 r = {"title": title, "doi": doi, "gate": "quota_deferred",
-                     "reason": f"已达 max_attempts={max_attempts} 篇实际下载，其余通过门控者留待下一轮"}
+                     "reason": "已达单轮下载上限；重跑即自动续下，无需重新检索"}
                 fetch_log.append(r)
                 per_doc[i] = {"index": i, "title": title, "doi": doi, "status": "deferred",
                               "reason": r["reason"], "pdf": None, "rows": [],
                               "n_tworows": 0, **_dt_anno}
-                yield _emit({"event": "deferred", **meta, **r})
+                terminal_batch.append(_emit({"event": "deferred", **meta, **r}))
                 continue
             n_fetch += 1
-            work.append((i, s, cand, os.path.join(pdf_dir, _pdf_stem(s) + ".pdf"), None))
+            work.append((i, s, cand, os.path.join(pdf_dir, _pdf_stem(s) + ".pdf"),
+                         None, _preprint_only))
         else:
-            work.append((i, s, cand, cached, cached))
+            work.append((i, s, cand, cached, cached, False))
+
+    # 2026-12-17：终态篇目一次成批下发，前端一次渲染多行（不再逐条跳）。
+    # 数据都在阶段 0 批量查询时已拿到，此处只是集中 emit。
+    if terminal_batch:
+        yield _emit({"event": "terminal_batch", "items": terminal_batch,
+                     "count": len(terminal_batch)})
 
     # ── 阶段 2：下载 + 抽取（并发执行，按 index 顺序产出事件与结果）
+    def _cancel_item(item):
+        """用户中断后未提交下载的篇目：产出 deferred 结果，不消耗配额、不发请求。
+
+        已缓存/已落盘的 PDF 仍透出（pdf=cached），用户可直接取走；无 PDF 的篇目
+        标 deferred，重跑时靠缓存续下（不重复下载已完成的）。
+        """
+        i, s, cand, out_path, cached = item[:5]
+        title, doi = s.get("title") or "", s.get("doi")
+        reason = "已中断下载；重跑即自动续下"
+        out = {"event": "deferred", "status": "deferred", "gate": "user_cancelled",
+               "reason": reason, "pdf": cached, "rows": [], "n_rows": 0, "n_tworows": 0}
+        return i, out, []
+
     def _run(item):
-        i, s, cand, out_path, cached = item
+        i, s, cand, out_path, cached = item[:5]
+        _preprint_only = bool(item[5]) if len(item) > 5 else False
         title, doi = s.get("title") or "", s.get("doi")
         base = {"index": i, "total": total, "title": title, "doi": doi}
         try:
-            if cached:
+            if _preprint_only and not cached:
+                # 付费期刊：只找开放副本（OA/预印本），不碰出版商直链与 coze 救援
+                out, evs = _a4_fetch_one_legal_copy_only(s, out_path, pdf_extractor)
+                evs = [{**e, **base} for e in evs]
+            elif cached:
                 evs = [{"event": "cached", "pdf": cached, **base}]
                 if pdf_extractor is not None:
                     evs.append({"event": "extracting", "pdf": cached, **base})
-                rows, tworows, n_cand, err, cands, doc_info = _a4_extract_pdf(cached, pdf_extractor)
+                rows, tworows, n_cand, err, cands, doc_info = _extract_pdf_pooled(cached, pdf_extractor)
                 if pdf_extractor is None:
                     out = {"event": "downloaded_no_extract", "status": "downloaded_no_extract",
                            "gate": "pass_downloaded", "reason": "PDF 已下载，待补抽取",
                            "pdf": cached, "rows": [], "n_rows": 0, "n_tworows": 0}
                 elif err:
                     out = {"event": "failed", "status": "needs_upload", "gate": "extract_fail",
-                           "reason": f"PDF 已缓存但抽取失败：{err}",
+                           "reason": "PDF 抽取失败，需人工复核",
                            "pdf": cached, "rows": [], "n_rows": 0, "n_tworows": 0}
                 # 类型不再构成排除分支（2026-09-10 规则）：缓存分支与下载路径行为一致，
                 # 同一篇 PDF 首轮/重跑结论相同。类型只经 doc_type 标注透出。
@@ -2622,17 +4357,46 @@ def a4_stream(studies, screened, pdf_dir=None, max_attempts=12,
                 evs = [{**e, **base} for e in evs]
         except Exception as e:  # noqa: BLE001 — 单篇异常不得拖垮整批
             out = {"event": "failed", "status": "needs_upload", "gate": "worker_error",
-                   "reason": f"处理异常：{type(e).__name__}: {e}",
+                   "reason": "处理异常，需用户上传 PDF",
                    "pdf": None, "rows": [], "n_rows": 0, "n_tworows": 0}
             evs = []
+        # 付费期刊诊断（ct-base 共享判定）：随结果透出供审计，不改 gate/status。
+        try:
+            _pw = _paywall_diagnose(s)
+            if _pw:
+                out["_paywall"] = _pw
+        except Exception:  # noqa: BLE001
+            pass
         return i, out, evs
 
     nw = max(1, int(workers or 1))
-    results = ((_run(it) for it in work) if nw == 1 else _ordered_parallel(work, nw, _run))
+    # 2026-12-14：串行/并发两路都接中断。并发用滑动窗口 + cancel_ev 停止提交新任务；
+    # 串行用生成器逐项检查（中断后剩余篇目走 _cancel_item，不再实际下载）。
+    if nw == 1:
+        def _serial_results():
+            for it in work:
+                if _is_download_cancelled(ev):
+                    yield _cancel_item(it)
+                else:
+                    yield _run(it)
+        results = _serial_results()
+    else:
+        results = _ordered_parallel(work, nw, _run, cancel_ev=ev, on_cancel=_cancel_item)
     for i, out, evs in results:
         s = studies_list[i]
         sc = scr_by_key.get(_key(s)) or {}
         title, doi = s.get("title") or "", s.get("doi")
+        # 付费期刊诊断字段（ct-base 共享判定）：随 fetch_log / per_doc / 事件透出，
+        # 供审计与「为何走慢路径/为何需上传」的可解释性，不参与任何下载/门控决策。
+        _pw = out.pop("_paywall", None) or {}
+        pw_field = ({"paywall_journal": _pw.get("paywall_journal"),
+                     "paywall_tier": _pw.get("paywall_tier"),
+                     "paywall_matched_by": _pw.get("paywall_matched_by")}
+                    if _pw.get("paywall_journal") else {})
+        if _pw.get("oa_override"):
+            pw_field["oa_override"] = True
+        if _pw.get("oa_signal"):
+            pw_field["oa_signal"] = True
         # 文献类型：**只读 A3 裁决表的权威值**（人工确认优先，其次规则预填）。
         # A4 不再自行判定类型；抽取层自己探测到的类型只作提示词（detected），
         # 与确认值不一致时显式提示，绝不改变裁决。
@@ -2662,17 +4426,27 @@ def a4_stream(studies, screened, pdf_dir=None, max_attempts=12,
             fetch_log.append({"title": title, "doi": doi, "gate": "pass_downloaded",
                               "pdf": pdf, "n_rows": len(rows), "n_tworows": len(tworows),
                               "n_candidates": out.get("n_candidates", 0),
-                              **({"cached": True} if out.get("cached") else {})})
+                              **({"cached": True} if out.get("cached") else {}),
+                              **pw_field})
         elif out["status"] == "downloaded_no_extract":
             n_dl += 1
             fetch_log.append({"title": title, "doi": doi, "gate": "pass_downloaded", "pdf": pdf,
                               "n_rows": 0, "n_tworows": 0, "n_candidates": 0,
-                              "note": "PDF 已落盘，但缺 PDF 抽取库，待人工/环境补抽取"})
+                              "note": "PDF 已落盘，但缺 PDF 抽取库，待人工/环境补抽取",
+                              **pw_field})
+        elif out["status"] == "deferred" and out.get("gate") == "user_cancelled":
+            # 2026-12-14 用户中断：未下载的篇目记为 deferred（等待续下），不是
+            # "需用户上传"，不进 needs_upload；已缓存/已落盘的 PDF 仍透出供取走。
+            r = {"title": title, "doi": doi, "gate": "user_cancelled",
+                 "reason": out.get("reason"), **({"pdf": pdf} if pdf else {}),
+                 **pw_field}
+            fetch_log.append(r)
         else:
             # 无 excluded_review 分支（2026-09-10 起）：类型不再产生排除状态，
             # 走到这里的只有"下载/抽取失败 → 需补传"。
             r = {"title": title, "doi": doi, "gate": out.get("gate", "failed"),
-                 "reason": out.get("reason"), **({"pdf": pdf} if pdf else {})}
+                 "reason": out.get("reason"), **({"pdf": pdf} if pdf else {}),
+                 **pw_field}
             fetch_log.append(r); needs_upload.append(r)
         per_doc[i] = {"index": i, "title": title, "doi": doi, "status": out["status"],
                       "reason": out.get("reason"), "pdf": pdf, "rows": rows,
@@ -2688,7 +4462,11 @@ def a4_stream(studies, screened, pdf_dir=None, max_attempts=12,
                       "is_review": is_review_eff,
                       # 是否真正纳入由 A3 裁决表决定，A4 不再据此排除
                       "included": True,
-                      **({"cached": True} if out.get("cached") else {})}
+                      **({"cached": True} if out.get("cached") else {}),
+                      **({"legal_copy": True} if out.get("legal_copy") else {}),
+                      **({"paywall_skip": True}
+                         if out.get("gate") == "paywall_no_legal_copy" else {}),
+                      **pw_field}
         # 抽取层与 A3 确认值不一致 → 提示词（不改裁决，不回写类型）
         if dt_confirmed and dt_detected and dt_detected != dt_confirmed:
             per_doc[i]["doc_type_notice"] = (
@@ -2704,7 +4482,85 @@ def a4_stream(studies, screened, pdf_dir=None, max_attempts=12,
         yield _emit({"event": out["event"], "index": i, "total": total, "title": title,
                      "doi": doi, "gate": out.get("gate"), "reason": out.get("reason"),
                      "pdf": pdf, "n_rows": len(rows), "n_tworows": n_tworows,
-                     **({"cached": True} if out.get("cached") else {})})
+                     **({"cached": True} if out.get("cached") else {}),
+                     **pw_field})
+
+        # 2026-12-10：收集本轮结论 → 阶段 2 结束批量写回远端缓存。
+        # 只记「有实质结论」的篇目；本轮被缓存挡下的篇目已 continue，不进这里。
+        _wck = _study_cache_key(s)
+        if _wck:
+            def _fail_status(_o):
+                import pdf_fetch_cache as _p
+                return _p.classify_failure(_o.get("reason"), _o.get("gate"))
+
+            _st = out.get("status")
+            if _st in ("extracted", "downloaded_no_extract"):
+                # 来源判定（决定 status 与失效策略）：
+                #   preprint = 经预印本入口取到（成功类，永久有效）
+                #   upload   = 本地已存在（上一轮下载过 / 用户补传 / 共享库还原）
+                #   oa       = 本轮真实下载
+                # 注意 record() 是 upsert：本地已有 PDF 而库里还停在 paywalled 时，
+                # 这里会把它覆盖成成功类 —— 即「用户补传/别的技能上传后自动改写结论」。
+                # 2026-12-14：付费文献的开放副本是补充链现找的，原始候选
+                # （('doi', ...)）不是预印本 URL → 必须看 legal_copy 标记，
+                # 否则会被误标成 downloaded/oa，掩盖真实来源。
+                _is_pp = (not out.get("cached")) and (
+                    bool(out.get("legal_copy"))
+                    or _cand_is_preprint(_pick_candidate(s)))
+                cache_writes.append({
+                    "key": _wck, "title": title, "doi": doi,
+                    "status": "preprint" if _is_pp else "downloaded",
+                    "gate": out.get("gate"),
+                    "source": "preprint" if _is_pp
+                              else ("upload" if out.get("cached") else "oa"),
+                    "pdf_local": pdf,
+                })
+            elif _st == "needs_upload" and out.get("gate") == "extract_fail":
+                cache_writes.append({
+                    "key": _wck, "title": title, "doi": doi,
+                    "status": "extract_failed", "gate": "extract_fail",
+                    "reason": out.get("reason"), "pdf_local": pdf,
+                })
+            elif _st == "needs_upload":
+                cache_writes.append({
+                    "key": _wck, "title": title, "doi": doi,
+                    "status": _fail_status(out), "gate": out.get("gate"),
+                    "reason": out.get("reason"),
+                })
+
+    # ── 阶段 3：批量写回结论缓存（2026-12-10）────────────────────────────
+    # 真实下载成功的篇目：先把本体推共享库（让其它 ct- 技能也能直接取用，反之亦然），
+    # 拿到 ref_id 后连同结论一起入库；失败/抽取失败的只记结论，不推本体。
+    # 整段静默容错 —— 缓存写失败绝不能影响下载结果本身。
+    if cache_conn is not None and cache_writes:
+        try:
+            for w in cache_writes:
+                # 2026-12-14 修复：所有「成功且有本地 PDF」的结论都要推本体入库，
+                # 不止 status=="downloaded"——预印本（preprint）也是合法开放本体，
+                # 之前因状态字符串不匹配被永久漏入库。
+                if (w.get("status") in ("downloaded", "preprint", "uploaded")
+                        and w.get("pdf_local")):
+                    w["pdf_ref_id"] = _publish_pdf_to_shared(
+                        {"doi": w.get("doi"), "title": w.get("title"),
+                         "pmid": None, "year": None, "journal": None},
+                        w["pdf_local"])
+            _cache_flush(cache_conn, cache_writes)
+        except Exception:
+            pass
+
+    # 2026-12-14：真实撞墙的文献 → 期刊入库（清单外期刊首次撞墙即登记）。
+    # 只对 classify_failure == paywalled 的结论生效；OA 覆盖/OA 信号由
+    # _register_paywall 内部二次拦截。整段静默，不影响本轮结果。
+    try:
+        if cache_writes:
+            studies_by_key = {_study_cache_key(s): s for s in studies_list}
+            for w in cache_writes:
+                if w.get("status") != "paywalled":
+                    continue
+                _register_paywall(studies_by_key.get(w.get("key")) or {},
+                                  reason=w.get("reason") or "paywalled")
+    except Exception:
+        pass
 
     result = {
         "extracted_rows": extracted_rows,
@@ -2720,14 +4576,29 @@ def a4_stream(studies, screened, pdf_dir=None, max_attempts=12,
         # 计数，不必前端再遍历 per_doc。failed = 抓取失败、需人工处理；needs_upload = 需补传。
         "n_failed": sum(1 for d in per_doc if d.get("status") == "failed"),
         "n_needs_upload": len(needs_upload),
+        # 2026-12-11：裁决后过滤篇目（status=skip）。此前概览只列下载去向，
+        # 漏掉这部分导致各项之和小于 n_screened（实测 2+0+20+23=45，差 18）。
+        "n_skipped": sum(1 for d in per_doc if d and d.get("status") == "skip"),
+        # 2026-12-09：达配额未下载篇目（status=deferred）。此前概览只有前 4 项，
+        # 用户看到 58 待下载却只报 12 篇结果，实为 deferred 未计入 → 数字对不上。
+        "n_deferred": sum(1 for d in per_doc if d.get("status") == "deferred"),
+        # 2026-12-10：结论缓存命中统计 + 单轮上限（前端「下载概览」据此解释流量控制）
+        "n_cache_hit": n_cache_hit,
+        "max_attempts": max_attempts,
+        "cache_enabled": cache_conn is not None,
         "_dep_note": _dep_note,
+        # 2026-12-14：本轮是否被用户中断（前端据此提示"已保留已下载 PDF，可续下"）
+        "interrupted": _is_download_cancelled(ev),
     }
-    yield _emit({"event": "done", "result": result})
+    yield _emit({"event": "done", "result": result, "interrupted": result["interrupted"]})
+    # 流结束即注销当前下载标志，避免影响下一轮（下一轮 begin 也会覆盖，双保险）
+    end_download()
 
 
-def a4_auto_fetch_and_extract(studies, screened, pdf_dir=None, max_attempts=12,
+def a4_auto_fetch_and_extract(studies, screened, pdf_dir=None, max_attempts=20,
                               inclusion_hints=None, email=None, on_a4_event=None,
-                              workers=4, pdf_cache_map=None):
+                              workers=4, pdf_cache_map=None,
+                              include_preprint_fallback=False):
     """A3 摘要门控 → 自动落盘 OA 全文 PDF → pdf_extractor 抽取 2×2 表（同步封装）。
 
     消费 a4_stream 至 done，返回完整结果 dict（与原实现行为一致）。
@@ -2738,7 +4609,8 @@ def a4_auto_fetch_and_extract(studies, screened, pdf_dir=None, max_attempts=12,
     last = None
     for ev in a4_stream(studies, screened, pdf_dir=pdf_dir, max_attempts=max_attempts,
                         inclusion_hints=inclusion_hints, email=email, workers=workers,
-                        pdf_cache_map=pdf_cache_map):
+                        pdf_cache_map=pdf_cache_map,
+                        include_preprint_fallback=include_preprint_fallback):
         if on_a4_event:
             try:
                 on_a4_event(ev)
@@ -2781,6 +4653,47 @@ def a4_get_result(session_path):
     sess = FullflowSession.load(session_path)
     ff = (sess.data.get("last_view") or {}).get("fullflow") or {}
     return (ff.get("await") or {}).get("a4_result")
+
+
+def a4_rows_for_commit(result, effect_type=None):
+    """把审核后的 A4 结果组装成 Block B 可用的 extracted_rows（2026-12-10）。
+
+    数据提取 tab 提交时的唯一口径：只取 included != False 的篇目；每篇的 rows 里
+    2×2 完整的行直接进（TE/seTE 齐全时一并带上），否则退回仅有 TE/seTE 的行。
+    前端单元格可能回传字符串，这里统一转数值；转不动的按缺失处理（该行降级或丢弃）。
+    返回 [] 表示审核后没有任何可用数据，调用方应提示用户而不是推进流程。
+    """
+    def _num(v, cast):
+        if v is None or v == "":
+            return None
+        try:
+            return cast(float(v))
+        except (TypeError, ValueError):
+            return None
+
+    rows = []
+    for d in (result or {}).get("per_doc") or []:
+        if not isinstance(d, dict) or d.get("included") is False:
+            continue
+        title = (d.get("title") or "").strip()
+        for r in (d.get("rows") or []):
+            if not isinstance(r, dict):
+                continue
+            ai, bi = _num(r.get("ai"), int), _num(r.get("bi"), int)
+            ci, di = _num(r.get("ci"), int), _num(r.get("di"), int)
+            te, sete = _num(r.get("te"), float), _num(r.get("sete"), float)
+            nm = r.get("study") or title or "未命名研究"
+            if None not in (ai, bi, ci, di):
+                nr = {"study": nm, "ai": ai, "bi": bi, "ci": ci, "di": di}
+                if te is not None and sete is not None:
+                    nr["TE"], nr["seTE"] = te, sete
+                if r.get("measure"):
+                    nr["measure"] = r["measure"]
+                rows.append(nr)
+            elif te is not None and sete is not None:
+                rows.append({"study": nm, "TE": te, "seTE": sete,
+                             "measure": r.get("measure") or (effect_type or "")})
+    return rows
 
 
 # ===========================================================================
@@ -3113,9 +5026,10 @@ def demo_raw_rows(effect_measure="OR"):
         return []
 
 
-def a3_pdf_download(studies, screened_studies, pdf_dir=None, max_attempts=12,
+def a3_pdf_download(studies, screened_studies, pdf_dir=None, max_attempts=20,
                     inclusion_hints=None, pdf_email=None, on_a4_event=None,
-                    workers=4, pdf_cache_map=None):
+                    workers=6, pdf_cache_map=None,
+                    include_preprint_fallback=False):
     """A3 — PDF 全文下载（独立阶段；2026-09-17 用户裁定从 A4 拆出）。
 
     只按 A2 裁决清单逐篇下载开放获取（OA）全文，**不做任何数据抽取**。
@@ -3139,6 +5053,7 @@ def a3_pdf_download(studies, screened_studies, pdf_dir=None, max_attempts=12,
             max_attempts=max_attempts, inclusion_hints=inclusion_hints,
             email=pdf_email, on_a4_event=on_a4_event,
             workers=workers, pdf_cache_map=pdf_cache_map,
+            include_preprint_fallback=include_preprint_fallback,
         )
     except Exception as e:  # noqa: BLE001 — 下载整段失败不得拖垮 Block A
         result = {
@@ -3327,9 +5242,9 @@ def a3_pdf_zip(session_path, out_path):
 
 
 def a4_data_extraction(screened_studies, extraction_table=None, studies=None,
-                       auto_fetch=False, auto_fetch_dir=None, max_attempts=12,
+                       auto_fetch=False, auto_fetch_dir=None, max_attempts=20,
                        inclusion_hints=None, pdf_email=None, on_a4_event=None,
-                       workers=4, pdf_cache_map=None):
+                       workers=6, pdf_cache_map=None):
     # 🔴 红线闸：效应量/事件数等关键字段须人工核验放行方可进 Block B
     nha = {
         "type": "approve",
@@ -3376,6 +5291,7 @@ def a4_data_extraction(screened_studies, extraction_table=None, studies=None,
             "extracted_rows_review": af["extracted_rows_review"],
             "n_screened": af["n_screened"],
             "n_passed": af["n_passed"],
+            "n_skipped": af.get("n_skipped", 0),
             "n_downloaded": af["n_downloaded"],
             "n_extracted": af["n_extracted"],
             "needs_user_upload": af["needs_user_upload"],
@@ -3506,16 +5422,23 @@ def picos_dict_to_query(picos):
 
 
 def _translate_topic_authoritative(text):
-    """A2 检索式翻译（关联 ct-base 权威 kw_localize，不重复造轮子）。
+    """A2 检索式翻译（2026-12-09 修：改为与选题评估同源的自动翻译优先）。
 
-    ct-base 规范（references/bilingual_retrieval.md）：中文输入 → 各源「翻译前置，
-    对照表优先 + miss 外接翻译 API 兜底」。本函数复用 ct-base/scripts/kw_localize.py
-    的 localize_with_fallback：先查策展双语对照表（term_map），整句未译干净时
-    走 online_translate 兜底（MyMemory 无密钥，可被 CT_TRANSLATE_ONLINE=0 关闭）。
+    旧实现只用 ct-base kw_localize（策展对照表 + MyMemory 无密钥在线兜底），
+    对完整中文研究主题经常翻不干净 → 残留中文 → 提示用户手填，这正是
+    「检索式未完整翻译」告警的根因。用户裁定：应与「选题评估」的自动翻译
+    操作方式一致——那里走 topic_translate.translate_to_english（WorkBuddy 本机
+    OpenAI 兼容端点，LongCat-2.5 / hy4-flash），实测能翻出干净英文。
+
+    新优先级：
+      1. 已是英文/空 → 原样（无 CJK，无需翻译）；
+      2. topic_translate 自动翻译（与选题评估同源，首选）→ 干净英文即用；
+      3. 失败则回落 ct-base kw_localize（对照表 + 在线兜底）；
+      4. 两者都失败 → 如实标注未译残留，提示人工补全（绝不静默送中文去检索）。
 
     产出干净英文 query 传给 ct-literature —— 其收到纯英文后内部 topic_translator
     原样短路（无双重翻译、前后一致），从而多源（OpenAlex + Europe PMC 等）都能
-    命中。返回 strategy dict 供 A2 面板如实展示（含未译残留与翻译来源）。
+    命中。strategy dict 供 A2 面板如实展示（含未译残留与翻译来源）。
     """
     strategy = {
         "raw_topic": text,
@@ -3527,65 +5450,101 @@ def _translate_topic_authoritative(text):
     }
     if not text:
         return strategy
+
+    def _cjk(s):
+        return re.findall(r"[\u4e00-\u9fff]+", s or "")
+
+    # 已是英文（无 CJK）→ 无需翻译，直接作为检索式
+    if not _cjk(text):
+        strategy["source"] = "as-is"
+        return strategy
+
+    # ① 首选：topic_translate（与选题评估 topic_help 同源的 LLM 自动翻译）
+    try:
+        import topic_translate as _tt  # noqa: PLC0415
+        _reason = {}
+        _en = (_tt.translate_to_english(text, reason_out=_reason) or "").strip()
+        if _en and not _cjk(_en):
+            strategy["translated_query"] = _en
+            strategy["source"] = "auto"
+            strategy["translation_hits"] = [
+                "自动翻译（topic_translate，与选题评估同源 LLM）→ 干净英文检索式"]
+            return strategy
+        _tt_reason = str(_reason.get("reason") or "未产出合规英文")
+    except Exception as _e:  # noqa: BLE001 - 翻译不可用 → 回落 kw_localize
+        _tt_reason = "%s: %s" % (type(_e).__name__, _e)
+
+    # ② 兜底：ct-base kw_localize（策展对照表 + MyMemory 在线兜底）
     _kw_dir = _kw_localize_scripts_dir()
     try:
         if _kw_dir not in sys.path:
             sys.path.insert(0, _kw_dir)
         import kw_localize as _k  # noqa: PLC0415  (ct-base 权威实现)
-    except Exception as _e:  # noqa: BLE001  (skill 缺失/import 失败 → 原样放行，不阻断)
-        # 不阻断检索，但**必须如实标注**（2026-09-17 修复）：原文本含中文却未经翻译，
-        # 就不是「完整翻译」。旧实现直接返回初始值 fully_translated=True，把
-        # 「中文检索式原样送国际库 → 命中偏少」这条漏检路径**伪装成正常**。
-        strategy["translation_hits"] = [
-            "检索式翻译模块不可用（%s）—— 请自行翻译为英文检索词：在下方"
-            "「优化翻译后检索式」填入英文后重跑检索，否则中文词送境外库会明显漏检。" % _e]
-        residual = re.findall(r"[\u4e00-\u9fff]+", text)
-        if residual:
-            strategy["untranslated"] = residual
-            strategy["fully_translated"] = False
-        return strategy
-    en, source = _k.localize_with_fallback(text, "en")
-    strategy["translated_query"] = en
-    strategy["source"] = source
-    residual = re.findall(r"[\u4e00-\u9fff]+", en)
-    if residual:
-        # 仍含中文 → 未译干净（source 应为 miss 或兜底 API 亦失败），如实标注待人工补全
+        en, source = _k.localize_with_fallback(text, "en")
+        strategy["translated_query"] = en
+        strategy["source"] = source
+        residual = _cjk(en)
+        if not residual:
+            if source == "online":
+                strategy["translation_hits"] = [
+                    "topic_translate 未成功（%s）；已由 ct-base 在线兜底翻译" % _tt_reason]
+            elif source == "term_map":
+                strategy["translation_hits"] = [
+                    "topic_translate 未成功（%s）；已由本地策展对照表命中" % _tt_reason]
+            else:
+                strategy["translation_hits"] = ["自动翻译完成（kw_localize）"]
+            return strategy
+        # kw_localize 也留中文残留
         strategy["untranslated"] = residual
         strategy["fully_translated"] = False
         strategy["translation_hits"] = [
-            "本地对照表未命中、外接翻译 API 也未兜底成功 —— 请自行翻译为英文检索词："
-            "在下方「优化翻译后检索式」填入英文后重跑检索（残留中文送境外库会漏检）。"]
-    elif source == "online":
-        strategy["translation_hits"] = ["本地对照表未收全 → 外接翻译 API 兜底（ct-base "
-                                        "bilingual_retrieval.md 规范）"]
-    elif source == "term_map":
-        strategy["translation_hits"] = ["本地策展对照表（term_map）命中"]
+            "自动翻译未译干净（topic_translate：%s；kw_localize 残留 %s）—— "
+            "请自行翻译为英文检索词：在下方「优化翻译后检索式」填入英文后重跑检索。"
+            % (_tt_reason, "、".join(residual))]
+    except Exception as _e:  # noqa: BLE001 - 两者都不可用 → 如实标注
+        strategy["untranslated"] = _cjk(text)
+        strategy["fully_translated"] = False
+        strategy["translation_hits"] = [
+            "自动翻译模块均不可用（topic_translate：%s；kw_localize：%s）—— "
+            "请自行在「优化翻译后检索式」填入英文后重跑。" % (_tt_reason, _e)]
     return strategy
 
 
 #: A2 判定口径（用户裁定 2026-09-10）：**只要核心二源均返回数据即视为 ok**。
 #: 其余源（bioRxiv / arXiv / Semantic Scholar 无 key 跳过、第三方限流 429 等）缺失
 #: 不再把整体降级为 error，也不触发菜单告警——它们的缺位属已知常态噪声。
-CORE_SOURCES = ("OpenAlex", "EuropePMC")
+#: **2026-12-14 随默认源一并改为 OpenAlex + PubMed**：判定口径必须与 DEFAULT_SOURCES
+#: 同步，否则默认只跑 PubMed 时会因「EuropePMC 缺失」恒报 search_status != ok。
+CORE_SOURCES = ("OpenAlex", "PubMed")
 
 #: 用户未显式指定时的**默认检索集**（2026-10-26 用户裁定：Cochrane 默认不选中）。
 #: 与 CORE_SOURCES 的区别：CORE_SOURCES 是 search_status 的判定口径（核心二源齐 → ok），
-#: 不随默认值漂移；DEFAULT_SOURCES 只是「没配置时查哪些库」。文献检索默认只查原始研究，
-#: 故默认两源 OpenAlex + EuropePMC；Cochrane（纯综述库）需用户在「文献准备」首页显式勾选，
-#: 勾选时 _normalize_sources_for_search 会自动补 EuropePMC 并强制纳入综述类型。
-DEFAULT_SOURCES = ("OpenAlex", "EuropePMC")
+#: 不随默认值漂移；DEFAULT_SOURCES 只是「没配置时查哪些库」。文献检索默认只查原始研究。
+#: **2026-12-14 用户裁定（A 方案）**：默认两源由 OpenAlex + EuropePMC 改为
+#: **OpenAlex + PubMed**。依据：① 当天实测同一主题 PubMed 0.3–1.5s / EPMC 10–41s
+#: 且间歇 503；② 原注释「PubMed 并入 EuropePMC、非独立可检索源」的前提不成立——
+#: NCBI E-utilities 是完全独立的基础设施，自带 MEDLINE 与 CDSR 两条通道；
+#: ③ EPMC 与 PubMed 的计数差异来自检索字段（EPMC 默认全文匹配 17,616 vs
+#: TITLE_ABS 限定 4,793 vs PubMed 4,804），不是覆盖差异。
+#: Europe PMC 降为补位源：ct-literature 的 --europepmc-backup 在 PubMed 无果时补跑；
+#: 勾选 Cochrane 时仍自动补入 EuropePMC（见 _normalize_sources_for_search，
+#: EPMC 的 CDSR 期刊过滤实测覆盖 5 条 vs PubMed [ta] 1 条，专项场景保留优势）。
+#: Cochrane（纯综述库）需用户在「文献准备」首页显式勾选，勾选时自动强制纳入综述类型。
+DEFAULT_SOURCES = ("OpenAlex", "PubMed")
 
 # A1 选题阶段「检索数据源」可选池（规范化名）。
 # 单一真源 = ct-literature `adapters/fetch_coze_unified._SOURCE_DISPLAY`（6 个走 Coze/
 # 本地 fetch 的源）；此处保持一致（flow_menu.expected_sources 有同步断言）。
-# ⚠️ 2026-09-11 更正：早先的 ("PubMed","Cochrane","WebOfScience","Scopus") 是错的——
-#   · PubMed 并入 EuropePMC（MEDLINE/PMC 索引），非独立可检索源；
-#   · Cochrane 只是 EuropePMC 的 journal-filter 子模式（ct-literature `--cochrane`），
-#     不是独立源；
-#   · Web of Science / Scopus 需授权 API，ct-literature 不支持。
+# ⚠️ 历史注释（2026-09-11）：「PubMed 并入 EuropePMC、非独立可检索源」
+#   —— **2026-12-14 已推翻**：实测 NCBI E-utilities 与 ebi.ac.uk 是两套完全独立的
+#   基础设施，PubMed 自带 MEDLINE + CDSR 双通道，0.3–1.5s 返回；而 EPMC 10–41s、
+#   间歇 503。故把 PubMed 补回可选池，并设为默认核心源。
+#   Cochrane 仍不是独立库——它是 EPMC 的 journal-filter 子模式（ct-literature
+#   `--cochrane`），由勾选联动逻辑单独处理；Web of Science / Scopus 需授权 API，
+#   ct-literature 不支持。
 # 另有本地专属模式（非 Coze 源，未列入本池）：PROSPERO（`--with-prospero`，token-gated）、
 # Guidelines（`--with-guidelines`，需预构建本地语料库）。
-AVAILABLE_SOURCES = ("OpenAlex", "EuropePMC", "bioRxiv", "medRxiv",
+AVAILABLE_SOURCES = ("OpenAlex", "PubMed", "EuropePMC", "bioRxiv", "medRxiv",
                      "SemanticScholar", "arXiv")
 
 
@@ -3627,10 +5586,14 @@ def _src_key(name):
 #: （实测：by_source={'openalex':13,'europepmc':3} 被判 error，实际检索成功）。
 # NOTE: meta 域专属来源归一表——故意与 lit_norm_core._SOURCE_CANON 不同步。
 # 来源宇宙来自 AVAILABLE_SOURCES（meta 专用），且空值归 "unknown"；非漂移。
+# **2026-12-14 关键修正**：`pubmed` 原先归并为 "EuropePMC"（当时的理由是"PubMed
+# 已被 EPMC 覆盖"）。默认源改为 OpenAlex + PubMed 后，若仍把 PubMed 命中合并到
+# EuropePMC 桶，`CORE_SOURCES` 里的 "PubMed" 将永远匹配不到 → search_status
+# 恒报"缺核心源"。故拆开：MEDLINE（PubMed 子集）→ PubMed，PMC 全文库→ EuropePMC。
 _SOURCE_CANON = {_src_key(n): n for n in AVAILABLE_SOURCES}
 _SOURCE_CANON.update({
-    "europepmc": "EuropePMC", "pubmed": "EuropePMC",
-    "medline": "EuropePMC", "pmc": "EuropePMC",
+    "europepmc": "EuropePMC", "pubmed": "PubMed",
+    "medline": "PubMed", "pmc": "EuropePMC",
     "semanticscholar": "SemanticScholar", "s2": "SemanticScholar",
 })
 
@@ -3641,6 +5604,140 @@ def _canon_source(src):
     if not s:
         return "unknown"
     return _SOURCE_CANON.get(_src_key(s), s)
+
+
+def _collect_source_queries(out_dir, strategy=None, year_from=None, year_to=None,
+                            study_design="all"):
+    """PRISMA 检索式留痕（2026-12-10）：采集 ct-literature 各源实际执行的查询串。
+
+    ct-literature 把每个源的 query / review_type / 年份窗写进 out_dir 下的
+    ``<source>.json``。该文件按目录共享、会被后跑覆盖，故必须在 A2 检索完成后
+    立即采集并写入会话 stage_result，导出时只读会话、不再依赖目录文件。
+    """
+    from datetime import datetime, timedelta, timezone
+    _names = ("openalex", "europepmc", "pubmed", "biorxiv", "medrxiv", "arxiv")
+    _captured = datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
+    _st = strategy or {}
+    rows = []
+    for _n in _names:
+        _p = os.path.join(out_dir or ".", _n + ".json")
+        if not os.path.isfile(_p):
+            continue
+        try:
+            with open(_p, "r", encoding="utf-8") as _f:
+                _d = json.load(_f)
+        except Exception:  # noqa: BLE001 —— 单个源输出损坏不影响其它源留痕
+            continue
+        if not isinstance(_d, dict):
+            continue
+        rows.append({
+            "source": _d.get("source") or _n,
+            "query": _d.get("query") or _st.get("translated_query") or "",
+            "review_type": _d.get("review_type") or study_design or "all",
+            "year_from": _d.get("year_from") if _d.get("year_from") is not None else year_from,
+            "year_to": _d.get("year_to") if _d.get("year_to") is not None else year_to,
+            "count": _d.get("count") if _d.get("count") is not None else (_d.get("hit_count") or 0),
+            "captured_at": _captured,
+        })
+    return rows
+
+
+def export_search_log_xlsx(session_path, out_path, lang="zh"):
+    """导出 PRISMA 检索式记录（2026-12-10）：每个数据库实际执行的检索串 +
+    归一化前后对照 + 检索日期 + 检索设置。数据全部取自会话，不重新联网。
+
+    返回 (out_path, n_sources)。
+    """
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font
+    from fullflow import FullflowSession
+
+    sess = FullflowSession.load(session_path)
+    st = _a2_stage_of(sess) or {}
+    sr = st.get("stage_result") or {}
+    strategy = sr.get("search_strategy") or {}
+    rows = sr.get("search_log") or []
+    nha = st.get("next_human_action") or {}
+    cov = nha.get("coverage") or {}
+    cfg = (sess.data.get("cfg") or {}) if isinstance(sess.data, dict) else {}
+    zh = not str(lang).startswith("en")
+    wb = Workbook()
+    ws = wb.active
+    ws.title = zh and "检索式记录" or "Search Log"
+    ws.column_dimensions["A"].width = 22
+    ws.column_dimensions["B"].width = 90
+    ws.column_dimensions["C"].width = 18
+    ws.column_dimensions["D"].width = 18
+    ws.column_dimensions["E"].width = 14
+    ws.column_dimensions["F"].width = 22
+
+    def _section(text):
+        r = ws.max_row + 1
+        c = ws.cell(r, 1, text)
+        c.font = Font(bold=True)
+        return r
+
+    def _kv(k, v):
+        r = ws.max_row + 1
+        ws.cell(r, 1, k)
+        ws.cell(r, 2, str(v if v is not None else "")).alignment = Alignment(wrap_text=True)
+
+    _section(zh and "一、会话与检索日期" or "1. Session and search date")
+    _kv(zh and "会话 ID" or "Session ID", sess.data.get("pipeline_id") or "")
+    _kv(zh and "研究主题" or "Topic", sess.data.get("topic") or "")
+    _kv(zh and "创建时间" or "Created", sess.data.get("created_at") or "")
+    _kv(zh and "检索日期/采集时间" or "Search date / captured",
+        (rows[0].get("captured_at") if rows else sess.data.get("updated_at")) or "")
+    _kv(zh and "检索指纹" or "Search fingerprint", sr.get("search_fingerprint") or "")
+    _kv(zh and "结果来源" or "Result source",
+        (zh and "复用上次检索" or "reused") if sr.get("_search_reused")
+        else (zh and "本次联网检索" or "live search"))
+
+    _section(zh and "二、检索式归一化前后对照" or "2. Query normalization")
+    _kv(zh and "原始主题" or "Original topic", strategy.get("raw_topic") or "")
+    _kv(zh and "提交给各源的通用串" or "Common query sent to sources",
+        strategy.get("translated_query") or "")
+    _norm = strategy.get("query_normalized") or {}
+    if _norm:
+        _kv(zh and "归一化前" or "Before normalization", _norm.get("raw") or "")
+        _kv(zh and "归一化后" or "After normalization", _norm.get("query") or "")
+        _kv(zh and "处理说明" or "Notes", "；".join(_norm.get("notes") or []))
+    _kv(zh and "翻译/归一审计" or "Translation audit",
+        "；".join(strategy.get("translation_hits") or []))
+
+    _section(zh and "三、各数据库实际检索式" or "3. Actual query per database")
+    hdr = [zh and "数据源" or "Source", zh and "实际检索式" or "Actual query",
+           zh and "研究设计" or "Study design", zh and "起始年" or "From year",
+           zh and "截止年" or "To year", zh and "命中数" or "Hits"]
+    ws.append([])
+    for i, h in enumerate(hdr, 1):
+        c = ws.cell(ws.max_row, i, h)
+        c.font = Font(bold=True)
+    for row in rows:
+        ws.append([row.get("source") or "", row.get("query") or "",
+                   row.get("review_type") or "", row.get("year_from") or "",
+                   row.get("year_to") or "", row.get("count") or 0])
+        ws.cell(ws.max_row, 2).alignment = Alignment(wrap_text=True)
+    if not rows:
+        ws.append(["", (zh and "无留痕：本次检索未产生各源输出文件"
+                        or "No log: no per-source output captured"), "", "", "", ""])
+
+    _section(zh and "四、检索设置" or "4. Search settings")
+    _kv(zh and "检索上限" or "Max results", cfg.get("max_results") or "")
+    _kv(zh and "起始年 / 截止年" or "From / to year",
+        "%s / %s" % (cfg.get("year_from") or "", cfg.get("year_to") or ""))
+    _kv(zh and "研究设计" or "Study design", cfg.get("study_design") or "all")
+    _kv(zh and "纳入综述" or "Include reviews", cfg.get("include_reviews"))
+    _kv(zh and "数据源" or "Sources", ",".join(strategy.get("sources") or cfg.get("sources") or []))
+    _kv(zh and "预印本回退" or "Preprint fallback", cfg.get("include_preprint_fallback"))
+    _kv(zh and "额外排除词" or "Extra exclusion terms",
+        strategy.get("exclusion_terms") or cfg.get("exclusion_terms") or "")
+    _kv(zh and "各源命中数" or "Hits by source",
+        "；".join("%s=%s" % (k, v) for k, v in sorted((cov.get("by_source") or {}).items())))
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
+    wb.save(out_path)
+    return out_path, len(rows)
 
 
 def _a2_coverage_nha(studies, outs2, card, max_results, year_from, strategy=None):
@@ -3700,10 +5797,15 @@ def _a2_coverage_nha(studies, outs2, card, max_results, year_from, strategy=None
     cli_note = ""
     if status != "ok" and search_ok:
         _res = (outs2[0].get("result") or {}) if outs2 and isinstance(outs2[0], dict) else {}
-        _why = (_res.get("exception") or _res.get("stderr")
-                or _res.get("error") or "unknown")
-        cli_note = (f"本地检索引擎异常（{_why}），结果已由云端检索回退补齐；"
-                    "如需本地复跑请检查网络后重试。")
+        if _res.get("local_script_missing"):
+            # 2026-12-12 S2：脚本未部署（确定场景，已跳过本地子进程）——与真实异常区分。
+            cli_note = ("本地 ct-literature 脚本未部署，已跳过本地执行、结果由云端检索补齐；"
+                        "如需启用本地引擎请通过运维补装脚本后重试。")
+        else:
+            _why = (_res.get("exception") or _res.get("stderr")
+                    or _res.get("error") or "unknown")
+            cli_note = (f"本地检索引擎异常（{_why}），结果已由云端检索回退补齐；"
+                        "如需本地复跑请检查网络后重试。")
     retracted = sum(1 for s in studies if isinstance(s, dict) and s.get("is_retracted"))
     params = (card or {}).get("params") or {}
     raw_topic = strategy.get("raw_topic") or params.get("topic")
@@ -3792,12 +5894,15 @@ def run_block_a(topic, max_results=50, year_from=None, debug=False,
                 out_dir=".", extraction_table=None, human_decision=None,
                 use_coze=False, pause_at=None,
                 inclusion_hints=None, auto_fetch=True, auto_fetch_dir=None,
-                max_attempts=12, pdf_email=None,
+                max_attempts=20, pdf_email=None,
                 override_query=None, a1_report_override=None,
                 override_screened=None, on_line=None,
                 on_a4_event=None, start_stage=None, cached_envelope=None,
                 workers=4, pdf_cache_map=None, include_reviews=False,
-                sources=None, pdf_dir=None, topic_en=None):
+                sources=None, pdf_dir=None, topic_en=None,
+                include_preprint_fallback=False,
+                year_to=None, study_design="all", exclusion_terms=None,
+                skip_a1=False):
     """本地优先 Block A 驱动器。返回与 run_pipeline 同构的 dict。
 
     - use_coze=False（默认）：A1/A3 走本地启发式，A2 走本地 ct-literature，A4 本地强执闸。
@@ -3863,7 +5968,14 @@ def run_block_a(topic, max_results=50, year_from=None, debug=False,
                          else _derive_inclusion_hints(topic))
                 a4_only = True
 
-    if not a4_only and start_stage != "A2":
+    # 2026-12-16 修「批准 A2 / 中断下载后继续下载 → 倒退回废弃的选题契约 A1 页」：
+    #   文献准备从 A2 起步的会话，A1 闸门永远不该出现。两条触发链都会让 A 块从头跑并软停 A1：
+    #     ① A2 带 revision（screened 裁决）批准 → start_stage=None；
+    #     ② 中断返回 / rewind 作废 A2 凭据后继续下载 → 凭据为空。
+    #   fullflow 层据会话历史决策算出 skip_a1（曾处理 A2 且从未处理 A1）并透传；
+    #   skip_a1=True 时直接跳过 A1 软停。仍保留旧凭据判据作兜底（兼容未传 skip_a1 的调用）。
+    _a2_cred = _any_approve(human_decision, A2)
+    if not a4_only and start_stage != "A2" and not _a2_cred and not skip_a1:
         # A1 — 本地启发式选题（2026-11-19 P0 修复 C2：移除 CT.gov 注册库探针）
         # 文献准备从 A2 起步（2026-10-21 用户裁定）：A1 选题闸门仅在「选题评估」内运行，
         # 「文献准备」直接进 A2 检索，跳过 A1 选题启发式与注册库探针。
@@ -3898,25 +6010,71 @@ def run_block_a(topic, max_results=50, year_from=None, debug=False,
         # A2（合并节点「文献集」）— 🟡 软停靠：检索覆盖确认 + 同节点内去重/规则初筛。
         # 用户裁定（2026-09-10）：原 A2 检索 与 A3 初筛合并为一个节点，只软停一次、
         # 只产出一张合并表（检索结果 + 裁决/理由/文献类型确认列）。
-        # 检索主题优先级（2026-09-19）：A2 手改检索式 > A1 编辑版 PICOS 报告 > 原始 topic。
-        # a1_report_override 由 fullflow 从 A1 revision.report 解出（_picos_report_to_query），
-        # 与系统预填原文不同才注入，避免「确认未改」也覆盖主题。
+        # 检索主题优先级（2026-12-10）：A2 手改检索式 > 关键字英文翻译(topic_en) > 原始 topic。
+        # PICOS 已从检索链路彻底移除（实测命中腰斩 + 主题偏移），a1_report_override 参数
+        # 保留仅为 API 兼容，fullflow 恒传 None —— 不再有 PICOS 拼串进入检索式。
         search_topic = (override_query if override_query is not None
                         else (a1_report_override or topic))
+        if on_line:
+            on_line("[A2] 正在规范化检索式：%s" % str(search_topic)[:120])
         # 检索式翻译前置（关联 ct-base 权威 kw_localize，对照表 + 外接 API 兜底）：
         # 原始中文/混合主题 → 干净英文检索式，再交给 ct-literature 多库检索。
         # 展示与真实检索都用翻译后的检索式，而非原始输入——避免「部分翻译混合串 →
         # 境外库 0 命中 → 只检索了 OpenAlex」式的沉默漏检。
         strategy = _translate_topic_authoritative(search_topic)
+        # 2026-12-10 用户裁定：成型布尔检索式（PubMed/EPMC 网页导出，带
+        # TITLE_ABS:/PUB_YEAR: 等字段标签）→ 归一化成各源通用关键词串。
+        # OpenAlex 基座 search= 不支持字段标签（整条 EPMC 布尔串 0 命中），
+        # 归一化后由各源 fetch 层翻译成自己的方言。年份窗口单独提取；
+        # 前端已显式填起始年时以用户值为准，仅在留空时用检索串提取值兜底。
+        _norm = _literature_probe.normalize_structured_query(
+            strategy["translated_query"])
+        if _norm.get("changed"):
+            _extracted_year = _norm.get("year_from")
+            strategy["translated_query"] = _norm["query"]
+            strategy["query_normalized"] = _norm
+            _hits = list(strategy.get("translation_hits") or [])
+            _hits.append("成型检索式已归一化为通用关键词串：%s" % _norm["query"])
+            _hits.extend(_norm.get("notes") or [])
+            if _extracted_year:
+                if year_from is None:
+                    year_from = _extracted_year
+                    _hits.append("起始年由检索串提取为 %s（前端未填）" % _extracted_year)
+                else:
+                    _hits.append("检索串含起始年 %s，前端已填 %s → 以用户填写为准"
+                                 % (_extracted_year, year_from))
+            strategy["translation_hits"] = _hits
+            if on_line:
+                on_line("[A2] 成型检索式已归一化 → %s" % _norm["query"])
+        elif _norm.get("notes"):
+            # fail-safe 分支（NOT 排除语义 / 纯年份串）：未做归一化，
+            # 但必须在 A2 面板说明原因，避免用户以为字段限定会自动生效。
+            strategy["query_normalized"] = _norm
+            _hits = list(strategy.get("translation_hits") or [])
+            _hits.extend("检索式提示：" + n for n in _norm["notes"])
+            strategy["translation_hits"] = _hits
+            if on_line:
+                for _n in _norm["notes"]:
+                    on_line("[A2] 检索式提示：%s" % _n)
+        if on_line:
+            on_line("[A2] 检索式已就绪 → %s" % str(strategy["translated_query"])[:160])
+        # 2026-12-10：检索时间窗与研究设计随策略落盘，供 A2 面板审计与 PRISMA 检索式快照导出。
+        strategy["year_to"] = year_to
+        strategy["study_design"] = study_design
+        strategy["exclusion_terms"] = exclusion_terms
         # 检索指纹比对：一致 → 复用上次 studies，跳过 ct-literature 全库检索（实测约 2 分钟）。
         # 指纹不同（改了检索式 / 年限 / 上限 / 数据源 / 纳入综述）→ 走真实检索，绝不静默给旧结果。
         _fp = a2_search_fingerprint(strategy["translated_query"], max_results,
-                                    year_from, include_reviews, sources)
+                                    year_from, include_reviews, sources,
+                                    include_preprint_fallback,
+                                    year_to=year_to, study_design=study_design)
         _cached_fp = ((_reuse_src or {}).get("sr") or {}).get("search_fingerprint")
         search_reused = bool(_reuse_src and _cached_fp and _cached_fp == _fp)
         if search_reused:
             studies = _reuse_src["sr"].get("studies") or []
             outs2, _card2 = [], None
+            # 检索式快照随复用结果继承，导出时仍能给出原始执行记录。
+            search_log = _reuse_src["sr"].get("search_log") or []
             # coverage 载荷：prompt 按复用的 studies 现算（来源计数与实际一致），
             # 再把缓存的 coverage 盖回去，保留 search_status / cli_status 等审计字段。
             cov_nha = _a2_coverage_nha(studies, [], None, max_results, year_from,
@@ -3933,22 +6091,40 @@ def run_block_a(topic, max_results=50, year_from=None, debug=False,
         else:
             studies, outs2, _card2 = a2_literature_search(
                 strategy["translated_query"], max_results, year_from, out_dir,
-                on_line=on_line, include_reviews=include_reviews, sources=sources)
+                on_line=on_line, include_reviews=include_reviews, sources=sources,
+                include_preprint_fallback=include_preprint_fallback,
+                year_to=year_to, study_design=study_design)
             tool_card_outputs += outs2
             cov_nha = _a2_coverage_nha(studies, outs2, _card2, max_results, year_from,
                                        strategy=strategy)
+            # 2026-12-10：各源实际检索串立即落会话，供 PRISMA 检索式快照导出。
+            search_log = _collect_source_queries(out_dir, strategy, year_from,
+                                                 year_to, study_design)
         # 同节点内立刻初筛（摘要级纳入门控；inclusion_hints None 时由主题自动派生）
+        if on_line:
+            on_line("[A2] 检索结果已汇总（%d 篇），开始规则初筛…" % len(studies))
         hints = inclusion_hints if inclusion_hints is not None else _derive_inclusion_hints(topic)
+        # 2026-12-13：相关性打分统一走后端公用资产 lit_score_relevance（算法真源
+        # ct-py-backend/relevance_ops.py，与 ct-literature 同源）——此前 meta 直调
+        # ct-search 路径完全跳过打分，裁决表「相关性」列恒空。本地不重造轮子：
+        # 后端不可用则不打分并显式告警（fail loud，不伪造 0.5）。
+        studies = _backend_score_relevance(studies, topic, on_line)
         if override_screened is not None:
             # Phase 2 真接缝：直接用人工回传的逐条裁决，不重跑启发式（不覆盖人工裁决）
             screened = override_screened
         else:
-            screened, _ = a3_screening(studies, inclusion_hints=hints)
+            screened, _ = a3_screening(studies, inclusion_hints=hints,
+                                       exclusion_terms=exclusion_terms)
+        if on_line:
+            on_line("[A2] 规则初筛完成：纳入 %d / 共 %d 篇"
+                    % (len(screened or []), len(studies)))
         nha2 = _a2_merged_nha(cov_nha, screened, strategy)
         s2 = _mk_stage(A2, 1, "await_human",
                        {"studies": studies, "n": len(studies),
                         "coverage": cov_nha.get("coverage"),
                         "search_strategy": strategy,
+                        # 2026-12-10：PRISMA 检索式记录（各源实际 query + 归一化前后 + 日期）。
+                        "search_log": search_log,
                         "screened": screened, "n_screened": len(screened),
                         # 检索指纹（2026-09-20）：回退复用判据，也是审计依据
                         # （「这次结果是复用还是重跑」可回溯）。
@@ -3964,10 +6140,14 @@ def run_block_a(topic, max_results=50, year_from=None, debug=False,
     # 刻意放在 a4_only 块之外：复用 A1/A2 缓存时（start_stage ∈ {A3, A4}）同样要执行下载。
     # 已完成（持 approved 凭据）则跳过，避免「批准 A3 后又重新下载一遍」。
     if not _any_approve(human_decision, A3):
+        if on_line:
+            on_line("[A3] 开始下载 PDF（候选 %d 篇）…"
+                    % len(locals().get("screened") or []))
         rep3, nha3 = a3_pdf_download(
             studies, screened, pdf_dir=(pdf_dir or auto_fetch_dir),
             max_attempts=max_attempts, inclusion_hints=hints, pdf_email=pdf_email,
             on_a4_event=on_a4_event, workers=workers, pdf_cache_map=pdf_cache_map,
+            include_preprint_fallback=include_preprint_fallback,
         )
         s3 = _mk_stage(A3, 2, "await_human", rep3, nha3)
         stages.append(s3)

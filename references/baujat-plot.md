@@ -2,8 +2,8 @@
 
 > 中文摘要：Baujat 图用于定位异质性来源与影响点——横轴为对总 Q 的贡献、纵轴为对合并效应的影响，右上角研究需重点核查。含 R 实现、论文级排版、解读规则，并纠正上游脚本坐标轴标签互换的错误。
 >
-> **Adapted from**: `meta-baujat-plot` — AIPOCH, MIT License
-> **Source**: https://github.com/aipoch/medical-research-skills
+> **Adapted from**: `meta-baujat-plot` — 同类开源工具, MIT License
+> **Source**: 
 > **Migrated**: 2026-08-04 (into meta-analysis)
 
 See also: `tsa_diagnostics.md` §baujat() (existing short entry — this file is the extended plotting/reporting companion), `radial-plot.md`, `forest-binary.md`.

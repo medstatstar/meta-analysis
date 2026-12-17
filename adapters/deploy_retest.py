@@ -404,8 +404,8 @@ def g0_shared_sync():
 
     严格件（term_map / drug_name_map / kw_lexicon + 10 个 Python 共享模块）字节级
     一致 + 消费者契约符号核对；漂移 / 缺符号 → NO-GO（exit 1）。带 240s 超时：
-    meta-analysis 的 adapters/coze/.venv 会使消费者契约遍历极慢，超时按 WARN 提示
-    单独完整跑（严格件字节比对很快，漂移会在超时前体现）。
+    超大技能目录遍历可能较慢，超时按 WARN 提示单独完整跑
+    （严格件字节比对很快，漂移会在超时前体现）。
     """
     script = _ctbase_script("shared_sync_check.py")
     if not os.path.isfile(script):
@@ -415,7 +415,7 @@ def g0_shared_sync():
                                 cwd=SKILL, timeout=240)
     if rc == 124 and "TIMEOUT" in (err or ""):
         return gate("§16.8 共享件一致性", True,
-                    "WARN: 超时(>240s)——adapters/coze/.venv 使消费者契约遍历极慢；"
+                    "WARN: 超时(>240s)——共享件消费者契约遍历较慢；"
                     "请单独运行 shared_sync_check.py 完整校验")
     drift = re.findall(r"\[[^\]]+\][^\n]*(?:不一致|漂移|缺少|无此符号|缺 \d+ key|值不同)[^\n]*",
                        out + err)
@@ -430,7 +430,7 @@ def g0_spec_lint():
     """§16.11 规范扫描器（spec_lint，2026-10-20 接入）。只读。
 
     对 meta-analysis 跑 spec_lint --level WARN；ERROR 必须清零（exit 1 → NO-GO）。
-    带 180s 超时：spec_lint 的 _walk_files 会遍历 adapters/coze/.venv（极慢），
+    带 180s 超时（超大目录遍历可能较慢）：
     超时按 WARN 提示单独完整跑，不阻断。
     """
     script = _ctbase_script("spec_lint.py")
@@ -440,7 +440,7 @@ def g0_spec_lint():
                                  "--level", "WARN"], cwd=CTBASE, timeout=180)
     if rc == 124 and "TIMEOUT" in (err or ""):
         return gate("§16.11 spec_lint 规范扫描", True,
-                    "WARN: 超时(>180s)——spec_lint 遍历 adapters/coze/.venv 极慢；"
+                    "WARN: 超时(>180s)——目录遍历较慢；"
                     "请单独运行 spec_lint.py 完整校验")
     if rc == 0:
         return gate("§16.11 spec_lint 规范扫描", True, "ERROR=0（WARN/INFO 见报告）")

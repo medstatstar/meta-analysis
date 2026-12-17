@@ -73,6 +73,21 @@ def build_uncovered(d, lang="auto"):
     L = _lang(lang)
     items = []
 
+    # 2026-12-12 单语化：item 名按语言取，禁止再出现「真实缺口 / Real-gap」
+    # 这类中英并列字面量（zh 报告不得残留英文标签，en 报告不得残留中文标签）。
+    I = {
+        "zh": {
+            "gap": "真实缺口", "compliance_gap": "合规预检",
+            "compliance_risk": "合规风险", "prospero": "PROSPERO",
+            "lang": "语种", "cochrane": "Cochrane", "pubmed": "PubMed SR/MA",
+        },
+        "en": {
+            "gap": "Real-gap", "compliance_gap": "Compliance pre-check",
+            "compliance_risk": "Compliance risk", "prospero": "PROSPERO",
+            "lang": "Language", "cochrane": "Cochrane", "pubmed": "PubMed SR/MA",
+        },
+    }[L]
+
     T = {
         "zh": {
             "gap_unverified": "真实缺口探针不可用 — 新颖性/缺口判定未验证，结论不得外推",
@@ -111,7 +126,7 @@ def build_uncovered(d, lang="auto"):
     # 静默当作「已验证」→ 漏报未覆盖项。改为「不是明确 True 就报告未验证」。
     if (not gap or gap.get("probe_used") is not True
             or gap.get("verdict") == "unverified"):
-        items.append({"item": "真实缺口 / Real-gap", "reason": T["gap_unverified"]})
+        items.append({"item": I["gap"], "reason": T["gap_unverified"]})
 
     # 2) Compliance gaps
     prisma = compliance.get("prisma", [])
@@ -121,16 +136,32 @@ def build_uncovered(d, lang="auto"):
     if gap_items:
         # 2026-11-19 用户实测：「PRISMA #9 项待补」看不懂第九项是什么。
         # 未覆盖项里必须给出条目名，用户才知道要补什么。
-        _prisma_names = {
-            "5": "纳入排除标准", "9": "资料收集过程", "10": "数据条目",
-            "11": "研究偏倚风险评估", "12": "效应量指标", "13": "合并方法",
-            "16": "偏倚风险结果", "18": "合并结果",
-        }
-        _amstar_names = {
-            "protocol": "方案预注册", "search": "检索充分性",
-            "risk_of_bias": "偏倚风险评估", "meta_method": "合并方法恰当",
-            "publication_bias": "发表偏倚评估", "conflict": "利益冲突",
-        }
+        # 2026-12-12 单语化：条目名按语言取，避免 en 报告残留中文。
+        if L == "zh":
+            _prisma_names = {
+                "5": "纳入排除标准", "9": "资料收集过程", "10": "数据条目",
+                "11": "研究偏倚风险评估", "12": "效应量指标", "13": "合并方法",
+                "16": "偏倚风险结果", "18": "合并结果",
+            }
+            _amstar_names = {
+                "protocol": "方案预注册", "search": "检索充分性",
+                "risk_of_bias": "偏倚风险评估", "meta_method": "合并方法恰当",
+                "publication_bias": "发表偏倚评估", "conflict": "利益冲突",
+            }
+        else:
+            _prisma_names = {
+                "5": "Eligibility criteria", "9": "Data collection process",
+                "10": "Data items", "11": "Study risk of bias assessment",
+                "12": "Effect measures", "13": "Synthesis methods",
+                "16": "Risk of bias results", "18": "Synthesis results",
+            }
+            _amstar_names = {
+                "protocol": "Protocol", "search": "Search adequacy",
+                "risk_of_bias": "Risk of bias assessment",
+                "meta_method": "Appropriate meta method",
+                "publication_bias": "Publication bias assessment",
+                "conflict": "Conflict of interest",
+            }
         item_names = "; ".join(
             ("PRISMA #%s %s" % (p.get("item", "?"),
                                 _prisma_names.get(str(p.get("item", "")), ""))).strip()
@@ -139,12 +170,12 @@ def build_uncovered(d, lang="auto"):
                                                      p.get("domain", "?")))
             for p in gap_items
         )
-        items.append({"item": "合规预检 / Compliance pre-check",
+        items.append({"item": I["compliance_gap"],
                        "reason": T["compliance_gap"] % item_names})
 
     overall_risk = compliance.get("overall_risk", "yellow")
     if overall_risk == "red":
-        items.append({"item": "合规风险 / Compliance risk",
+        items.append({"item": I["compliance_risk"],
                        "reason": T["compliance_risk"] % ("high", compliance.get("note", ""))})
 
     # 3) Evidence tag gaps
@@ -154,28 +185,30 @@ def build_uncovered(d, lang="auto"):
 
     for dim, tag in evidence_tags.items():
         if tag == "unverified":
-            items.append({"item": dn.get(dim, dim), "reason": T["evidence_unverified"] % (dim, tag)})
+            items.append({"item": dn.get(dim, dim),
+                          "reason": T["evidence_unverified"] % (dn.get(dim, dim), tag)})
         elif tag == "judgment":
-            items.append({"item": dn.get(dim, dim), "reason": T["evidence_judgment"] % dim})
+            items.append({"item": dn.get(dim, dim),
+                          "reason": T["evidence_judgment"] % dn.get(dim, dim)})
 
     # 4) PROSPERO
     if prospero.get("status") == "unavailable":
         # 2026-11-18 用户反馈：只说「自动检索不可用」即可，不拼接 error 标记
         # （旧版会把 synthetic-off 这类内部标记写进用户可见的治理块）。
-        items.append({"item": "PROSPERO / PROSPERO", "reason": T["prospero_unavailable"]})
+        items.append({"item": I["prospero"], "reason": T["prospero_unavailable"]})
     elif prospero.get("manual_url") and not prospero.get("hit_count"):
-        items.append({"item": "PROSPERO / PROSPERO", "reason": T["prospero_fail"]})
+        items.append({"item": I["prospero"], "reason": T["prospero_fail"]})
 
     # 5) 2026-11-18：CT.gov 注册试验已从选题链路移除（用户裁定：与 Meta 选题无关），
     #    不再作为「未覆盖项」检查。下面是 PROSPERO 之后的第 6 项。
-    items.append({"item": "语种 / Language", "reason": T["non_english"]})
+    items.append({"item": I["lang"], "reason": T["non_english"]})
 
     # 7) Zero hits warnings
     narrow = gap.get("narrow") or {}
     if narrow.get("cochrane") == 0:
-        items.append({"item": "Cochrane", "reason": T["cochrane_zero"]})
+        items.append({"item": I["cochrane"], "reason": T["cochrane_zero"]})
     if narrow.get("pubmed") == 0:
-        items.append({"item": "PubMed SR/MA", "reason": T["pubmed_zero"]})
+        items.append({"item": I["pubmed"], "reason": T["pubmed_zero"]})
 
     return items
 
@@ -216,7 +249,7 @@ def render_gov22_md(gov, lang="auto"):
     lines = []
 
     if L == "zh":
-        lines.append("\n\n### 15. 未覆盖项（Uncovered Items）\n")
+        lines.append("\n\n### 15. 未覆盖项\n")
         uncovered = gov.get("uncovered", [])
         if uncovered:
             lines.append("| 项目 | 原因 |\n|---|---|")
@@ -253,7 +286,7 @@ def render_gov22_html(gov, lang="auto"):
     lines = []
 
     if L == "zh":
-        lines.append("<h3>15. 未覆盖项（Uncovered Items）</h3>\n")
+        lines.append("<h3>15. 未覆盖项</h3>\n")
         uncovered = gov.get("uncovered", [])
         if uncovered:
             lines.append("<table>\n<thead><tr><th>项目</th><th>原因</th></tr></thead>\n<tbody>")

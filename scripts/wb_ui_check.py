@@ -25,6 +25,8 @@
   C7  返回 CT 首页钮        #wb-cthome + wbGoCtHome() + 带协议/相对路径的 CT_HOME
   C8  诊断信息收纳          §32.1：业务视图不得出现自检/探活矩阵；禁 appendChild 挂 .wb-content；
                           自检路由须在 about 折叠链内；标准后端状态 pill 探活属 §5.2 合法例外
+  C12 状态 pill 文案恒定    §5.2（2026-11-28）：pill 可见文字恒为「后端」/「Backend」，
+                          状态只由信号灯表达；状态键只进 title，不得写入文本节点
 
 设计口径（2026-11-14 收进 ct-base，替换各叶子手工副本）：
   - **自动定位**：不假设文件名。主页面 = `workbench/` 下不以 `_` 开头、且外链了
@@ -60,6 +62,15 @@ _LEVEL_C3 = WARN
 _LEVEL_EMBED_MISSING = WARN
 _LEVEL_C6C = WARN
 _LEVEL_C8_PROBE = WARN          # §32.1 机检口径②：探活 fetch 需人工确认
+_LEVEL_C12 = P1                 # §5.2 状态 pill 文案恒定（2026-11-28 用户裁定）
+
+# 状态 pill 可见文案恒定：命中任一即为回潮（写入文本节点的状态键/历史文案）
+_PILL_LEGACY_RE = re.compile(
+    r"(?:后端就绪|后端已连接|后端在线|本地引擎就绪|后端未就绪|后端未连接|"
+    r"Backend\s+ready|Backend\s+connected|Backend\s+online|Local\s+engine\s+ready|"
+    r"backendOk|backendConnecting|backendCloudErr|backendErr|backendErrTip|backendWaiting|"
+    r"connOk|connConnecting|connCloudErr|connErr|connProxy|connOff)"
+)
 
 FS_TOKENS = ["--wb-fs-2xl", "--wb-fs-xl", "--wb-fs-lg",
              "--wb-fs-base", "--wb-fs-sm", "--wb-fs-xs", "--wb-fs-2xs"]
@@ -836,7 +847,45 @@ def run_one(root):
     check_diagnostics(ctx, rep)
     check_config_shape(ctx, rep)
     check_embed_consumed(ctx, rep)
+    check_backend_pill_text(ctx, rep)
     return rep
+
+
+def check_backend_pill_text(ctx, rep):
+    """C12 状态 pill 文案恒定（§5.2 · 2026-11-28 用户裁定）。
+
+    可见文字恒为「后端」/「Backend」，状态只由信号灯表达；状态键只进 title。
+    判据：① pill 元素内 data-i18n 指向状态键（语言切换会刷回状态文案）；
+          ② pill 文本节点赋值语句（textContent/innerHTML）的 RHS 含状态键或历史文案。
+    二者命中任一判 P1；title 赋值不判（异常详情本就应进 title）。
+    """
+    pill_ids = ('wb-backend', 'connPill', 'wbBackendTxt')
+    for fn, text in ctx.pages:
+        # ① 初始 DOM：pill 元素（含其后 240 字符）内的 data-i18n 必须是 backend/conn
+        for m in re.finditer(r'id=["\'](?:wb-backend|connPill)["\']', text):
+            chunk = text[m.start():m.start() + 240]
+            for dm in re.finditer(r'data-i18n=["\']([^"\']+)["\']', chunk):
+                key = dm.group(1)
+                if _PILL_LEGACY_RE.search(key):
+                    rep.add("C12 状态 pill 文案恒定", _LEVEL_C12,
+                            "初始 DOM 的 data-i18n=\"%s\" 会在语言切换后写入状态文案" % key,
+                            "改为 data-i18n=\"backend\"（对话型为 conn/backend），可见文字恒为后端",
+                            fn)
+        # ② JS 赋值：命中文本节点赋值且 RHS 含状态键 → 回潮
+        for m in re.finditer(r'(?:textContent|innerHTML)\s*(?:=|\+=)\s*([^;\n]{0,160})', text):
+            rhs = m.group(1)
+            if not _PILL_LEGACY_RE.search(rhs):
+                continue
+            lo, hi = max(0, m.start() - 900), min(len(text), m.end() + 300)
+            window = text[lo:hi]
+            if not any(re.search(r'getElementById\(["\']%s["\']\)' % pid, window)
+                       or re.search(r'["\']#%s["\']' % pid, window)
+                       or pid in window for pid in pill_ids):
+                continue
+            # title 赋值不在 textContent/innerHTML 之列，故此处必为可见文本写入
+            rep.add("C12 状态 pill 文案恒定", _LEVEL_C12,
+                    "文本节点赋值写入状态文案：%s" % rhs.strip()[:70],
+                    "可见文字恒为 T.backend；状态键只写入 p.title", fn)
 
 
 def print_report(rep):

@@ -4,6 +4,698 @@ All notable changes to the `meta-analysis` skill are recorded here. Format based
 
 ---
 
+## [未发布] — 2026-12-17 20:30 · 发布前安全审计：清除强制入库的后端源码与凭据 + 建立提交时闸门
+
+> 发布 v2.36.0 前审计发现 2026-11-24 一次 `git add -f` 把整套 Coze 后端源码强制纳入版本库（157 文件，含明文飞书 Base 标识符），差点随三平台发布进入公开仓库。本轮彻底清除并三道闸门加固。**远端 v2.34.0 未受污染**（问题 commit 从未 push）。
+
+- **清除违规入库**：从 git 索引移除 167 个违规文件（`adapters/coze/` 94 + `coze_cases/` 47 + `coze_out/` 6 + 10 个测试/留档文件），工作区副本保留供本地留档；本地 2 个问题 commit（`0398b30` / `d5e637e`）经 `git reset --soft origin/main` 回退，现场保存在 `backup/pre-security-fix-20261217` 分支。
+- **凭据去硬编码**：`antiscrape.py` / `feishu_base_tool.py` / `coze_contract.md` / `bug_report_endpoint.md` 中的 Base 标识符改为 env 提供、fail-closed；全工作区明文 token 残留 = 0。
+- **三道闸门**：① `.gitattributes` 补 `export-ignore`（堵 git archive / SkillHub 路径）；② `.gitignore` + `.clawhubignore` 补后端目录与内部文档（逆向工程/情报/QA）排除；③ 新增 `scripts/git_guard.py` 提交时守卫（G1 强制暂存 / G2 禁区路径 / G3 凭据形态），由 `scripts/git_guard_hook.sh` + `scripts/install_git_guard.py` 安装到 pre-commit，换机器可 `python scripts/install_git_guard.py` 复原。端到端实测：`git add -f` 违规文件被 G1+G2 拦截（exit 1）。
+- **误判纠正**：`auto_improve_*` 8 份 + `intel_20261208_meta-analysis.md` 经核实为 INDEX.md 登记的 9 份现行资产（非未归档 legacy），保持发布；一度被安全加固的 `intel_*.md` 规则误排，已在三处 ignore 中修复并重新纳入，INDEX 资产零缺失。`references/qc_ai201_deep_analysis.md` 系历史遗留内部文档，已从索引移除。
+- **DB 地址脱敏**：母本与对外发布副本（ct-base / ct-literature / ct-protocol / meta-analysis）中硬编码的公网 DB host/user 默认值改为 env 读取、fail-closed；凭据本就来自 `ct-base/config/mysql.dat`（混淆 blob，不随发布），实测解析正常、零影响。后端运行时副本与 developinfo 历史包不在此次范围（不对外发布，改动有部署风险）。
+- **9 个内部 QA 脚本彻底排除**（用户裁定「内部 QA 信息不用发布」）：`audit_extraction` / `dual_path_fusion` / `extraction_regression` / `silver_pipeline` / `round_pipeline` / `measure_validation` / `fetch_batch` / `review_sheet` / `study_design` 从 git 索引移除（工作区保留供本地 QA），三处 ignore 补齐。这 9 个脚本互为内部依赖、web/服务端/adapters 零调用、SKILL/README 无入口引用，整体移除自洽。撤销 12-16「仅从 ClawHub 包排除」的旧口径——GitHub 全量仓库与 SkillHub 包同样不收录。
+
+## [未发布] — 2026-12-16 10:50 · 全面清理过时与废弃功能（第二轮）
+
+> 用户要求「对技能端做全面的更新，去除掉过时和废弃的功能」。本轮在第一轮三条裁定基础上做全量扫描与清理，**未发布**。
+
+- **网页「无 LLM / 只做快检」整套旧口径废弃**：`references/topic_report_dialog.md` §2 重写为「确定性快检 + `server.py::_run_full_report` 后端 LLM 出完整 15 节报告（默认 hy4-flash）」；删除占位卡 / 零 Coze 依赖 / 必须安装技能才出报告等历史表述；`README` 中英案例同步。
+- **A4 / 写作残留**：`references/chat_orchestration.md` 的「A4 已解冻」改为独立阶段关闭、抽取审核走「数据获取」tab；「writing_advisor 接通 C1」「C1 自备文献上传」标为 CLOSED。4 份写作内部文档加 CLOSED 横幅并从公开包排除。
+- **模块状态纠正**：`SKILL.md` / `references/interactive_menu.md` 中「样本估算开发中」改为网页已开放；「论文撰写仅工作台提供」改为双端关闭。
+- **资产归档**：12 份 `legacy`（待核查、非已实施）自动改进探针移入 `_archive/auto_improve_legacy_20261216/`，`references/INDEX.md` 移除对应条目并修复错列行（资产数 20→8）；4 个含历史密钥的 `_backup_*` 目录移入 `_archive/legacy_backups_20261216/`；`.clawhubignore` 补 `.ctbase_bak_*` / `.bak` / `.meta_llm/` / 停用菜单组件等规则。
+- **索引/日志纪律**：`SKILL.md` 明确 INDEX 只加载非 legacy 条目；`AGENTS.md` 加「内部开发日志，非能力真源」横幅；`references/workbench.md` 删除已废弃的 2026-09-22 能力表。
+- **验证**：`build_publish.py` 通过，`preflight_check.py` exit=0。
+
+## [未发布] — 2026-12-16 09:20 · 技能端与 web/后端口径对齐（写作仍关闭 · 旧端点退役 · 内部工具不外露）
+
+> 用户三条裁定：① 论文撰写模块**未解冻**；② 旧 coze 端点**不再保留**；③ 9 个新增脚本以 **Web 调用**为准，web 未调用者不暴露给用户。本轮只改源码/文档，**未发布**。
+
+- **写作模块统一为关闭**：`SKILL.md` 删除 "writing module ENABLED / unfrozen"、Block C 入口与 7 个写作触发词；中英 README 保持「论文撰写当前不提供」，并删除与之冲突的「投稿前 QA」场景行。写作相关参考文档标注为内部设计稿。
+- **检索口径对齐 12-10/12-14 裁定**：简单探针默认 `ncbi`（EPMC 仅交叉校验 / Cochrane 专项）；核心源 `OpenAlex + PubMed`，`Preprints` 合并 bioRxiv/medRxiv；PICOS 退出检索式，仅保留评分用途；删除已失效的 `app.js` PICOS seed 行号，说明网页完整报告走 server 端 LLM（默认 `hy4-flash`）。
+- **A4 口径纠正**：`a4_extraction=False`，上传旁路不放行；PDF 抽取/审核在网页「数据获取 / 数据提取」tab 内完成，`stamp --confirm` 人工闸不变。
+- **旧端点清理**：`adapters/config.json` 移除 `https://ct-bugreport.coze.site/run` 并把 V2 后端 `https://ct.medstatstar.com/backend/py/run` 加入出站自动批准；`adapters/llm_config.py` 删除旧 configtbl 默认端点，`use_table` 默认 False（仅在显式 endpoint/env 时读取）；`references/bug_report_endpoint.md` 改写为 V2 后端口径。
+- **内部工具不外露**：9 个 12-15 新增脚本（`audit_extraction` / `dual_path_fusion` / `extraction_regression` / `silver_pipeline` / `round_pipeline` / `measure_validation` / `fetch_batch` / `review_sheet` / `study_design`）在 web 前端 / 服务端 / adapters 均无调用，从发布白名单与公开包排除，仅保留本地 QA 用途。`llm_verify` / `absolute_effect` 明标为脚本层可选、网页无入口。
+- **版本统一**：`AGENTS.md` 标题改 v2.36.0，与 `SKILL.md` / README / `workbench.config.json` 对齐。
+
+## [未发布] — 2026-12-14 22:15 · publish/ 重建（A2 预印本合并 + 缺口修复同步进发布包）
+
+> 用户要求「看一下这些发布内容还有哪些没有做的，都做」。`workbench/publish/` 由 `publish-kit/build_publish.py` 重建。**未发布、未 push**。
+
+- **重建结果**：copied=6 / skipped=97 / 载荷 226 文件；清理 0 项垃圾、保护闸拦截 0、白名单审计通过、py3.11 兼容性守卫通过。内容哈希重算：`app.js → app.a4a221ef74.js`。
+- **修掉一处运行时实质缺口**：`workbench/form_schema_en.json` 一直被 `form_schema.py:54` 同目录读取（静态 EN 文案词典，LLM 翻译前的第一优先级查表），但从未进 `build_publish.py` 白名单 → 载荷里恒为 2026-12-13 之前的旧词典，**英文模式下新增表单文案整块回落中文**。已加入白名单并重建，现与源码一致。
+- **同步到位的本轮改动**：`adapters/block_a.py`（`_expand_preprints()` + `Preprints` 别名，两条路径展开）、`workbench/app.js`（A2 单一 `data-srcname="Preprints"` 复选框）、`workbench/workbench.html`、`workbench/form_schema.py`；另有 `adapters/literature_probe.py`、`adapters/pdf_fetch.py` 一并跟上源码（历史积压）。
+- **验证**：`publish/workbench/app.js` 内 `data-srcname="Preprints"` 1 处、旧 `bioRxiv`/`medRxiv` 复选框 0 处；`publish/adapters/block_a.py` 展开逻辑 4 处引用在位；`block_a.py` / `form_schema_en.json` 与源码 SHA 一致。
+- **`bundled/ct-literature` 子集同步：0 files changed** —— 正常，该子集只含 `scripts/` 的 xlsx 导出链 + icon，与预印本换源无关。
+- **刻意保留的差异**：`workbench/config/effect_rules.json` 是运行态文件（`review_sync.py:34` 读写），发布覆盖会冲掉线上已归纳规则，必须保留线上版本；`workbench/workbench.html` 的差异是构建期哈希改写 + 内嵌 config 归一化，属预期。
+- **⚠️ 并行编辑**：构建过程中源 `adapters/block_a.py` 于 22:17:42 被外部改动（新增「缓存命中/还原的 PDF 也要确保本体进共享库」修复段），已按 22:18 时点源码重建。**发布前请再核一次该文件 SHA 是否仍为 `8db8f35c…e6e8f9`，若变则重跑 `build_publish.py`**。
+- **⚠️ 已知既有不一致（本次未改）**：源 `workbench/workbench.html` 内嵌 `wb-config` JSON 的 `systemSettings.caps` 含 `billing:true` / `billingProbe`，而 `workbench.config.json` 与发布包内嵌副本都没有——两者不同源。构建期归一化会以 config.json 为准（发布包内嵌无 billing）。**涉及计费入口显隐，未擅自改配置**，需确认以哪边为准。
+- **计费入口修正（22:24 用户裁定「以 ct-base 统一真源为准，需要有计费入口」）**：真源在 `workbench.html` 内嵌 JSON（`CT_billing手续_2026-12-11` 明确），但 `workbench.config.json` 的 `caps` 缺 `billing`/`billingProbe`——构建期以内嵌副本按 config.json 归一化，**等于把 billing 抹掉**。已给 `workbench.config.json` 补齐 `billing:true` + `billingProbe:"/api/billing/verify"`，现 html 内嵌与 config.json 逐字段同源，发布包两边都带 billing。后端 `server.py:2421` 的 `POST /api/billing/verify` 本就在位。
+- **机制加固（22:30，回答「彻底修复了没有」）**：
+  - `build_publish.py::sync_embedded_config()` 覆盖前新增**键路径比对**：html 内嵌段有而 `workbench.config.json` 没有的键会逐条 WARN 列出（含提示「要保留就写进 config.json，它是唯一真源」）。已用注入假键实测触发。这是补 12-11 billing 被静默抹掉的根因——原来是无比对全量覆盖。
+  - 新增 `workbench/publish-kit/preflight_check.py`（只读）：比对源码树 vs 载荷，退出码 0/1 供发布前闸门。刻意差异（`effect_rules.json` / `workbench.html` / `wb_*` 开发工具）单列「预期差异」不判失败。
+- **并行编辑仍在活动**：22:28 前后 `workbench/app.js`、`workbench/server.py`、`workbench/workbench.html` 被另一会话连续改动，第一次 preflight 抓出 2 项未同步，重建后 `exit=0`，间隔 45 秒复查仍 `exit=0`。**发布前必须再跑一次 `preflight_check.py`**。
+- **⚠️ 未发布**：等用户确认后统一发布。
+
+## [未发布] — 2026-12-14 21:20 · A2 web 页预印本双源合并为一路（与 ct-literature 同口径）
+
+> 用户要求「bioRxiv/medRxiv 合并为一条，meta-analysis web 页 A2 文献检索环节同步」。与 ct-literature L4 的 `fetch_both()` 合并口径对齐。全部本地改动，**未 push、未发布**。
+
+- **`workbench/app.js`**：A2「检索数据源」的两个复选框（bioRxiv / medRxiv）合并为单一 `data-srcname="Preprints"`（显示「预印本（bioRxiv + medRxiv）」）；tip 与「口径区分」提示同步改写。旧的两个独立复选框已移除。
+- **`adapters/block_a.py`**：新增 `_expand_preprints()` 与 `Preprints` 别名——一个 UI 源展开为云端/CLI 认的 `biorxiv` + `medrxiv`（云端 ct-search 白名单与 ct-literature `--sources` 均无合并源名，故展开是唯一实现路径）。两条路径收口：`a2_build_tool_card.params["sources"]`（本地 CLI）与 `_map_sources_to_cloud()`（云端回退）都展开。
+- **兼容性**：旧 `bioRxiv` / `medRxiv` 别名与历史 cfg / A2 指纹缓存保留；新 `Preprints` 指纹与旧双源指纹不同 → 触发一次新检索（预期，不会静默复用旧结果）。
+- **实测**：`_map_sources_to_cloud(['OpenAlex','PubMed','Preprints'])` → `['openalex','pubmed','biorxiv','medrxiv']`，与旧双源输入结果逐项一致；`a2_build_tool_card` 的 `params["sources"]` = `OpenAlex,PubMed,biorxiv,medrxiv`；UI 只剩 1 个 Preprints 复选框、0 个旧复选框。`py_compile` 全过。
+- **备份** `workbench/app.js.bak_pre_a2merge_20261214_2115` / `adapters/block_a.py.bak_pre_a2merge_20261214_2115`。`publish-dist` 未同步（发布产物，待发布时统一）。
+
+## [未发布] — 2026-12-14 20:20 · PICOS 全链路脱离 Europe PMC 首选（仅 Cochrane 专项保留）
+
+> 用户裁定「他们的首选能否都不用 EPMC」。实测 Cochrane 专项是唯一无法替代的场景
+> （PubMed `[ta]` 漏检 4–70 倍），其余三项全部换源。未 push、未发布。
+
+**初稿接地 `literature_probe`**
+- `_build_grounding_query()` 新增 `engine` 方言参数：默认 `pubmed`（`[pt]`/`[dp]`），
+  `europepmc` 保留原 `PUB_TYPE`/`PUB_YEAR` 写法。两版语义对齐。
+- `_search_once()` 降级链改为 **① PubMed（ct-literature `fetch_pubmed`）→ ② EPMC
+  （ct-literature）→ ③ 本模块自有 EPMC 执行器**；`search_evidence` 的 `database`
+  字段同步为 `PubMed (MEDLINE) [EPMC fallback]`。
+- `_rich_from_ct_work()` 补 `source` 字段（原投影不带，换 PubMed 后下游按源分组会丢）。
+- 实测：`osimertinib lung cancer AND randomized controlled trial[pt] AND (2020:2025[dp])`
+  → hit_count 53、3 条富记录、abstract 非空、source=PubMed、耗时 3.2s。
+
+**`pdf_fetch` 综述判定 + OA 链**
+- 新增 `openalex_work(doi)`（type + OA 位置）；`screen_page_type()` 顺序改为
+  **① study 自带 type → ② OpenAlex type → ③ EPMC pubType（兜底）→ ④ 条目页徽标**。
+- `doi_to_pmc_pdf()` 改走 **NCBI 自有设施**（`esearch db=pmc` → `oa.fcgi`，ftp→https），
+  不再经 EPMC REST。
+- `_resolve_pdf_url()` 改为 **study OA → Unpaywall → OpenAlex `best_oa_location` → PMC OA**。
+- `_title_from_doi()` 改走 Crossref（DOI 注册机构，比 EPMC 更权威）。
+- 新增 `_oa_preprint_search()`（OpenAlex `type:preprint`）替代预印本兜底中的 EPMC PPR；
+  `_epmc_preprint_search` / `epmc_pubtypes` 保留为末位兜底与历史参考。
+
+**唯一保留 EPMC 的场景**：Cochrane 专项（`_normalize_sources_for_search` 勾 Cochrane
+时自动补入）。实测多主题 EPMC CDSR vs PubMed `[ta]`：osimertinib 5/1、SGLT2 33/8、
+fish oil depression 139/9、PD-1 153/12、metformin 269/28；PubMed 侧 `[jour]`、
+`[journal]`、ISSN 1465-1858 / 1361-8415 均拿不到更多命中。
+
+**备份**：`adapters/literature_probe.py.bak_pre_deepmc_20261214_2010`、
+`adapters/pdf_fetch.py.bak_pre_deepmc_20261214_2010`。
+**验证**：`py_compile` 全过；两个探针方言、PubMed 接地、OpenAlex type/预印本、
+PMC OA 解析均实测通过。本机无 pytest，未跑完整套件。
+
+## [未发布] — 2026-12-14 19:35 · A 方案全层统一：默认源 OpenAlex + PubMed
+
+> 用户裁定「L1 暂缓」后改为选定 **A 方案**：把三层不一致一次性统一到 PubMed。
+> **改动全部在 meta-analysis**；ct-literature 侧的对应改动（默认源对调 + EPMC 补位）
+> 已在同日 L2 完成，本轮不重复改。未 push、未发布。
+
+**起因**：上一轮只改了 `a2_build_tool_card._src` 默认值，遗留三层不自洽——
+`CORE_SOURCES` 仍要求 EuropePMC 导致 `search_status` 恒报缺核心源；工作台前端
+默认勾 EPMC 且**没有 PubMed 复选框**，会覆盖后端默认值（UI 里改动完全无效）。
+
+- **后端四常量同步**：`CORE_SOURCES` / `DEFAULT_SOURCES` → `("OpenAlex","PubMed")`；
+  `AVAILABLE_SOURCES` 补入 `PubMed`（原先默认在跑的源竟不在可选池）；
+  `_SOURCE_CANON` 拆开 `pubmed`→`PubMed`、`medline`→`PubMed`、`pmc`→`EuropePMC`
+  （原 `pubmed`→`EuropePMC` 会让 CORE_SOURCES 的 "PubMed" 永远匹配不到）。
+- **前端 UI**：`workbench/app.js` 新增 PubMed 复选框（默认勾）、EuropePMC 改默认不勾
+  并标注"补位源与 Cochrane 专项通道"；联动说明同步为"默认两源 OpenAlex + PubMed"。
+- **文案**：`form_schema.py` 中文 + `form_schema_en.json` 中英双语文案同步（key 一并改，
+  保持翻译映射有效）。
+- **Cochrane 专项保留 EPMC**：`_normalize_sources_for_search` 勾 Cochrane 时仍自动补
+  EuropePMC（实测 EPMC 的 CDSR 期刊过滤 5 条 vs PubMed `[ta]` 1 条，专项场景 EPMC 更全）。
+
+**验证**：`py_compile` / `node --check` 全过；直接 import 核对四常量与 `_canon_source`
+归一表；模拟默认检索 `by_source={'OpenAlex':1,'PubMed':1}` → `core_missing=[]` →
+`search_status=ok`。本机无 pytest，未跑完整测试套件。
+
+**备份**：`adapters/block_a.py.bak_pre_l1_20261214_1928`、`workbench/app.js.bak_pre_l1_20261214_1928`、
+`workbench/form_schema.py.bak_pre_l1_20261214_1932`、`workbench/form_schema_en.json.bak_pre_l1_20261214_1928`。
+**未动**：`flow_menu.expected_sources` 是能力清单（从 ct-literature `_SOURCE_DISPLAY` 读取，
+已含 pubmed），非默认值，无需改。
+
+## [未发布] — 2026-12-14 · Europe PMC 降为补位源：核心源与探针默认改 PubMed
+
+> 用户裁定「EMPC 如果这么慢，需要系统减少使用频次，至少作为备用源」。L1（检索口径全面切换）暂缓，
+> 本次落地 L3。全部为本地改动，**未 push、未发布**。
+
+**实测依据（topic=osimertinib，2026-12-14）**：EPMC 单请求 10–41s、TTFB 递增、间歇 503；
+PubMed 同口径 0.3–1.5s 全部成功（总命中 4,804 / CDSR 1 / RCT 86；EPMC 对应 17,616 / 5 / 185）。
+
+- **A2 核心源默认改 `("OpenAlex", "PubMed")`**（原 `("OpenAlex","EuropePMC")`，2026-12-09 裁定）：
+  `block_a.a2_build_tool_card` 的 `_src` 默认值。前端显式传 `sources` 时以传入值为准，
+  仍可指定 EuropePMC 或 Cochrane。
+- **`META_PROBE_PRIMARY` 默认 `auto` → `ncbi`**（`literature_probe.py` 两处）：
+  探针入口 `probe_primary()` 与 `dedup_probe` 均改为 NCBI 优先、失败自动回退 EPMC。
+  该 ncbi 分支为 2026-12-12 已有实现，本次只改默认值 + 更正原注释中「本机 NCBI 直连不可达」
+  的过时前提（实测配 key 后直连 0.3–1.5s 可用）。Cochrane 层不丢失——NCBI 通道自带
+  `_ncbi_probe(topic, "cochrane", …)`。
+- **云端回退源映射**：`_CLOUD_SOURCE_ALIASES` 的 `PubMed` 由 `europepmc` 改为 `pubmed`
+  （云端 ct-search 已有独立 pubmed 节点），`_map_sources_to_cloud` 空值默认改 `["pubmed","openalex"]`。
+  否则本地技能不可用时，A2 核心源会绕回要降级的 EPMC 节点。
+
+**备份**：`adapters/block_a.py.bak_pre_epmc_20261214_1720`、`adapters/literature_probe.py.bak_pre_epmc_20261214_1720`。
+**验证**：`py_compile` 通过；`tests/test_candidate_landscape_enrich.py` 用 FakeLP mock，不依赖真实默认值。
+
+## [未发布] — 2026-12-13 · 根因终局：页面账户身份未贯通到业务 v2 调用（429 真因）
+
+用户质疑「页面已提供 filesrv-test exempt 账户，为何还限流」——查证属实，这才是 429 与「相关性列恒空」的**最终根因**：
+
+- **断点**：前端系统选项页把付费账户存进浏览器 localStorage（`wb.<skill>.billingConfig`），但只在用户点「验证令牌」时 POST 给 `/api/billing/verify` 做验签；**验签成功后没有把身份注入进程运行时**。而 A2 相关性打分的 `v2_client` 走 `billing_identity()` 只读 server 进程环境变量 → 打分请求是匿名的 → 后端 `v2_quota_shared.consume()` 对匿名扣额度 → 429（实测 lit_score_relevance / lit_dedup 均 429，ct-literature 同样）。
+- **修复1**（`adapters/v2shared_meta.py`）：新增进程内运行时 billing 身份 `set_runtime_billing()` / `runtime_billing()`（仅内存、不落盘、不写 os.environ，遵守「密钥不落盘」）；`billing_identity()` 优先读运行时身份，其次环境变量。
+- **修复2**（`workbench/server.py`）：`/api/billing/verify` 验签通过后注入运行时身份，本进程所有 v2 业务调用（A2 打分等）自动带上账户，绕过匿名额度。
+- **修复3**（`workbench/wb-settings-page.js`）：`bind()` 时若 localStorage 有已存账户，**静默自动上报一次**（不改 UI 状态），解决刷新/重启后身份丢失需手工重点验证的问题。
+- **构建闸门**：`build_publish.py` WHITELIST 补 `adapters/v2shared_meta.py`（server.py 现直接 import，漏发服务起不来）。
+- 验证：`billing_identity()` 注入/读取/清空正确；server.py / wb-settings-page.js 语法通过；载荷三处修复全部到位；CTQA 身份相关层绿。注：本轮 CTQA 出现 4 个 FAIL 全部来自 **21:07 外部改动的反馈弹窗模块**（裸 px / 中文残留 / 弹窗可见性），与本修复无关，未越界修改。
+- 重出包：`meta后端热更包_billing身份贯通_2026-12-13.zip`（sha 74e2ac67667e）+ `meta工作台部署包_billing身份贯通与表头居中_2026-12-13.zip`（sha 14ec2e5d581f），旧包已删。未发布。
+
+## [未发布] — 2026-12-13 · 相关性打分改为公用资产：后端直调（覆盖上一版本地打分+回填）
+
+用户裁定：`relevance_score` 是公用资产，不该只在 meta 修；历史会话回填也不需要，只要新会话有值。按 CTBase 新铁律「能后台直调则调后台、不重复造轮子」重做：
+
+- **根因补全**：ct-literature 的 `score_relevance.py` 已于 2026-12-09 按 IP 保护上收 `ct-py-backend/relevance_ops.py`（action=`lit_score_relevance`），本地明文删除、改走云端；其 `ct_literature.py:1308` 已调该 action。meta-analysis 的 A2 直调 ct-search 路径**完全跳过打分**——这才是它恒空的真正原因。
+- **撤掉上一版本地实现**：删除 `_compute_relevance()`（本地重造轮子，违反铁律）、`a3_screening` 的 topic 参数与本地打分块、调用处传 topic。
+- **改为后端直调**：新增 `_backend_score_relevance(studies, topic, log_fn)`，A2 studies 汇总后调 `v2_client.run_analyze("lit_score_relevance", {works, topic})`（与 ct-literature 同源同算子）；后端不可用 → 原样返回 + 显式 WARN，不伪造分数。
+- **撤掉历史会话回填**：删除 `server.py` 的 `_backfill_relevance()` 及 `_session_payload()` 调用（用户明确不要）。
+- **basis 透传**：`relevance_basis` 加入 `_A3_META_KEYS`，后端返回的打分依据能流到裁决表/导出。
+- **ct-literature 无需改**：它已调同一后端公用算子；后端不可用时按设计 fail loud 不伪造（两技能口径一致）。429 限流是后端运维态，v2_client 已有重试。
+- 验证：mock 后端返回端到端通（works score → decisions `ai_relevance` 0.42 + `relevance_basis`）；真实后端本次 429 限流（v2_client 已重试仍限流，代码按设计降级）；CTQA W0/W1/W2I/W2B/FS1 全绿（270 PASS / 0 FAIL）。
+- 重出包：`meta后端热更包_相关性打分走后端公用算子_2026-12-13.zip`（sha e10dc759b110，替代旧包）；工作台包重建（sha 3d7258963995）。未发布。
+
+## [未发布] — 2026-12-13 · 相关性列真修复：分数产出点 + 历史会话回填（此前恒空）
+
+**根因（前几轮判断全错，诚实记录）**：`relevance_score` 在全库**只有消费点、没有产出点**——ct-literature 只排序/展示它，meta-analysis 只透传它；上游 ct-search 直调路径根本不产出该字段，所以裁决表「相关性」列从上线起恒为「—」。此前几轮只验证了「导出链路能带值」「归一化能带 basis」，却没验「值本身是否有人算」，误判为修好。
+
+- **产出点**（`adapters/block_a.py`）：新增 `_compute_relevance()`——主题词标题命中 0.6 / 摘要命中 0.4，多词取均值，同时生成 `relevance_basis`（title=/abs= 命中数）。`a3_screening()` 对缺值条目补算（英文词来自 `translated_query`，中文主题词只取核心 2–3 字）。**纯只读提示，绝不参与裁决**（decision_of 不读）。
+- **历史会话回填**（`workbench/server.py`）：新增 `_backfill_relevance()`，`_session_payload()` 在 `build_state()` 后对 `stage_results[].screened` 补算缺失分数并写 `ai_relevance`——**只改内存 payload、不写盘**，用户打开旧会话即见数据，无需重跑。
+- 实测：真实历史会话（ff-03e28，60 篇）回填前 0/60 有值，回填后 **60/60 有 `ai_relevance` + `relevance_basis`**；分数分布 0.0–0.375，fish-oil 相关文献 0.17–0.29，区分度合理。新跑会话 `a3_screening` 同样 60/60 有值。
+- 验证：CTQA W0/W1/W2I/W2B/FS1 全绿（270 PASS / 0 FAIL）；后端包内确认含 `_compute_relevance` / `_backfill_relevance`。
+- 重出部署包：`meta后端热更包_相关性分数真修复_2026-12-13.zip`（替代旧包）+ 工作台包重建。未发布。
+
+## [未发布] — 2026-12-13 · 数据获取页预筛模式改下拉 + 耗时文案统一 5 秒/篇
+
+- **UI 改造**：原「快筛·规则 / 精筛·大模型」两个并排 radio 卡片（看不出是二选一）改为**与「统一效应量类型」「生成审核表」同排的下拉列表**（`#rvScreenMode`），选项自带说明（快筛不扣点数 / 精筛另扣点数），一处即可切换。
+- `rvSetScreenMode()` 同步改为操作下拉；用户取消精筛确认时把下拉回滚到 rule，UI 与 `A4R.screenMode` 始终一致。删除失效的 `.rv-screen-mode*` CSS（源+publish）。
+- **耗时文案统一**：原「约 4 秒/篇」（快筛）与「约 2-3 秒/篇」（精筛）统一为**约 5 秒/篇**，覆盖 app.js（含确认弹窗）、server.py（A4 日志）、pico_gate.py（规则说明，源/vendor/publish 共 5 文件）。
+- 验证：CTQA W0/W1/W2I/W2B/FS1 全绿（270 PASS / 0 FAIL）；node --check 通过；源与 publish CSS md5 一致。
+- 未发布。
+
+## [未发布] — 2026-12-13 · CTQA 全套 RED→GREEN（9 FAIL 全修）
+
+用户「该修的就全修」，全套 9 个阻断项逐项处理，最终 **322 PASS / 0 FAIL / 3 WARN / 3 SKIP / 0 ERROR，GREEN**。
+
+| 项 | 根因 | 修复 |
+|---|---|---|
+| W0-015 | 15 处「静态 JS 中文」多为双语三元/词表/内部判定值（`_en ? en : zh`、`"中文": "english"`、`indexOf("首选")`） | 真残留 `jsonPrettyHtml` 折叠摘要（行/字符/点击展开）改双语三元；其余 14 处经检查器正规通道 `ctqa.config.json static.cjk_allow` 精确豁免 |
+| W1-002 | wb-settings-page.js 有独立 `I18N` 词典，CTQA 只扫 config 指定的 WB_I18N | **ct-base 框架侧修**：`_extract_i18n_keys` 改为配置名与默认名并集扫描（全家族受益） |
+| W1-004 | `rvEtype`/`rvEtype2` 由 `_a4rEtypeSelect()` 动态生成 | 加 `dom_id_allow`（放大镜白名单） |
+| W2I-004 | 首屏 `#wb-project-pill` / `#btn-new` 的 title/aria-label 硬编码中文 | 新增 i18n 键 `projectPillTitle`，改用 `data-i18n-title`/`data-i18n-aria`；初始 HTML 值改中性英文 |
+| W2B-004/010 | `browser_tests.py` 断言的 `#wb-audit`/`body.wb-audit-off` 已下线（现为底部 `#logbar`/`body.log-collapsed`） | 测试断言对齐当前 UI |
+| W2B-007 | ICP 备案号被 W2B 自己的残留扫描误报（W2I 已用 `data-ctqa-allow` 豁免） | browser_tests.py 排除表补 `[data-ctqa-allow], .wb-icp` |
+| TOPIC-012 | 测试依赖外部工作区历史报告（`~/WorkBuddy/<session>/`），跨工作区不可重现恒 FAIL | 改**自包含**：用 `topic_report.example.json` + 构造最小 reconstruction 现场 `build_html()`，验 1–15 章节齐全 |
+| FS1-005 | ① detail_fields 标签未进本地化通道（EN 展开详情显示中文）② 字典共享键被误判死键 | ① `_L10N_WALK` 加 `detail_fields`（源+publish）；② ct-base FS1 死键检测补 AST+app.js 中文串来源；③ 真无消费者的 `🔍 疑似综述` 键从 en.json 删除，相关硬编码处（renderA4Documents）全双语化 |
+
+- 顺带真修 `renderA4Documents()` 整段用户可见中文（已剔除/疑似综述/已缓存/恢复纳入等）双语化——EN 模式此前整段中文，此前未被任何层扫到。
+- 未发布。
+
+## [未发布] — 2026-12-13 · 严格双语化补全（EN 模式 4 类中文残留根治）
+
+用户实测英文环境下多处仍显示中文，定位为**四个不同层**的各自缺陷，逐层根治：
+
+- **Fixed · 选题速览 SVG 硬编码中文**（`workbench/app.js::gapMeterSvg` / `radarSvg`）：SVG `<text>` 中的「下限/判定/柱与判定按严格口径/封顶」与雷达图六维标签、标题此前硬编码中文；DOM 兜底层 `wbTrText` 只做整串精确匹配，带数字的 SVG 文本永远命中不了 → EN 模式残留中文。改为按 `WB_LANG` 三元直出（雷达图前四维标签此前也仅后两维双语，一并补齐）。
+- **Fixed · 后端进度日志中文**（`workbench/server.py`）：`_run_topic_help` / `_run_full_report` 的 ①②③④⑤ 进度与错误提示硬编码中文写入 `job["progress"]`，前端日志区整串直显不经文案层。新增 `_PROGRESS_EN` 映射 + `_localize_progress(msg, lang)`，按 `req.lang` 在写入前本地化（保留序号与动态后缀、支持 ↳/ℹ 转发前缀）；ZH 模式原样返回。
+- **Fixed · 动态表单 EN 整块回落中文**（`workbench/form_schema.py`）：`localize_schemas()` 原仅靠在线翻译通道，无模型端点/端点失败即整块回落中文（本机翻译缓存实测为空 → A2/A3/A4/B*/C* 全中文）。新增**离线静态词典** `workbench/form_schema_en.json`（196 条权威人工英译，覆盖全部 schema 的 label/title/hint/text/placeholder/intro），在 LLM 之前优先命中；仅未命中的新串才走 LLM。数据保真：只含界面框架文案，原文数值/文献标题/用户输入不翻译。
+- **Fixed · 探针口径/交接提示 + 下载抽取模块中文**（`workbench/app.js`）：`WB_EN_UI` 补入 3 条 caliber（Cochrane 期刊过滤 / 出版类型 [pt] / 标题摘要提及）与 ct-literature 交接 note 的整串英译；`WB_EN_RULES` 扩 40+ 条前缀规则覆盖下载/抽取/流程的带变量 log/flash 消息；A3/A4 实时进度面板（`renderA4Live`）标题/intro/状态徽章/原因行改为按 `WB_LANG` 三元双语，导出卡片 `title` 属性同步双语。
+- **验证**：`form_schema` 12 个节点 EN 本地化逐节点零 CJK 泄漏；进度日志 12 条中英双向断言通过（ZH 行为不变）；EN 词典 196 条译文零 CJK；app.js `node --check` 通过、68 条 log/flash 字面消息零泄漏、SVG 英文串齐备；源与 publish 副本 4 文件 md5 全一致。未升版、未发布。
+
+---
+
+## [未发布] — 2026-12-12 · 修复深入评估不复用快评（结构化检索式口径快照不等）
+
+- **Fixed · 复用判定口径不一致**（`workbench/server.py::_probe_req_snapshot`）：用户实测「快评完成后点深入评估」仍显示「② 未找到可复用的快评结果，正在联网检索并评分」。根因：快评 `_run_topic_help()` 先把结构化 `topic_en`（含 AND/OR、字段标签、`PubMed:` 库名前缀等）归一化为关键词串再存 `_req` 快照；深入评估带的是原始结构化串，`_probe_req_snapshot()` 只做 `.lower()`，两边 `topic_en` 永远不等 → 判定口径变化、强制重跑。修复：快照函数对 `topic_en` 统一做 `literature_probe.normalize_structured_query()`（幂等，已归一化串 changed=False），并把归一化提取的 `year_from` 纳入比对，显式年份优先。
+- **验证**：4 类结构化口径（纯 AND / 库名前缀 / OR 括号 / 带 `[dp]` 年份窗）快评端与深入端快照全部相等；反向 4 类真变化（topic_en / year / picos / model）仍正确判定不等、不误复用；`server.py` 两份 IDENTICAL、语法 OK。
+- **范围**：仅 `server.py`（技能源 + publish 两份）。未升版、未发布。
+
+---
+
+## [未发布] — 2026-12-10 · PDF 下载结论缓存（MySQL）+ 年份下拉 + 重检索 + 环节跳转
+
+### 新增
+- `adapters/pdf_fetch_cache.py`：PDF 下载**结论缓存**层（MySQL `ctdb.pdf_fetch_cache`）。
+  - 键系与 ct-base 共享 PDF 库 `reflib_refs` 同构：`doi:` > `pmid:` > `title:` + sha1 前 16。
+  - 分级失效（用户裁定）：成功类（downloaded/uploaded/preprint）永久有效；
+    付费墙 / 查不到 / 其它失败 90 天后允许重试；抽取失败永久但只重抽、不重新下载。
+  - 凭据：`CT_MYSQL_*` env 优先，其次读本机 `ct-protocol/config/mysql.dat`（XOR 解码，只读）；
+    不可用时 `enabled()=False`，下载流程静默退化为无缓存，不报错不阻塞。
+- A4 下载判定链接入缓存（`block_a.a4_stream`）：
+  - 阶段 0 **一次批量查询**拿回全部结论；成功类先还原本体（本机路径 / 共享库 `reflib_refs` 本体），
+    失败类直接给原因，两者都不消耗配额、不发任何下载请求；
+  - 阶段 3 批量写回结论；真实下载成功的本体同时推送共享库（`origin='lit_pdf'`），
+    使「其它 ct- 技能上传过的 PDF」可直接复用，反之亦然。
+- 新增事件 `cache_precheck` / `cached_blocked`；结果新增 `n_cache_hit` / `max_attempts` / `cache_enabled`。
+
+### 变更
+- **单轮下载上限 12 → 20**（`a4_stream` / `a4_auto_fetch_and_extract` / `a3_pdf_download` /
+  `run_fullflow` / `StartReq` 六处）。上限只计「真实发起下载」，缓存复用与已知不可下载不占额度；
+  达上限文案改为明确解释「为控制请求流量」。
+- `workbench/app.js`：
+  - 起始年 / 截止年由 `number` 输入改为**下拉**（2000 起，新→旧排列，「不限」为首项）；
+    取值契约不变（select.value 仍是字符串，`+v` / 空值 falsy 逻辑照旧）。
+  - A2 面板新增「↻ 用当前检索式重新检索」按钮：走既有 `revised` 决策 + 检索指纹判定，
+    改了检索式即真实联网重跑（未改动时确认复用，不无声空转）。
+  - A3 面板新增「✓ 完成下载，进入数据获取」：approved 真正推进后才切 tab（失败不跳）。
+  - 「数据提取」模块更名为**「数据获取」（Data Acquisition）**。
+  - A3 增加流量控制说明；逐篇清单增加「♻ 共享库结论」徽标。
+- `workbench/server.py`：SSE 日志统一做平台词脱敏（`Coze` → `云端`），
+  排除 URL / 模块名 / 连字符标识符；修复远端回传日志里的内部实现名外泄。
+
+### 修复
+- **429 退避 + 检索请求级缓存（每日额度被快速耗尽的两项缓解）**（2026-12-11 用户批准）：
+  - **429 退避**（`ctsearch_client._v2_lit_run`）：解析错误体区分两类 429 ——
+    `admission: daily_quota` / `user_daily_quota` 是**当日额度已耗尽**（按 UTC 日重置），
+    重试无意义 → 直接 fail-closed 并打印明确原因（实测 0.47s 返回，不再无谓重试）；
+    其余 429 / 503 属瞬时限流 → 按 `Retry-After`（夹在 1–10 秒）重试**一次**，
+    只重试一次防递归放大。
+  - **请求级缓存**（`literature_probe._ncbi_probe`）：后端 V2 契约 `body.source` 是单值，
+    「多源合并成一次请求」在服务端不支持 —— 落地为**同口径不重复出站**：新增
+    `_ncbi_probe` 包装层（原实现改名 `_ncbi_probe_uncached`），按
+    (层 / 主题 / 年限 / 上限 / PICOS-I,C / groups) 指纹缓存 **6 小时**，只缓存成功结果
+    （失败不缓存，下次仍真跑）。实测：第 1 次 5.7s 返回 hit=137，第 2 次 **0.000s** 命中缓存。
+  - 顺带查明：额度耗尽时链路会**自动降级到 ct-literature 本地 NCBI 执行器**，仍能拿到
+    真实命中数（只是慢），所以限流不等于不可用。
+- **「分析结论」卡整张消失（我方简化引入的退化）**：上一版把数字兜底（`r.summary`）删掉后，
+  `if (!parts.length && !vd) return ""` 在**评分未产出 verdict** 时会把整张卡隐藏——
+  而此前 `r.summary` 几乎总是有值，卡片从不消失。用户遇到的正是这种情况（日志实测大量
+  `[lit_v2] HTTP 429`，评分服务失败 → `_assess` 只有 `error` 没有 `verdict`）。
+  修：① `vd` 缺失时兜底为 `unverified`（卡片恒显示）；② `ta.error` 时把原因写进卡
+  （「评分未完成：…」），不再是空卡或干脆不显示；③ 总分补 `ta.scores.total` 兜底
+  （此前只读 `ta.total`，会出现「有标签无分数」）。
+  实测四态：正常→`谨慎考虑（总分 18/30）`＋理由；`scores.total`→`建议使用（总分 24/30）`；
+  评分 429→`未验证 / 评分未完成：…`；`topic_analysis` 为 null→`未验证`。**四种都有卡**。
+- **操作按钮位置不统一（一会儿左一会儿右）**（2026-12-10 用户反馈）：根因是两套并存——
+  `.actions` 共 13 处默认靠左，而 `.ss-runbar .ab-btns` / `.actions-bar .ab-btns` 用
+  `margin-left:auto` 把按钮推到运行条右端；加上「数据获取」页也有 2 处 `margin-left:auto`，
+  用户每次都得重新找按钮。现**全站统一靠左**（状态 → 设置 → 次要操作 → 主操作，从左到右）。
+  单纯去掉 `auto` 不够：运行条中间的 `.ss-runbar-hint` 是一条长说明（实测占 811px），
+  会把按钮继续顶到右边 → 一并改为「排在按钮之后、占满剩余宽度」（`order:9`），
+  说明成为按钮右侧的注脚。模态框（密码框 / bug 报告）**保留右下按钮**，符合对话框惯例
+  且与页面隔离。
+  实测：首页按钮横向位置 `left` 由 861/930 → **38/107**（靠左）；列表行内的状态标签
+  （「A3 已下载」等）仍右对齐——它是标签不是按钮。
+- **「分析结论」简化为「总分 + 建议/不建议」**（2026-12-10 用户裁定，取代同日的
+  「加读法说明」方案）：结论区**不再罗列任何检索命中数**——下方「检索结果（去重探针）」
+  表已逐行列出各口径命中数，重复既啰嗦又把结论埋在数字里。现在只输出三行：
+  ① badge：`建议使用（强烈推荐）/ 建议使用 / 谨慎考虑 / 不建议使用 / 建议重构后再用 /
+  未验证`（六档）+ `（总分 N/30）`；② 一句 `verdict_note` 作为理由。
+  同时移除「读法说明」与「各库原始命中串」可展开区（需要核对口径看表格的悬停提示）。
+- **【严重 · 我方疏漏】Europe PMC 宽松口径行的 `title` 缺一个闭合引号，吞掉了后续整块内容**
+  （2026-12-10，用户连续两轮反馈、并明确指出「RCT 嵌进宽松口径行」）：
+  上一轮调整行顺序时，把该行的 `<span class="v" title="…${pm.error ? … : ""}>` 误写成
+  `… : ""}>`（漏了 `"`）。HTML 解析器于是把 `title` 的值一直延伸到下一个 `"`，
+  结果 **`>120 篇</span></div>` 与整段「原始 RCT 文献…21 篇」全被当作属性值并转义成文本**，
+  表现为：宽松口径行没有数值、RCT 行像粘在它右边、PROSPERO 行消失。
+  `node --check` 查不出（模板字符串里少一个引号仍是合法 JS），服务端字符串 grep 也查不出
+  （源码看着"顺序对、有闭合"）——**只有解析后的真实 DOM 才能暴露**（实测第 5 行
+  `querySelectorAll('.k').length === 2`，outerHTML 里出现 `&gt;120 篇&lt;/span&gt;`）。
+  修：补回闭合引号。修复后实测 6 行结构：Cochrane 1 篇 / └交叉 1 篇 / PubMed 16 篇 /
+  └严格 15 篇 / 宽松 120 篇 / `row row-rct` 21 篇，每行 `nk=1`（不再嵌套）。
+- **验证方法教训**：上一轮用「手写等价 HTML 片段」验证布局，该片段是我手敲的、
+  不经过模板字符串，因此绕过了这个引号 bug —— 片段验证只能证明 CSS，**不能证明模板输出**。
+  正确做法是调用真实函数（`topicHelpResultHtml(r)`）再用 `DOMParser` 解析后量测 DOM。
+- **RCT 行视觉上「嵌进宽松口径行」、数值看不见（布局挤压，非嵌套）**：结构上它原本已是
+  独立 `<div class="row">`（源码顺序：宽松口径 → PROSPERO → RCT），真正原因是
+  `.feas-kv .row` 为 `space-between` 两端对齐的 flex，而 `.k` / `.v` **都没有收缩约束**
+  ——RCT 行的标签最长（「原始 RCT 文献（主口径 NCBI，全年份）」+ 徽标
+  `[tiab] + "Randomized Controlled Trial"[pt]`，徽标自身 `white-space:nowrap`），
+  把右侧数值挤出可视区，看起来就像附着在上一行且没有数值。
+  修：`.k` 改 `flex:1 1 auto; min-width:0`（可收缩可换行）+ `.v` 改 `flex:0 0 auto;
+  white-space:nowrap; text-align:right`（数值固定贴右、永不被压缩）；并新增
+  `.row-rct`（上虚线 + 额外间距），把「原始 RCT」与上方「同类系统评价」在视觉上分成
+  两组——语义上本来就是两类：上面是「这题被做过多少次」，这里是「你还能纳入多少原始研究」。
+- **「原始 RCT 文献（主口径 NCBI）」行插错位置，截断了 Europe PMC 口径的连续输出**
+  （2026-12-10 用户指出）：这行原本夹在「Europe PMC 严格口径」与「Europe PMC 宽松口径」
+  之间，导致「严格 → 宽松」这对本该连续对照的输出被拦腰断开。现移到 `prosperoRow`
+  之后，成为检索结果表最后一行：Cochrane → Cochrane 交叉 → PubMed SR/Meta →
+  EPMC 严格 → EPMC 宽松 → PROSPERO → 原始 RCT。
+- **「分析结论」只给一串检索数字，难以理解**（2026-12-10 用户要求加说明）：原来直接把
+  后端机械拼接的英文串塞进结论（`NCBI PubMed (primary): Cochrane 3 / PubMed SR-MA
+  strict 23; Europe PMC (cross-check): ...`），中文界面里既夹英文、又只是数字罗列。
+  现改为按层组装可读句子（Cochrane / PubMed 严格 / EPMC 宽松 / 可纳入原始 RCT），
+  并补一段**读法说明**：前半部分是「这个题已经被做过多少次」（同类系统评价越多越需要
+  新角度），「可纳入的原始 RCT」是「你还有多少原始研究能合并」（少于 2 项做不了 Meta），
+  且各口径**不可相加**；原始英文串收进「各库原始命中串」可展开区供核对。
+- **「刊名」列整列为空（元数据别名回退失效）**：`_a3_meta()` 的别名判据原本是
+  `v is not None` —— 上游若把 `journal` 写成**空字符串**（旧版归一化会这么留），
+  取到 `""` 就 `break`，别名 `publication / venue / journal_name` 里明明有值也不再尝试。
+  现把「空字符串 / 纯空白」视同缺失，继续往下一个别名找。
+  配套查明：实测某会话 OpenAlex 那 50 篇刊名填充率 0%（Europe PMC 那 50 篇 100%），
+  但同源原始文件 `openalex.json` 的 `publication` 是有值的；**用当前代码归一化该文件
+  → 50/50 全部有刊名**。即该会话的检索结果由 9 月旧代码生成（当时归一化丢弃了刊名），
+  并非现网渲染缺陷。旧会话需重跑 A2 检索才能补上（或从原始输出回填）。
+- **静态资源动态版本（根治「改了代码页面还是旧的」）**：之前 `workbench.html` 以固定名
+  引用 `./app.js` / `./workbench.css`，浏览器会复用上次缓存的 JS，每次改完都要手动
+  强刷（已反复发生）。现 `index()` 返回 HTML 时按**文件 mtime** 给每个 css/js 引用
+  追加 `?v=<mtime>`：文件一改 URL 就变、必回源取新版；未改则 URL 不变仍走 304，
+  不浪费带宽。不需要手工维护版本号。
+- **「数据获取」路由改为最优先显式分流**：上一版只在 `!STATE`（无会话）分支补了
+  `review`，但**有会话**时仍要穿过 `renderTabPage` 的「阶段归属 / 模块入口页」兜底；
+  该模块 `stages=[]`，一旦兜底命中就落 `renderStart()`（文献准备开始页）。
+  现提前到 `renderTabPage()` 之前按 `ACTIVE_TAB === "review"` 直接分发，绕过所有兜底。
+- **全链路体检（文献准备 → 数据获取 → Meta）三个断点**（2026-12-10 用户要求核查）：
+  1. **B1 合并计算恒 HTTP 400（最严重，Meta 分析完全不可用）**：云端 v2 端点返回
+     `E_V2_LEGACY_FIELD`，`rejected_fields=["body._envelope_repaired","body.schema"]`。
+     这两个字段是客户端自己加的——`_validate_outbound` 追加修复记录
+     `_envelope_repaired`，`build_stage_payload` 缺省补 `schema`。它们只是版本指纹、
+     不是计算输入 → 在 `_validate_outbound` 之后、**`_wrap_v2` 包装前**剥离
+     （`_strip_v2_rejected`，放在去重指纹计算前，避免修复记录不同导致去重失效）。
+     本地校验与修复能力完整保留。修复后实测 k=2 → OR 1.1875（CI 0.6354–1.7397）、
+     I²=0.0282、2 张图、解读卡与质量建议全部生成。
+  2. **`_session_studies()` 恒返回 `[]`**：只读 `env["A2"]["studies"]`，而现行 envelope
+     结构是 `env["stages"]` 列表（`stage.id` + `stage_result`）——该键不存在。
+     直接后果：`/api/a4_pool` 的「A3 已下载」整段失效，用户在文献准备下载完 PDF、
+     进数据获取页却看不到它们。现三级取值（旧结构 → stages → 任一带 studies 的
+     stage_result 兜底）。修复后同一会话的可用条数 0 → 2。
+  3. **文献池不过滤无效 PDF**：原只判 `isfile` + `.pdf` 后缀，而出版商反爬返回的
+     **HTML 被当成 PDF 落盘**（实测 pdf_cache 里就有 9 月遗留的 html），用户选中后
+     现场抽取必抛 `No /Root object - Is this really a PDF?`。现按内容校验
+     （`block_a._is_pdf`），坏文件不进可选清单并单独列在 `invalid` 里说明原因。
+- **点「数据获取」菜单弹出文献准备页（前后未接通）**：根因在 `_renderInner` 的
+  `!STATE`（无会话）分支只列了 `sample / topic / literature / meta / writing` 五路，
+  **漏了 `review`** → 落到末尾的 `renderStart()`，弹出来的就是文献准备开始页。
+  `review` 是「无 stages」的独立模块，不会被 `renderTabPage` 的阶段归属兜底接住，
+  必须在该分支显式分流。有会话时走 3349 的 `key === "review"` 分支本来是通的，
+  所以只在无会话场景复现。
+- **菜单名前后端不一致**：前端 `TAB_DEFS` 已改「数据获取」，但菜单实际优先用后端
+  `STATE.tabs`（`form_schema.tabs_for`）下发的标签，而 `TAB_ORDER` 里仍是「数据提取」
+  → 只改前端等于没改。现两处同源改齐（`label_zh` / `label_en` / `desc`）。
+- **预印本入口被付费墙结论误拦（逻辑漏洞）**：缓存拦截原先不分候选类型——某篇上一轮
+  判「正式版付费墙」，本轮检索层若给出预印本直链（用户勾了「预印本替代」），也会被
+  `cached_blocked` 直接跳过，**漏掉本来能拿到的全文**。现新增 `_cand_is_preprint()`
+  （bioRxiv / medRxiv / arXiv / Europe PMC `PPR` 路径，后者是 `/ppr123/` 而非 `/ppr/`，
+  必须正则匹配）并在拦截判定里放行预印本候选。用户原话「如果用户也没有要求取预印本，
+  则直接结束」——反过来说，要求取预印本时就不该被旧结论挡住。
+- **成功类来源标注**：预印本命中记为 `status=preprint`（成功类、永久有效），
+  与 `downloaded`（OA 直下）/ `uploaded`（本地已有 / 补传 / 共享库还原）区分，
+  便于后续按来源判断可复用性。`record()` 是 upsert，故「本地已有 PDF 而库里停在
+  paywalled」会被自动覆盖成成功类 —— 即用户补传或其它技能上传后结论自动改写。
+- 「全文获取：预印本替代」的 ⓘ 提示中 `<b>` 标签字面显示：tooltip 走 CSS
+  `content:attr(data-tip)` 纯文本渲染，HTML 不会被解析 → 改用「」强调。
+
+### 架构调整（2026-12-10 用户裁定，连带修改）
+- **凭据解析上收 ct-base**：`adapters/pdf_fetch_cache.py` 删掉自建的 XOR 密钥 +
+  解码逻辑（原本是 ct-protocol 私有实现的第二份分叉），改为委托
+  `ct-base/adapters/mysql_credentials.py`（单一真相源，配置发现覆盖
+  `ct-base/config/mysql.dat` 与迁移期的 `ct-protocol/config/mysql.dat`）。
+- **共享 PDF 库模块纳入注入**：`block_a._shared_pdf_store()` 与
+  `pdf_fetch_cache._ctbase_credentials()` 的加载顺序改为「**同目录注入副本优先**、
+  ct-base 绝对路径兜底」，发布态与开发态都成立；两个模块已登记进 ct-base
+  `publish_inject.PER_SKILL_ASSETS["meta-analysis"]`。
+
+---
+
+## [未发布] — 2026-12-10 · 研究设计限定改复选（跨技能）
+
+- **Changed · UI**（`workbench/app.js`）：「研究设计限定」由单选下拉改为复选组（RCT / 队列 / 病例对照），可多选；全不勾 = 不限。承接值兼容旧单值与新逗号串；`startFlow` 把勾选值 join 成 `rct,cohort` 下发。tooltip 明示「包含综述类文献」是独立开关，不在此处勾选。
+- **Changed · 后端**（`adapters/block_a.py` / `adapters/fullflow.py` / `workbench/server.py`）：新增 `normalize_study_design()` 归一研究设计为逗号串（非法值回落 `all`）；A2 工具卡 `review_type` 与 `cfg["study_design"]` 均透传多值；`StartReq.study_design` 注释同步。
+- **跨技能**：`ct-literature` 侧 `--review-type` 同步支持逗号分隔多值（主入口 + 七个源适配器按方言拼 OR），详见该技能 CHANGELOG。单值路径逐字节保留。
+- **裁定 · 不合并「包含综述类文献」**：两者语义不同（正向设计限定 vs 负向综述排除），底层链路独立；且勾 Cochrane 时 `_normalize_sources_for_search()` 会强制 `include_reviews=True`，合并会与用户勾选状态冲突。保持两个控件分开。
+- **验证**：`tests/test_study_design_multi.py` 4/4 + ct-literature `tests/test_review_type_multi.py` 6/6；`node --check`、两侧 `py_compile` 通过；服务重启后真实快评 done 且 `ct_handoff.pubmed_query` 正常。未同步 publish / 部署包、未发布。
+
+## [未发布] — 2026-12-10 · 文献准备承接格式化检索式 + 完整报告底部按钮
+
+- **Fixed · 格式化检索式未承接**（`workbench/app.js`）：用户从选题评估点「→ 前往文献准备」时，此前只把中文原始主题（`LAST_TOPIC`）填进「检索关键字」、自动翻译词（`LAST_TOPIC_EN`）填进「关键字英文翻译」；结果区「可复用检索式（贴进 ct-literature）」的格式化查询（`ct_handoff.pubmed_query`，含 `TITLE_ABS:[tiab]` 字段限定与 `PUB_YEAR` 年份）**完全没有自动承接**，只能手动复制。现新增 `LAST_HANDOFF_QUERY` 专门承接该值，跳文献准备时优先填入「关键字英文翻译」框，中文主题仍保留在「检索关键字」框（用户裁定填入英文框）。每次评估同步刷新、无查询则清空；用户手改英文框并启动流程后，手改值成为新的承接值；重置/新建一并清空。
+- **Added · 完整报告底部操作按钮**（`workbench/app.js` `fullReportHtml()` + `workbench.css`）：三按钮行抽成 `actionsRow()`，顶部与报告正文末尾各渲染一次（空报告不显示底部行）；`.report-actions-bottom` 加上边距与分隔线，避免读完长报告后还要滚回顶部。
+- **确认 · 检索与筛选设置已为最新**：核对本地服务实际返回的 `app.js`（非磁盘副本），字段改名「检索关键字 / 关键字英文翻译」、PICOS 输入块移除、三开关一排、五数据源一排、起始年/截止年/研究设计/额外排除词承接均在，属浏览器缓存问题而非漏改。
+- **验证**：`node --check app.js` 通过；服务端 `GET /app.js` 含 6 处 `LAST_HANDOFF_QUERY`；真实快评实测 `ct_handoff.pubmed_query` 为带字段限定与年份的成型检索式。浏览器调试端口未开，未做 CDP 页面级实测。
+- **范围**：仅技能源 + 本地工作台；未同步 publish / 部署包、未发布。
+
+## [未发布] — 2026-12-10 · 测试债清理：拥挤度 / registry 探针三例过期断言改按现行口径
+
+- **触发**：`test_block_a.py` 长期 2 例失败（`TestA1TopicSelectionRegistry`），此前记录为「历史遗留、待确认拥挤度警告是有意砍掉还是意外丢失」。本次逐条追证确认：**不是功能丢失，是口径换了两次、测试没跟着改**。
+- **证据链（两次均为有意变更，均有用户裁定）**：
+  1. **2026-11-18**：CT.gov 注册试验探针移出选题链路——`block_a.a1_topic_selection` 内 `registry_probe = None` 强制置空，参数仅留旧调用兼容。理由见代码注释：CT.gov 只登记临床试验，与「可纳入 Meta 的原始研究可得性」不是一回事，**用户明确要求报告不再出现注册数**。
+  2. **2026-11-19 方案 B**：拥挤度阈值（0/5/20/200）随 `scoring_engine._feasibility_panel` 上移云端（IP 保护），`adapters/coze/` 随发布排除；本地改为 fail-closed 转发（`topic_assess._dev_forward`），发布包不含引擎副本。
+- **功能实测仍在**（`META_SCORING_LOCAL_DEV=1` 走引擎开发态副本，输入改用已发表 RCT 数）：`rct=300 → crowding=high` + scope_warning「已检索到 300 项，方向可能已较拥挤」；`rct=0 → crowding=empty` + 「属空白/新兴方向」+ risk_alert「k≥2」；`rct=3 → crowding=low`。**判读逻辑一字未改，只是输入从注册数换成 RCT 数**（后者才是「可纳入原始研究」的正确代理）。
+- **改动 1 · 重写 `TestA1TopicSelectionRegistry` → `TestA1FeasibilityCrowding`**（3 例）：`test_crowded_warning` / `test_blank_direction` 改用 `rct_probe` 并加断言 `feasibility.crowding` 取值；新增 `test_registry_probe_no_longer_affects_judgement` 守卫 2026-11-18 裁定（传 registry=277 但 rct=0 → 仍判 empty，且报告中无 `registry_probe` 键）。`setUpClass` 临时置 `META_SCORING_LOCAL_DEV=1` 并在 `tearDownClass` 还原；无引擎副本时 `SkipTest`（发布包天然跳过）。
+- **改动 2 · `TestA4RedLineGate::test_a1_carries_registry_probe` → `test_a1_no_longer_carries_registry_probe`**：同源过期断言（原期望 `registry_probe.total == 50`），改为守卫「确实不再出现」，并补 `picos` / `feasibility` 存在性断言，避免「因异常空转而恰好没有该键」的假通过。
+- **改动 3 · 测试离线化（模块级）**：新增 `setUpModule` / `tearDownModule`，统一桩掉三处真实联网，各用例不再重复打补丁：
+  - `ba._prospero_probe.probe` → PROSPERO 注册库检索（`a1_topic_selection` 每次必调）
+  - `ba._literature_probe.rct_probe` → Europe PMC 已发表 RCT 计数（单次实测 ~104s）
+  - `ba._resolve_pdf_url` → A3/A4 真实下载 PDF（Europe PMC / 出版商站点，实测卡死在 `ssl.read` 不返回，是整文件「跑到第 12 例挂死」的元凶）
+  - 口径：三者都是「外部库实时结果」，用于断言既不稳定（随库里论文增长而变）也与本文件意图（测 A1–A4 编排与解析）无关；真实探针/真实下载的验证属集成测试职责。`TestA4RedLineGate` 内原先的类级 rct 桩已删（模块级覆盖）。
+- **改动 4 · `TestA1RegistryProbe::test_run_block_a_carries_real_probe` → `test_parsed_but_no_longer_carried_by_pipeline`**：同源过期断言（原期望 A1 结果带 `registry_probe.total == 277`）。拆成两层锁定，避免把「解析能力保留」与「不再上报」混成一条：① `a1_registry_check` 解析仍正确（total 277 / sample 1）；② 选题链路不再把结果带进报告。
+- **验证**：整文件 **19 passed / 9.67s**（此前 3 failed + 整文件挂起不返回；改前 8 例就耗时 167s）。相邻文件无回归：`test_llm_prefill.py` 21 passed、`test_conditional_novelty_veto.py` 4 passed。
+
+## [未发布] — 2026-12-10 · PICOS 退出检索链路 + 字段改名「检索关键字 / 关键字英文翻译」+ 布尔组合判定
+
+- **依据**：`Meta_PICOS合并检索式干扰评估_2026-12-10.md` 实测——PICOS 平铺进检索式使命中腰斩至千分之几（宽题名+具体 PICOS 仅剩 0.6%）、次要维度抢走检索主导权造成主题偏移、中文 PICOS 直查 0 命中。裁定：**PICOS 不再进检索式**。
+- **前端**（`app.js`）：文献准备页与选题评估页删除「PICOS 增强」输入块（`picosSeedHtml` 及 seed 收集），字段标签「研究主题」→「检索关键字」、「英文题名」→「关键字英文翻译」（值仍填 topic / topic_en）；ⓘ 提示补 AND/OR/引号/括号用法与 OR 放宽警示；翻译确认面板注明 PICOS 仅用于评分、不进检索式；结果区提示同步改名。
+- **后端**：`fullflow.py` A2 检索式取消 `_merge_search_terms(topic_en, PICOS)`，改为 `a2手改 > topic_en > 中文 topic`；`_merge_search_terms` / `_a1_report_search_override` 标废弃（保留函数体兼容历史回放）；`block_a.py` 的 `a1_report_override` 恒 None；前端不再下发 `opt.picos`，`StartReq.picos` 保留为兼容字段但不再进检索式。
+- **范围边界**：选题评估「六维评分 / 临床价值缓存 / 结果区 PICOS 推断面板」保留（用户 12-10 已确认缓存逻辑正确），仅切断其进入检索式的通道。
+- **布尔组合判定**：实测翻译层对英文布尔串（AND/OR/引号/括号/字段限定）原样放行、EPMC 与 PubMed 均正确解析；**自由输入与组合输入都允许**，不强制 AND/OR。OR 会爆炸式放宽（EPMC 234 万 vs 自由词 2645），UI 已加警示。
+- **验证**：`test_picos_search_override.py` 重写为 14/14（PICOS 不进检索式 + 布尔原样透传 + 前端无 seed）；PROSPERO 8/8、A3 28/0、py_compile 全通过；CDP 浏览器实测 6/6（两页字段改名、无 PICOS 块、提示可见）；顺带修复 placeholder 裸双引号截断 HTML 属性 bug（改用 `&quot;`）。
+- **同步**：技能源 / publish（hash 重签 `app.298c88ea16.js`）/ 独立站部署包三副本一致，全包校验 **222/222 OK**。
+
+## [未发布] — 2026-12-10 · 文献准备检索设置布局：三开关一排 + 五数据源一排
+
+- **问题**：文献准备页「检索与筛选设置」区，三个检索开关（NMA / 包含综述类文献 / 预印本回退检索）嵌在两列网格里，排成 2+1 两行；5 个检索数据源按 3 列排成 3+2 两行。用户诉求：两组都放一排。
+- **改动**：`app.js` 把三个开关从 `.ss-grid.two` 抽出，包进独立 `.ss-chk-row`（`renderStart` 标准全流程分支）；`workbench.css` 新增 `.ss-chk-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}`，`.src-cb-group.even` 从 3 列改为 5 列、chip 内 `min-width:0` + 允许中文折行、ⓘ 靠右；窄屏断点 1100→3 列 / 760→2 列 / 560→1 列。
+- **实测**：CDP 1440 / 1280 两档屏宽，三开关与五数据源均为单行，面板级 `scrollWidth==clientWidth`（无横向溢出），截图确认文字无截断/重叠；1024 屏宽数据源自动降为 2 行（符合窄屏策略）。
+- **同步**：技能源 / publish（hash 重签 `app.19c863160d.js`、`workbench.a4a400b23e.css`）/ 独立站部署包三副本逐字节一致；全包校验 **222/222 OK**。未推送服务器、未碰老站。
+
+## [未发布] — 2026-12-10 · 技能端 LLM 外化（翻译 + 临床价值交给宿主模型，工作台零改动）
+
+- **Added · 两段式待办契约**（`adapters/llm_prefill.py`，新增）：技能端不再自己发 LLM 请求，改为输出 `status: need_llm` 待办清单（含 `prompt.system` / `prompt.user` / `output_schema` / `out_file`），宿主 Agent 用自身模型完成后回填，脚本重跑继续。指纹由「选题 + PICOS + 任务 id」算出，**是防串题的唯一样本手段**——指纹不符一律视为未命中，宁可重做一次，也不拿上一个选题的翻译去检索下一个。`META_LLM_DIR` 可改目录（默认 `./.meta_llm`，自动写 `.gitignore`）。
+- **Changed · `a1_topic_selection` 增加 `llm_mode` 参数**（默认 `"http"`）：`http` = 原行为，**工作台 `server.py:1557` 与 `run_block_a` 均不传此参，逐字节零改动**；`agent` = 技能端，翻译与临床价值改读预填。`scripts/run_topic_assessment.py` 默认 `--llm-mode agent`。
+- **Changed · 提示词抽为单一来源**：新增 `block_a._clinical_prompt()` 与 `topic_translate.picos_translate_prompt()`，http 与 agent 两种模式共用同一份内容。已用 `ast.literal_eval` 比对 git HEAD 原文——**逐字节一致（204/204）**。提示词分叉会让同一选题在技能端与工作台得到不同临床分，进而污染六维总分与方向判定（2026-11-20 曾实测 clinical 3 vs 2）。
+- **Fixed · 待办异常被评分段吞掉**：`a1_topic_selection` 的 `except Exception as _ae` 会把 `LLMNeedRequired` 包装成 `topic_analysis.error`，实测表现为 exit 1 +「评分失败：need_llm: clinical」，Agent 永远看不到待办清单。现改为识别后重抛；该 `import` 加 `ImportError` 容错，避免模块缺失时盖掉真正的评分错误（此分支在 http 模式同样执行）。
+- **Fixed · 翻译缺件必须早于联网**：翻译在探针之前（PROSPERO 只认英文 I/C），缺件时脚本在**跑任何检索前**即以 exit 3 退出。若带中文 PICOS 继续，探针计数偏低会把「探针没跑全貌」误读成「这个方向没人做过」——假新颖性比慢更糟。临床缺件则在探针+评分之后才停（prompt 需确定性分数作佐证），探针结果有磁盘缓存，重跑近乎免费。
+- **Changed · topic track 调用上限 2 → 3**（SKILL.md 六铁律第 5 条）：外化后正常路径为「翻译待办 → 临床待办 → 出报告」三次，用户 2026-12-10 批准。SKILL.md 新增 §2.2.1 说明 agent 模式、回填格式与 IP 边界。
+- **未外化（IP 红线，不可动）**：六维评分规则（1919 行阈值/公式/veto/direction，`.clawhubignore` 排除 `adapters/coze/`，包内 `topic_assess.py` 仅为转发壳、本地调用直接 `raise`）与 R 统计引擎（六铁律第 4 条付费功能锚点）保持云端 fail-closed。Part Two 重构（`META_TOPIC_RECONSTRUCTION`，默认关闭）的 prompt 只在云端，搬下来即新增泄露，不做。**外化的两个提示词本就在包内**（`block_a.py` 225KB / `topic_translate.py` 27KB 均在白名单），因此本次改动**零新增 IP 暴露**。
+- **验证**：新增 `adapters/tests/test_llm_prefill.py` **15 passed**（指纹稳定性/串题防护/必填键校验/缺件判定/模式隔离/异常穿透）；端到端实测三段式（缺翻译 exit 3 零联网 → 缺临床 exit 3 → 出报告 `clinical=3 total=17`）；`--llm-mode http` 与 agent 结果一致；工作台 `/api/topic_help` 端到端 6 维评分完整、`clinical_engine` 为 None（确认走 http）；`build_publish.py` 自检含 `llm_prefill.py` + `run_topic_assessment.py`，载荷 148 文件，py3.11 守卫通过。
+
+## [未发布] — 2026-12-10 · 发布载荷三修（零密钥 / 系统选项页 / references 收口）
+
+- **Fixed · 密钥（对齐 ct-samplesize 2026-12-07「站点零密钥」标准）**：`config/llm_key.py` 主版与 publish 版统一改为双档位空串（`HY4_API_KEY_BLOB = ''` / `LLM_API_KEY_BLOB = ''`），密钥改由 V2 后端 env 持有、经 `adapters/v2_llm_client.py` 网关代发。此前 publish 只带 LongCat blob，导致发布后快速档（hy4-flash）不可用；主版另有 HY4 blob 残留在站点侧。原 blob 已备份为本机 `config/llm_key.py.bak_zerokey_20261210`，不随载荷发布。实测 `/api/llm` 返回 `engine=v2-default / model=hy4-flash`。
+- **Fixed · 系统选项页不显示（双根因）**：① 共享组件 `workbench/wb-settings-page.js`、`workbench/wb-system-options.js` 从未进 `WHITELIST_FILES`，载荷里根本没有这两个文件 → 页面渲染出「系统选项组件未加载」；② `workbench.html` 内嵌 `<script id="wb-config">` 副本已漂移为 `provider=longcat / LongCat-2.5 / 2.35.0`，与 `workbench.config.json` 不同源 → 页面显示 LongCat 且缺 `views/systemSettings`。两者均已修复，并新增 `sync_embedded_config()` 在每次构建时把 `workbench.config.json` 同步进 HTML 内嵌段（在 `apply_content_hashing()` 之前执行），永久防漂移。
+- **Changed · references 只发运行时 JSON**：publish 侧新建 `references/` 仅含 5 个运行时数据表（`mesh_terms_mapping.json` / `term_map.json` / `drug_name_map.json` / `cdisc_zh_terms.json` / `field_templates.json`）+ `README.md`，共 84K。82 篇 md（1.2M）不进载荷——运行时零引用，SKILL.md 中 23 处 md 引用属技能文档预期，不在站点侧解析。技能根新增 `references/README.md` 说明「md 不进载荷、JSON 必须进载荷」及缺失后果。
+- **Fixed · 白名单补全 14 个 import 闭包模块**：从 `main.py → server.py` 出发做静态 import 闭包审计（50 个模块），补齐 `adapters/v2_llm_client.py`（缺失会让全部 LLM 能力静默失效）、`adapters/concept_groups.py`（缺失会让检索式退回逐词 AND）、`adapters/user_llm.py`、`adapters/full_topic_report.py`、`adapters/mesh_expand.py`、`adapters/dedup_store.py`、`adapters/log_session.py`、`adapters/cross_skill_loader.py`、`adapters/ctsearch_endpoint_token.py`、`adapters/lit_norm_core.py`、`adapters/manuscript_quality.py`、`scripts/statistical_semantics.py`、`scripts/gov22.py`、`adapters/llm_config.py`。`REQUIRED_IN_PAYLOAD` 同步补 9 项自检（共享组件 / LLM 网关 / concept_groups / 2 个 JSON 等），缺失即 fail loud。
+- **验证**：离线测试 **377 passed / 0 failed**；`build_publish.py` 白名单审计通过、自检 27 项全 ✓、py3.11 守卫通过、载荷 145 文件；载荷冒烟 health 200，`/wb-settings-page.js` `/wb-system-options.js` `/tokens.5897052f3f.css` `/workbench.93602b2be4.css` `/app.7d55305029.js` 全 200；载荷内嵌配置 `provider=hy4 / tier=fast / model=hy4-flash / version=2.36.0 / views=[settings] / caps.llm=True`；组件契约 `WBSettingsPage.{init,rerender,sysOptsMount,icon}` + `WBSystemOptions.mount` 全部匹配。
+
+## [未发布] — 2026-12-10 · 修复「PICOS 增强」被英文题名架空（假入口）+ 两者合并进 A2 检索式
+
+- **Fixed · PICOS 增强假入口**（`adapters/fullflow.py`）：文献准备页「PICOS 增强」链路本身完整（前端 `opt.picos` → `cfg["picos"]` → `_a1_report_search_override()` 拼串），但 A2 组装时 `override_query = a2手改 or topic_en`，`block_a` 用 `override_query or (a1_report_override or topic)` 短路——只要填了英文题名（选题评估承接会自动预填），PICOS 拼出的 `a1_report_override` 永远轮不到，填了等于白填。用户裁定「两者合并」：新增 `_merge_search_terms(primary, secondary)`（词级去重保序、大小写不敏感、截 400 字符），把英文题名 + PICOS 拼成一串进 `override_query`，`a1_report_override` 置 None 防二次拼入。优先级变为 A2 手改 > (英文题名+PICOS 合并) > 中文 topic；A1 编辑版报告路径仍经 `_a1_report_search_override` 并入，未回归。
+- **验证**：新增 `tests/test_picos_search_override.py` **14/14**（去重保序、cfg.picos 拼串、四场景组装、A1 报告路径）；PROSPERO 8/8、A3 28/0；三副本 `fullflow.py` 哈希统一、py_compile 通过；部署包 checksums **222/222**。p0p1 全套连跑 1 failed 经**改动前旧文件对照复现**确认为既存测试间污染（旧版同样失败），与本次无关。
+- **附带**：部署包 `fullflow.py` 原为旧版（缺 12-09 的 `topic_en` / 预印本回退支持），本次整份同步消除该漂移。本地 8765 已重启加载。未推送服务器、未碰老站。
+
+---
+
+## [未发布] — 2026-12-10 · 完整选题报告页补「进入文献准备」主按钮（流程闭环）
+
+- **Added · 报告页流程闭环**（`workbench/app.js` `fullReportHtml()`）：此前只有快速简评结果页有「→ 前往文献准备」，深入评估的完整报告页只有「下载报告 / 返回选题评估」，用户看完详细报告后链路断开。现把「→ 前往文献准备（主题已预填）」提升为报告页首个 `primary` 按钮，点击复用 `startWithTopic()` → `handoffToLiterature()`，跳到文献准备并预填主题（不自动启动，由用户点「启动流程」）；下载报告与返回选题评估降为次级按钮。零后端改动。
+- **验证**：CDP `meta_report_nextstep_probe.py` PASS（报告页 3 按钮、首按钮 onclick=`startWithTopic()`、唯一 primary、点击后 ACTIVE_TAB=literature 且主题预填正确）；4 份 JS `node --check` 通过；部署包 checksums **222/222**，hash 重签 `app.7d55305029.js`；技能源/publish/部署包三副本一致。未推送服务器、未碰老站。
+
+---
+
+## [未发布] — 2026-12-10 · 选题评估日志去歧义 + 深入评估复用快评 + 临床价值缓存加固
+
+- **Fixed · 日志误标**（`workbench/app.js`）：原「▶ 选题可行性速览：重新评估中…」只看 `picos` 是否非空——首次从翻译确认页进来必带 PICOS，导致首次评估被标成「重新评估」；且 quick/full 共用「速览」字样。新增 `REASSESS_MODE`，日志按「分支 × 入口」四象限输出；完成日志改为「命中数已重新核对；仅临床价值评分复用缓存」，不再让人误读成整条链路来自缓存。
+- **Added · 结果区快捷深入评估**（`app.js` + `workbench/server.py`）：速览结果区新增「📄 以当前口径深入评估（复用本次检索）」，跳过二次确认口径与分支面板。请求带 `probe_job_id`，后端以口径快照（topic / topic_en / PICOS / 年份 / 模型指纹，**不含 api_key**）核对，一致则复用快评的探针+评分，只跑大模型与报告渲染；口径变化或 job 过期自动重跑。结果回传 `probe_reused` 供日志明示。
+- **Changed · 临床价值缓存加固**（`adapters/block_a.py`）：key 升 `ck-v3`，纳入英文检索口径 `topic_en` 与模型来源（用户模型 = base_url|model，系统默认 = v2-default），取消无 picos 时的 legacy fallback——只改英文题名或换模型不再错套旧 rationale。加 30 天 TTL 与 500 条上限，旧条目（无 ts / 超期）视为未命中；写入时按 ts 淘汰。四副本（技能源/publish/hash/部署包）同步。
+- **验证**：`meta_cache_reuse_probe.py` 19/19（key 隔离、TTL、淘汰、api_key 不落盘、复用/失效重跑）；CDP `meta_full_reuse_ui_probe.py` PASS（按钮直开、请求带 probe_job_id、报告标记复用）；p0p1 19 passed、PROSPERO 8 passed、A3 28/0；4 份 JS `node --check`、8 份 Python `py_compile` 通过；部署包 checksums 222/222（补齐深入评估后端依赖 `full_topic_report.py` / `v2_llm_client.py`，同时消除此前「部署包缺 full 端点」遗留）。未推送服务器、未碰老站。
+
+## [未发布] — 2026-12-10 · 选题评估主口径最终定为 NCBI（裁定 A：唯一主口径 + 全面去 EPMC 化）
+
+- **动因**：用户要求「一个前后检验标准始终一致的选题评估报告，而不是因为检索源导致质量反复波动」。
+  §2.13（11-19）定 Europe PMC 主口径后，为抗抖动又在 `_novelty_counts` 里改成 `max(EPMC, NCBI)`，
+  但七主题实测 **NCBI 恒 ≥ EPMC（7/7，0 例反向）**——`max` 实际恒等于 NCBI，
+  **数字早已来自 NCBI，名义却写 Europe PMC**，报告口径与取数源不符。
+- **Changed · 主口径反转**（`literature_probe.dedup_probe`）：
+  - summary 主口径行 `NCBI PubMed (primary)`，Europe PMC 改 `(cross-check)`；
+  - `primary_source` → `"ncbi"`，NCBI 缺失时才 `"europepmc"`；
+  - `_degraded` 改为「主口径非 ncbi」；
+  - `_alltime_sr_probe` 取数源改 NCBI（保证 SR 时间趋势的分子分母同源）。
+- **Changed · 评分取数**（`scoring_engine` / `topic_assess`）：
+  - `_extract_dedup_counts`、`_novelty_counts`：NCBI 严格优先，**去掉 `max()`**（主口径唯一才谈得上标准一致）；
+  - `_broad_platform`（`gap.broad_source`）：NCBI 严格 → EPMC 严格（交叉校验）→ EPMC 宽口径回退；
+  - `_score_novelty` 锚点拆分标签：原恒写「Europe PMC 参考拆分」，切主口径后会让读者把 NCBI 的数当 EPMC 的数
+    ——改为按实际源动态输出「NCBI 拆分 x + y」/「Europe PMC 交叉校验拆分 x + y」。
+- **Fixed · 检索式字段限定**（详见 `references/topic_report_dialog.md` §2.14）：
+  - EPMC `KEYWORDS:` 是坏字段（单字词不建索引恒 0；多词短语会让整个 OR 组退化为**全文匹配**，实测 38881）
+    → 三处入口统一改 `TITLE_ABS:`；
+  - NCBI `[ot]` 装的是 MeSH Entry Terms（口径过宽，PD-1 主题 190 vs 正确 76）→ 改 `[tiab]`；
+  - 真值集（40 篇 PubMed 原文）实测精确率 100%。
+- **Changed · 用户可见文案去 EPMC 化**（避免「名义 EPMC、数字 NCBI」的误导）：
+  - 工作台选题评估面板：Cochrane / PubMed 行标「NCBI（主口径）」，Europe PMC 行标「交叉校验」，
+    宽松层标「仅展示，不参与评分」；探针告警语义同步反转（`probeFallback` = 仅 NCBI 挂、EPMC 可交叉校验）；
+  - `_score_novelty` 两条 unverified 文案：把写死的「Europe PMC」改为「同类 SR/MA 层」——终端用户不需要知道底层库名；
+  - 语言说明类文案统一补「NCBI PubMed / Europe PMC」双源表述。
+  - **保持不动**：ct-literature 检索源选择器里的「Europe PMC…默认检索主源」——那是 ct-literature 管线默认 lane
+    （OpenAlex + EPMC，NCBI 为 off-by-default 兜底），与 Meta 选题评估判定口径是两回事。
+- **Docs**：`references/topic_report_dialog.md` 新增 §2.15（七主题对比 / 稳定性 / 落地清单 / 边界），
+  §2.13 与 §2.10 加「已被 §2.15 取代」警示；`references/topic-selection.md` 四处主口径表述改为 NCBI。
+- **Cache**：`dedup-v6` / `rct-v8` / `alltime-sr-v5`（旧口径缓存全部失效）。
+- **Tests**：`test_epmc_field_syntax`（新增 6 条护栏）、`test_topic_assessment_p0p1::test_ncbi_primary`（断言反转）、
+  `test_gap_caliber_table::test_sr_label_...`（补 `broad_source` 取值断言，原 case 期望值是死代码）。
+- **实测影响**：同一主题数字整体上移（DHA 15→16、SGLT2 444→467、PD-1 61→76、维D 37→43、针灸 87→95）；
+  延迟 P50 5.9s → **0.9s**。2026-12-10 之前的报告按「口径 v1（EPMC 名义）」标注，之后为「口径 v2（NCBI 主）」，不可直接比较。
+- **部署（唯一生效路径）**：网页端评分走云端 ct-meta 后端，本地 `scoring_engine.py` 只是开发态副本。
+  新增增量包 `ct-base/developinfo/ct-py-backend增量包_topic_scoring主口径A_20261210/`
+  （单文件 `_topic_scoring_engine.py` 整份替换 + checksums + 部署说明）。不部署则网页端
+  `gap.broad_source` 仍显示 `Europe PMC`、锚点仍写「Europe PMC 参考拆分」。
+  本地开发态可用 `META_SCORING_LOCAL_DEV=1` 立即看到新口径。
+- **副本**：`workbench/publish/` 全量同步（117/117 逐字节一致）。
+
+---
+
+## [未发布] — 2026-12-10 · PROSPERO 反复故障根治（执行层硬门禁 + 契约校验）
+
+- **动因**：「PROSPERO 自动检索 → 暂不可用（上游接口异常）」历史上反复出现三四次。
+  11-18 收敛到 Coze 唯一路径（注释约定 + 调用方测试桩）；12-07 V2 迁移又在
+  `coze_run()` 内部开新通道把 prospero 接管，12-10 再次复发。根因不是上游，
+  而是「唯一执行路径」从未在执行层强制、原测试从不验证内部路由。
+- **Added · 硬门禁**：`ctsearch_client.py` 模块级 `_V2_REQUIRES_HITCOUNT = frozenset({"prospero"})`，
+  契约要求 `hit_count` 的 source 硬绕开 V2，不受 source 名单增删影响。
+- **Added · 声明式契约校验**：`coze_run(..., require_fields=("hit_count",))`；V2 返回缺必需字段
+  自动落旧 Coze 路径自愈，不把「通道给不出真实总数」伪装成成功或上游故障。
+- **Fixed · 错误分类**：`prospero_probe` 就地校验 `hit_count` 类型，契约错配带 `contract:` 前缀，
+  note 明示「并非上游故障」；消除 `cnt=None → cnt > 0` TypeError 崩溃链。
+- **Added · 防回归测试**：`tests/test_prospero_namespace.py` 新增 3 项，直接打 `coze_run` 内部路由
+  （11-18 原测试 stub 掉整个函数，从未覆盖这层）。8/8 通过；真实 `probe()` 命中 149。
+- **Docs**：`references/prospero-mapping.md` 新增「特别注意事项 · PROSPERO 自动检索反复故障」，
+  含时间线、结构性根因、两条铁律、三道防线、诊断步骤、禁止事项、四副本同步清单。
+- **副本**：技能源 / publish / 独立站部署包三处同步；部署包 checksums 2 条更新，全包 220/220 OK。
+
+---
+
+## [未发布] — 2026-12-08 · LLM study 标签复核门禁（宁可少、准确率高；本地未发布）
+
+- **动因**：字段级准确率基准（`_pdf_benchmark/REPORT.md`，80 篇去重 51 篇）发现 study 标签
+  误抓 152/1277（11.9%）——组名/亚组/终点名被当独立研究名，是 Meta 合并最致命的错误类型；
+  且本轮语义层无法自动修复。用户裁定标准：**宁可少一点，准确率要高**。
+- **Added · 独立脚本** `scripts/llm_verify.py`：复用 `adapters/llm_client.py`（LongCat-2.5），
+  用保守提示词把 study 标签判为 STUDY / REJECT。按唯一标签批量调用（避免重复请求）；
+  REJECT 行**移入独立 `.llm_rejected.csv`**（可逆、带 `_llm_reject_reason`），
+  主表只保留 STUDY；`provenance.llm_verification` 记逐标签判定 + 计数审计。
+  LLM 不可用时默认 KEEP+显著警告，`--strict` 才 REJECT（不静默放行）。
+  复核后若源表已 stamp，自动撤销 `verified_by_human`（行集变更须重新核验）。
+  **LLM 不碰任何数值**——数值仍由 pdf_extractor 逐字定位（叙述句 99.8% 可回溯）。
+- **Fixed · 回归 bug**：`scripts/extraction_guard.py` 补 `import sys`——
+  `check_semantics()` 的 ct-base 开发态路径回退引用 `sys.path` 但顶部未导入，会 NameError。
+  14 项门禁/语义测试回归通过。
+- **PoC 证据**：真实问题标签 20/20 REJECT；三分类 28 例 ACC 92.9%；保守二分类 30/30
+  precision 100%；真实 PDF 表格 7 行配对与原文逐字一致。均为小样本合成用例，非金标准。
+- **Docs**：SKILL.md §2.3、`references/semantic_annotations.md` §6 接线规范。
+- **Tests**：新增 `tests/test_llm_verify.py`（6 用例，mock LLM 不依赖网络）；真实 LLM
+  端到端 5/5 判定正确（3 REJECT / 2 STUDY）。
+- **边界**：OCR 路径冻结（用户裁定）；本脚本不替代人工核验闸，不构成双人独立抽取；
+  未改 PDF 引擎/开关/guard 既有逻辑，未发布、未 bump 版本。
+
+---
+
+## [未发布] — 2026-12-08 · 语义上收 ct-base + A4 解冻 + CI 一致性校验（本地更新）
+
+> **范围声明**：本轮改动**仅在本地技能目录与 ct-base 底座**（`scripts/`、`references/`、`tests/`、
+> `adapters/features.py`、`SKILL.md`、本文件）。引擎本体于同日稍后另作表格模板扩展，
+> 详见下文「同日再续」；**未改**工作台前端、**未发布**、不 bump 版本号。
+> A4 开关由 False→True 是用户明确裁定的解冻。
+
+- **动因**：评估 `medical-literature-data-extraction`（MLDE）的 PDF 数据提取功能对 Meta Analysis 的参考价值。结论：PDF 解析引擎层 MA 远强于 MLDE（MLDE 无真抽取引擎），无可借鉴；MLDE 的**语义/统计判断规范**才是唯一实质增量。按此结论只吸收语义层，不动引擎与开关。
+- **Added · 语义标注 Schema**（`scripts/extract_assist.py`）：`SEMANTIC_FIELDS` 7 字段（endpoint_tier / multiplicity / hypothesis_type / ni_margin / population / p_value_precision / uncertainty_flags），写入 provenance `semantic_annotations`（按 study 索引，**不进 CSV 数据列**，不干扰 run_meta 列检测）。scaffold 自动初始化该结构；`validate` 做合法值硬错误 + 高危组合警告（post_hoc、缺 δ、人群口径不一致、figure_estimated）；新增 `semantics` 子命令列字段。
+- **Added · 疾病领域协变量建议**（同源）：`DOMAIN_BASELINE_COVARIATES` 6 领域映射（源自 MLDE `extraction_schema.md` §3.8）+ `covariates --domain <领域>` 子命令，输出 `--covariates` 建议列表，供元回归/亚组字段提示。
+- **Changed · 合并门禁**（`scripts/extraction_guard.py`）：新增 `check_semantics()` 并接入 `check_verified()`。唯一语义硬红线：`uncertainty_flags=figure_estimated`（从图估算）的研究进表 → `META_STATUS=figure_estimated_blocked`；MLDE 允许图示近似供幻灯叙事，MA 零猜测红线不允许其进合并，冲突时以 MA 为准。其余语义 advisory 不阻断；`--trust-data` 可显式放行；无语义标注的存量表完全兼容。
+- **明确未吸收**：MLDE 的「从图估算直接进数值」、P 值作为合并主输入、PPT 桥接 JSON——下游/红线不兼容，理由记录在 `references/semantic_annotations.md` §0。
+- **Docs**：新增 `references/semantic_annotations.md`（完整规范）；`data_templates.md` 通用选填列节 + SKILL.md §2.3 加指针。
+- **Tests**：新增 `tests/test_extraction_semantics.py`（9 用例）。语义 9/9 通过；回归 `test_extraction_gates.py` 5/5、`test_extract_quality_gate.py` 4/4 通过。
+
+### 同日续改（评估报告后续动作）
+
+- **Moved · 统计语义上收 ct-base**（§16.24 总纲）：`SEMANTIC_FIELDS` / `DOMAIN_BASELINE_COVARIATES` /
+  `DOMAIN_ALIASES` / 终点层级陷阱表 / 通用校验函数 `validate_semantic_annotations()` 移至
+  `ct-base/scripts/statistical_semantics.py`（单一真源），登记进 `publish_inject.SHARED_ASSETS` 与
+  `shared_sync_check._PY_STRICT` + `_OPTIONAL_MISSING_OK`（渐进接入，不污染全库基线）。
+  MA 侧 `extract_assist.py` / `extraction_guard.py` 改为 import + 开发态路径回退，不再自持字典副本；
+  MA 独有的 `figure_estimated` 硬红线与提示措辞保留在叶子侧。注入副本与真源逐字一致。
+- **Unfrozen · A4 自动提取**（用户裁定）：`adapters/features.py` 的 `a4_extraction` 与 `fastpath_pdf`
+  由 False→True，三处旁路（`/api/upload_pdf`、`/api/upload_pdf_auto`、`fastpath data_mode="pdf"`）
+  随闸门自动放行；同步发布副本 `workbench/publish/adapters/features.py`（字节一致）；更新
+  `SKILL.md` §2.3 与 `references/chat_orchestration.md` 的 SUSPENDED→ENABLED 声明。
+  ⚠️ 解冻 ≠ 无人值守：`stamp --confirm` 人工核验闸仍是红线，`needs_review/failed` 结果仍需人工审核。
+- **Added · CI 一致性交叉校验**（吸收 MLDE `statistical_conventions.md` §2.2）：
+  `extract_assist.py validate` 对 precomputed 类型新增 ① 点估计须落在 95%CI 内（出界=录入/对数换算错误，
+  硬错误）、② 95%CI 跨越零效应值（合法的不显著结果，**仅警告不阻断**，仍可参与合并）。
+  新增 `EFFECT_NULL` 尺度映射（对数尺度 null=0 / 原始比率 null=1 / 差值 null=0；ROM/ZCOR 尺度依实现而定，
+  不判定以避免误报）。修复上一轮只做 `lower95<=upper95` 方向检查的缺口。
+- **Tests**：新增 `tests/test_extraction_ci_consistency.py`（8 用例）。全套回归 26/26 通过
+  （语义 9 + CI 8 + 门禁 5 + 质量闸 4）。
+- **共享件闸门**：`shared_sync_check.py` 对 MA 自检通过；报告中的 `wb_ui_check.py` 与
+  `writing_quality.md` 两项漂移为本次之前既存的历史遗留，与本次改动无关，未擅自同步。
+
+### 同日再续（2026-12-08）· 表格模板扩展：`adapters/pdf_extractor.py`
+
+- **动因**：承接「降低 needs_review 比例」建议中的「扩表格模板」分支。对 `adapters/pdf_cache`
+  抽样 10 篇（6 篇有效 PDF）做模板缺口诊断，发现 14 个 `all-tiers-no-template-hit` 页，
+  其中一类是高频真实版式、多类是参考文献/双栏正文被无边框重建为伪表。
+- **Added · T_SPLIT_CI**（`t_split_ci`）：估计值与 95%CI **分列**的森林表/对比表
+  （实证 `doi_10_3390_biomedicines11020279` p6：`0.51` / `[0.35–0.76]` 各占一格）。
+  要求 `lo <= est <= hi` 且配对行过半；多组并列**固定取最左组**并按列序审计，
+  不按「配对数最多」选组（后者会随缺值换组，等于隐式猜测结局归属）；
+  比值度量约束 `est > 0`，度量无法从局部表头判定时记 `HR/OR/RR` + `measure_inferred=true`。
+- **Added · T_DICHOT_SPLIT**（`t_dichot_split`）：events 与 total 分列的四格表。
+  仅在表头同时含 event/n 线索、整数、`0 <= events <= n`、`n >= 10` 时产出；
+  不做无表头列序猜测，避免把基线表整数对误配成四格。
+- **Added · 伪表过滤**（`_is_junk_table`）：过滤参考文献页与正文双栏伪表，
+  `tier_report.*.junk_tables` 留痕；研究特征表与含任一数据信号的表强制放行（防误杀）。
+  全伪表页不再计入 `unresolved`，避免噪声污染模板覆盖率评估。
+- **实测对比**（同 10 篇抽样）：可提取行 17 → 34（新增 17 条 T_SPLIT_CI），
+  unresolved 14 → 10，模板命中新增 `T_SPLIT_CI`。
+  **needs_review 29 → 46（上升）**：新模板流水线的行仍按「单源→needs_review」红线路由，
+  扩模板提升的是**覆盖率与人工确认成本**，并不直接降低 needs_review 比例；
+  置信路由与 `stamp --confirm` 闸本次**未动**。
+- **Tests**：`adapters/tests/test_pdf_extractor.py` 新增 8 用例（24/24 通过）；
+  全套提取相关回归 50/50 通过。发布副本 `workbench/publish/adapters/pdf_extractor.py` 逐字同步。
+
+### 同日三续（2026-12-08）· 跨来源互证 + 分级放行 + 连续分列表 + 扫描页 OCR
+
+用户授权「能提高实际抓取效果的策略全上，不逐项确认」。本轮仅动 `adapters/pdf_extractor.py`
+（本地 + 发布副本），未改工作台前端、未发布、不 bump 版本号。
+
+- **Added · 跨来源互证**：`_fingerprint_match` 同时比对 ln(点估计) 与 CI 两端三个数
+  （仅点估计一致不算互证），证据池来自正文叙述行与外部 `reported_summary`——
+  表格不能自证。命中的四格表行标 `verified` + `cross-source-verified` 锚点，
+  被印证的正文行从 `rows` 去重（保留在 `_review.cross_source`），避免同一效应重复合并。
+- **Changed · 分级放行**：`keyword`/`header-split` colmap 四格表勾稽全过 → `verified`；
+  表头度量明确的 `T_SPLIT_CI`/`T_FOREST_TABLE`/`T_EFFECT_TABLE`/`T_CONT_BETA` 数值自洽 → `verified`。
+  `positional` 列序猜测、`measure_inferred`、行内 mean±SD 配对**仍 needs_review**。
+  `stamp --confirm` 人工闸未取消。
+- **Fixed · 跨行标签静默漏抓**：实测发现 PDF 把 `odds ratio` 断成 `odds\nratio`，
+  标签正则失配导致正文效应量整条漏抓、互证证据池为空。标签内部改为允许跨行空白，
+  间隔段改 `[\s\S]`。这是本轮唯一「修 bug」而非「加策略」的改动。
+- **Added · T_CONT_COLUMNS**：n/mean/SD 分列的连续结局表，实验臂/对照臂按表头关键词
+  定位；无臂名不按列序猜测（MD 符号会反转）。同格 `4.2 (0.8)` 与 `4.2 ± 0.8` 统一解析。
+- **Added · 扫描页 OCR**：`rapidocr_onnxruntime` 惰性单例，PyMuPDF 200dpi 渲染 → numpy BGR
+  （实测 PNG bytes 输入恒返回 None）；置信度为字符串须显式 `float()`。
+  `extract(..., ocr=True)` 默认开启，只补叙述通道不重建表格；`ocr=False` 保持旧行为。
+- **Changed · 研究特征表通道**：`T_META_TABLE` 无效应量，移入 `study_characteristics`，
+  不再以 `failed` 行污染 A4 审核台。新增统计字段 `cross_source_verified` /
+  `cross_source_deduped` / `cross_source_dropped` / `ocr_pages`。
+- **实测边界（如实）**：合成 RCT 样本四格表 `verified` + 互证命中 1 条，正文重复行去重；
+  但本地 10 篇抽样以综述/药代论文为主，无可互证四格表，`verified` 仍为 0、
+  `needs_review` 仍为 46（未下降），只是 `rows` 因特征表分流 34→19。
+  策略在 RCT 型文献上有收益，在该抽样上无收益——这是样本结构问题，不是策略失效的证据。
+- **Tests**：`adapters/tests/test_pdf_extractor.py` 34/34（含 2 项 OCR 端到端）；
+  全套提取相关回归 60/60。发布副本 `workbench/publish/adapters/pdf_extractor.py` 逐字同步。
+
+---
+
+## v2.35.0 — 2026-12-05 · GRADE 证据概要表（SoF）与证据轮廓（本地更新，未发布）
+
+用户裁定：执行「CT 系列外部调研」发现的 P1 项（第二批 #6「异质性/发表偏倚/网络 Meta 细化」）。核实后确认异质性（τ²/I²/Q + CINeMA）、发表偏倚（`funnel-plot.md` + Egger/Harbord/Peters + `trimfill` 任务）、网络 Meta（`bayesian_nma.md` / `component_nma.md`）、AMSTAR-2（`compliance-precheck.md`）均已实现；GRADE 已有 `grade` 任务（`run_grade`）与 `revman_complete.md` §X，但**缺标准交付载体**，故本轮只补这一真缺口。
+
+- **新增** `references/grade_summary_of_findings.md`：Summary of Findings 表（结局/研究数与人数/效应+CI/确定性符号/患者可读结论/脚注）+ Evidence Profile 五域（偏倚风险/不一致性/间接性/不精确性/发表偏倚，−1/−2 与理由）+ 网络 Meta 用 **CINeMA** 不套普通 GRADE + 输出契约 + 措辞纪律（certainty ≠ study quality）+ 反模式。
+- **接线**：`SKILL.md` §5 Output specification 增 GRADE deliverable 段；`references/review_workflow.md` §0.1 能力表 GRADE 行补 SoF 指针；version 2.34.0 → 2.35.0。
+- **来源**：GRADE Working Group / GRADE handbook / Cochrane Handbook v6.x；方法部件迁移自外部调研（AERS `systematic-review-guide` / `systematic-reviewer`），按 ct-base §13 改写。
+- **未发布**：本轮仅本地；未推仓库、未发布三平台。
+
+---
+
 ## v2.34.0 — 2026-11-20 · 选题评估云端化 + 全链路一致性收口 + 技能定位更新
 
 - **选题临床评分上移 Coze**：`topic_scoring` 工作流串联 LLM 临床判断节点，新增 `topic_scoring_finalize` 节点用同一评分引擎重算六维/裁决，输出契约保持 `{"assessment":...}`（本地解析零改动）；部署包 `coze_update_clinical_scoring_20261120_v149.zip`。本地 `block_a.a1_topic_selection` 相应去掉 `_llm_clinical_fallback` 二次覆盖（云端已判 `evidence_tags.clinical=llm` 时跳过），避免双重 LLM 调用盖掉云端分；旧云端仍兼容。
@@ -653,7 +1345,6 @@ All notable changes to the `meta-analysis` skill are recorded here. Format based
 
 ### Changed — 措辞对齐事实（零行为变更）
 
-- SkillHub 竞品扫描发现卡面带平台「需配置 API Key」徽章，被「不限 API Key」筛选器排除，与「用户无需配置任何 key」的事实相悖（徽章疑由 `network: required` 触发）。
 - `permissions.network_note` 明确 `The cloud-engine credential is bundled in-package — no user-side API key configuration is ever required.`
 - frontmatter `summary` / `description` 末句统一为「云端 R 引擎凭证随包分发，零用户侧配置」（英文段同步）。
 - 未改：云端 R 引擎调用契约、IPD opt-in 语义、分析能力集均不变。

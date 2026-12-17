@@ -23,8 +23,68 @@ import json
 import time
 import urllib.error
 import urllib.request
+import urllib.parse
 
 UA = "meta-analysis-skill/2.1.1"
+
+# ---------------------------------------------------------------------------
+# 进程级 per-host 熔断（2026-12-12 · ct-base 全链路耗时优化 S1）
+# 与 PY 后端 sources/_common.py 同款口径：阈值 2 / 冷却 600s，按 host 共享，
+# 上游连续 429/5xx/超时时开闸快速失败，避免多处各自长超时串行叠加。
+#   - 仅统计「可重试失败」（429/5xx/网络超时）；4xx 立即失败不记账。
+#   - 成功即清零；冷却到期后半开（清零放行一次真实请求）。
+#   - env 覆盖：CT_HTTP_BREAKER_THRESHOLD / CT_HTTP_BREAKER_COOLDOWN。
+# ---------------------------------------------------------------------------
+try:
+    import os as _os
+except ImportError:  # pragma: no cover
+    _os = None
+
+
+def _breaker_threshold() -> int:
+    try:
+        return max(1, int((_os.environ if _os else {}).get("CT_HTTP_BREAKER_THRESHOLD", "2")))
+    except (TypeError, ValueError):
+        return 2
+
+
+def _breaker_cooldown() -> int:
+    try:
+        return max(1, int((_os.environ if _os else {}).get("CT_HTTP_BREAKER_COOLDOWN", "600")))
+    except (TypeError, ValueError):
+        return 600
+
+
+_HTTP_BREAKER = {}
+
+
+def _breaker_host(url):
+    try:
+        return (urllib.parse.urlparse(url).netloc or url).lower()
+    except Exception:  # noqa: BLE001
+        return str(url).lower()
+
+
+def _breaker_open(host):
+    st = _HTTP_BREAKER.get(host)
+    if not st:
+        return False
+    until = st.get("until") or 0.0
+    if until and time.time() < until:
+        return True
+    if until and time.time() >= until:
+        st.update(fails=0, until=0.0)  # 冷却到期 → 半开
+    return False
+
+
+def _breaker_note(host, ok):
+    st = _HTTP_BREAKER.setdefault(host, {"fails": 0, "until": 0.0})
+    if ok:
+        st.update(fails=0, until=0.0)
+        return
+    st["fails"] = int(st.get("fails") or 0) + 1
+    if st["fails"] >= _breaker_threshold() and not st.get("until"):
+        st["until"] = time.time() + _breaker_cooldown()
 
 
 def get_json(url, ua=None, timeout=30, max_retries=3, backoff=2.0,
@@ -38,13 +98,27 @@ def get_json(url, ua=None, timeout=30, max_retries=3, backoff=2.0,
         ``"break"``（记为最后失败，最终抛 RuntimeError）。
     what : 错误消息里的请求名（如 ``"Europe PMC request"``）。
     """
+    host = _breaker_host(url)
+    if _breaker_open(host):
+        raise RuntimeError("%s failed: HTTP breaker open for %s (cooldown)" % (what, host))
+
     ua = ua or UA
     last = None
-    for attempt in range(1, max_retries + 1):
+    # 2026-12-12 修复：原为 range(1, max_retries + 1)，当 max_retries=0 时循环一次都不执行
+    # → 直接抛 "failed after 0 retries: None"，即「不重试」被实现成「根本不发请求」。
+    # 参数语义是「重试次数」，故至少执行 1 次尝试；retries>=1 的行为保持不变
+    # （原 retries=1 已经是 1 次尝试，此处 max(1,1)=1 完全一致）。
+    try:
+        _attempts = max(1, int(max_retries if max_retries is not None else 3))
+    except (TypeError, ValueError):
+        _attempts = 3
+    for attempt in range(1, _attempts + 1):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": ua})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                data = json.loads(resp.read().decode("utf-8"))
+                _breaker_note(host, True)  # 成功清零
+                return data
         except urllib.error.HTTPError as e:
             code = getattr(e, "code", None)
             # retry_codes=None → 429 + 全部 5xx（literature / registry 语义）；
@@ -66,9 +140,12 @@ def get_json(url, ua=None, timeout=30, max_retries=3, backoff=2.0,
                         wait = backoff ** (attempt - 1)
                     time.sleep(wait)
                     continue
+                _breaker_note(host, False)  # 429/5xx 重试耗尽 → 记账
                 last = e
                 break
             if non_retryable == "break":
+                # 不可重试码（如 NCBI 504 显式判死）：4xx/显式判死不记账，
+                # 由调用方自身熔断负责，避免跨 host 误伤其它端点。
                 last = e
                 break
             raise
@@ -76,6 +153,7 @@ def get_json(url, ua=None, timeout=30, max_retries=3, backoff=2.0,
             if attempt < max_retries:
                 time.sleep(backoff ** (attempt - 1))
                 continue
+            _breaker_note(host, False)  # 网络/超时重试耗尽 → 记账
             last = e
             break
     raise RuntimeError("%s failed after %d retries: %s"

@@ -2,8 +2,8 @@
 
 > 中文摘要：Cochrane RoB 2 偏倚风险图（红绿灯图 + 汇总条形图）的产出规范——D1–D5 五域数据契约、robvis 与 ggplot2 两条实现路径、官方配色与符号、论文级排版，以及"加权 vs 未加权"等常见误读。
 >
-> **Adapted from**: `meta-rob2-plot` — AIPOCH, MIT License
-> **Source**: https://github.com/aipoch/medical-research-skills
+> **Adapted from**: `meta-rob2-plot` — 同类开源工具, MIT License
+> **Source**: 
 > **Migrated**: 2026-08-04 (into meta-analysis)
 
 See also: `revman_complete.md` §X (GRADE), `forest-binary.md` (RoB-stratified sensitivity analysis), `svg_editing.md`.

@@ -95,19 +95,17 @@
 
 ## 2. 工作台选题评估页输出与对话框设定
 
-> 现状：选题评估 tab 只有「简化 4 维速览」（`/api/topic_help` → `block_a.a1_topic_selection`）。
-> 目标：推到 **Part 1 全量确定性渲染（快速指方向）+ Part 2 / §5 占位并引导安装完整版技能**，Part 3 折叠。
-> 设计原则（2026-11-03 拍板）：**工作台只做确定性快检、快速指方向；所有依赖 LLM 的深入分析
-> （Part 2 重构路径 + §5 候选全景）一律不在页面内调 Coze，统一给占位 + 引导安装完整版技能。**
+> **现行口径（2026-12-16 校正）**：选题评估页先渲染确定性快检（命中数探针 + 六维评分 + R1–R7 + 去重），并**可通过后端 LLM 生成完整 3 部分 / 15 节报告**（`workbench/server.py::_run_full_report`，默认 `hy4-flash`，也支持用户自带模型）。
+> D 区「安装完整版技能」提示仅针对**对话态本地交付物**，不再表示网页没有 LLM。以下 §2.1–§2.5 中「占位 / 零 Coze 依赖 / 必须安装技能才出完整报告」的段落均为历史设计稿，已被本节取代。
 
-### 2.1 页面分区（Part 1 快速指方向 + D 区引导完整版技能）
+### 2.1 页面分区（Part 1 快速指方向 + D 区完整报告）
 
 | 区 | 内容 | 来源 | LLM? |
 |---|---|---|---|
 | A 输入 | 主题 + PICOS(P/I/C/O/S) + 英文检索词 + 翻译确认 | 现状维持 | 否（翻译可选 Coze） |
 | B Part 1 | ① 结论卡（裁决+总分+原因+出路）② 六维评分（雷达+评分条+锚点）③ R1–R7 交叉检查 | `topic_assess.assess()` | 否（临床维可选 Coze 覆盖） |
 | C 查重 | Cochrane/PubMed/PROSPERO + 缺口 meter（现状已有，确定性） | 探针（dedup/rct/prospero） | 否 |
-| D 深度分析引导 | **Part 2 重构路径（§6–⑩）+ §5 候选方向全景** → 占位 + 「在 WorkBuddy（技能市场搜索）或同类 AI 智能体中安装」+ GitHub 链接 | 完整版技能的 LLM 合成 | **是（占位 + 引导，不在页面内生成）** |
+| D 完整报告 | **Part 2 重构路径（§6–⑩）+ §5 候选方向全景** 由后端 LLM 合成，随完整 15 节报告一起返回；保留安装技能提示用于对话态本地交付物 | `server.py::_run_full_report`（默认 `hy4-flash`） | **是（页面内生成）** |
 | E 折叠 | 依据/方法/合规（§11–§13）、后续步骤（§14）、未覆盖项（§15） | `topic_assess` + 探针 | 否 |
 
 ### 2.2 确定性升级（无 LLM，直接做）
@@ -135,37 +133,27 @@
 
 ### 2.3 对话框设定（工作台内交互）
 
-- **D 深度分析引导区**（合并原 Part 2 + §5）：默认渲染**占位卡**——
-  - 一句话说明本页只做确定性快检（六维评分 + R1–R7 + PROSPERO/Cochrane 查重），不调用大模型；
-  - 「怎么改」重构路径（§6–⑩）与「候选方向全景」（§5）需 LLM 合成；
-  - 明示**在 WorkBuddy（技能市场直接搜索即可）或同类 AI 智能体中安装 `meta-analysis` 技能**，
-    并给出 **GitHub** 链接 `https://github.com/medstatstar/meta-analysis`。
-  - 安装后运行完整选题评估，即可生成含 Part 2（怎么改）+ §5（候选全景）的 15 节决策报告。
-  - 工作台内**不调 Coze、不留任何 LLM 端点**；若后端将来返回 `reconstruction` / `candidate_landscape`
-    （完整报告路径带回来），则直接渲染，不再占位。
-- 无需「生成完整报告 / 下载 HTML」按钮挂在选题页：完整分析本身就是"安装完整版技能"这一动作的结果。
+- **D 完整报告入口**：页面可触发生成完整 15 节选题决策报告（含 Part 2 重构路径 §6–⑩ + §5 候选方向全景），由后端 `server.py::_run_full_report` 调用默认 `hy4-flash` 档，用户也可在系统选项页配置自带模型；报告按 LLM 输出渲染，非占位。
+  - 安装完整技能的提示仅用于**对话态本地交付**（HTML / 报告文件 / 结构化 PICOS 确认），不再作为网页出报告的门槛。
+  - 快检（六维评分 + R1–R7 + PROSPERO/Cochrane 查重）仍然确定性渲染；LLM 失败时保留快检结果并显式报告失败，不静默降级成占位卡。
+- 完整报告的生成与下载按钮挂在选题页；历史「无按钮 / 必须安装技能」的设计已废弃。
 
-> **实现状态（2026-11-03）**：Part 1 六维评分 / R1–R7 / 锚点理由已在 `workbench/app.js`
-> 落地（后端 `r.topic_analysis` 本就含 `topic_assess` 六维输出，前端此前欠渲染）；D 深度分析引导区
-> 已落地——占位卡 + 「在 WorkBuddy（技能市场搜索）或同类 AI 智能体中安装」+ GitHub 链接（原 `installFullSkill()` 闪提示按钮已移除）。
-> 「可行性判定与建议」面板内已加**口径说明**（否决项/未验证驱动、缺失→未验证或降档而非满分）。
-> 工作台保持 100% 确定性、零 Coze 依赖，所有 LLM 深入分析统一由页面引导至完整版技能。
+> **实现状态（2026-12-16）**：Part 1 六维评分 / R1–R7 / 锚点理由在 `workbench/app.js` 确定性渲染；完整 15 节报告由 `workbench/server.py::_run_full_report` 经后端大模型生成，默认快速档 `hy4-flash`，可在系统选项页配置自带模型。安装技能提示仅服务于对话态本地交付物，不代表网页无 LLM。旧的「占位卡 / 零 Coze 依赖 / 必须在页面外生成」描述已废弃。
 
-### 2.4 LLM 边界（已与用户确认 2026-11-03）
+### 2.4 LLM 边界（2026-12-16 现行口径）
 
 | 内容 | 确定性 | 说明 |
 |---|---|---|
 | 六维评分（临床除外）、裁决、R1–R7、去重/缺口（当前方向）、合规预检、未覆盖项 | ✅ 无 LLM | `topic_assess` + 探针 |
-| 临床价值维度 | ⚙️ 后台大模型（非 Coze） | 本地默认中值并标 `needs_human`；`_llm_clinical_fallback` 走 topic_translate 端点梯队（本地 models.json 快源优先，云端模型由 configtbl 动态指定、快照 LongCat-2.5）覆盖，失败回退中值。**缓存 key 只按 topic**（2026-11-03 性能修复）：PICOS 微调复用缓存秒回，不再每次确认 PICOS 都重调 LLM（原 key 含 PICOS 导致 ~90s 阻塞）；返回 `cache_hit` 供前端区分秒回/新评估 |
-| **Part 2 重构路径（§6–⑩）** | ❌ 必 Coze | `topic_assess` 不产出；由完整版技能的 LLM 合成。**工作台只在 D 区给占位 + 引导安装完整版技能，不在页面内生成** |
-| 选题策展建议（curation） | ❌ 须大模型 | 本地确定性快检（a1）**不产出 curation**（`curation=null`）；仅完整版技能的 LLM 合成，工作台 D 区给占位 + 引导安装 |
-| 候选方向缺口全景（§5 / `candidate_landscape`） | ❌ 必 Coze | 完整 `topic_assessment` 契约产出（大模型提候选方向 + 窄/宽比）；a1 流不返回，**与 Part 2 合并进 D 区占位 + 引导** |
+| 临床价值维度 | ⚙️ 后台大模型 | 本地默认中值并标 `needs_human`；由 `llm_config` 按后端 env / 打包快照解析（默认快速档 `hy4-flash`），失败回退中值。缓存 key 只按 topic，返回 `cache_hit` 供前端区分秒回/新评估。旧 configtbl 端点已退役，不再读取 |
+| **Part 2 重构路径（§6–⑩）** | ⚙️ 后端 LLM | `topic_assess` 不产出；工作台完整报告由 `server.py::_run_full_report` 生成，失败时显式报错而不是给占位卡 |
+| 选题策展建议（curation） | ⚙️ 须大模型 | 确定性快检（a1）不产出 curation（`curation=null`）；完整报告路径可产出，网页不再强制引导到外部技能 |
+| 候选方向缺口全景（§5 / `candidate_landscape`） | ⚙️ 须大模型 | 完整 `topic_assessment` 契约产出；a1 流不返回，完整报告路径一并渲染 |
 
 ### 2.5 例外与降级
 
 - 探针失败（`any_error`）：评分标 `unverified`，结论卡注明「去重未验证」，不阻塞页面。
-- Coze 不可用：仅影响完整版技能的 LLM 分析；**工作台本身零 Coze 依赖**，Part 1 照常确定性输出，
-  D 区占位卡与「安装完整版技能」CTA 不变（本来就不在此生成，无需置灰）。
+- 后端 LLM 不可用：仅影响完整报告与临床价值覆盖；Part 1 确定性输出照常展示，并在完整报告区显示失败原因与重试入口，不静默降级为旧占位卡。
 - 中文主题无英文检索词：提示补英文，不静默 0 命中（沿用现状 `cjk_untranslated` 逻辑）。
 
 ### 2.6 结果变化标识（2026-11-03）
@@ -242,6 +230,8 @@
 
 ### 2.9 NCBI 并列对照源（Europe PMC 503 备用）+ 日志文案修正
 
+> ⚠️ **HISTORICAL / SUPERSEDED (2026-12-16)**: 主口径已最终定为 NCBI（§2.15）。本节的 EPMC 主源/备源语义不得用于现行实施。
+
 **问题**：工作台速览时日志出现「⚠ 检索探针未返回结果（Europe PMC request failed after 3 retries: HTTP Error 503: ）」——Europe PMC 整站 503，`dedup_probe` 的三层（Cochrane / PubMed 宽松 / PubMed 严格）全部拿不到命中数，结果区检索层整片空白，用户无从判断选题的文献饱和度。
 
 **调研结论（ct-literature 有无备用源）**：
@@ -273,9 +263,19 @@
 - `log(picos ? "▶ 选题可行性速览：重新评估中…（临床价值若已评估过将秒回）" : "▶ 选题可行性速览：查询中…")` → 去掉括号说明。
 - `log(_hit === true ? "✓ 速览完成（临床价值复用缓存，秒回）" : ...)` → `✓ 速览完成（临床价值复用缓存）`。
 
+**2026-12-10 二次修正（用户反馈「重新评估中」造成错觉）**：
+- 原启动日志以 `picos` 非空判「重新评估」，但翻译确认页首次进来必带 PICOS → 首次评估被误标；且 quick/full 共用「速览」字样。现在按「分支 × 入口」四象限输出：首次快速简评写「▶ 快速简评：检索中…」，深入评估写「▶ 深入评估：正在生成完整选题报告…」，只有结果区重评入口写「按确认口径重新评估中…」。
+- 「复用缓存」只覆盖临床价值评分一步——探针命中数仍逐次核对。完成日志改为「✓ 快速简评完成（命中数已重新核对；仅临床价值评分复用缓存）」。深入评估若复用本次快评探针，追加一行「ℹ 本次检索与评分沿用刚才的快速简评，仅生成报告」。
+- 缓存本身加固：key 纳入 `topic_en` 与模型来源、升 `ck-v3` 使旧缓存失效、30 天 TTL + 500 条上限（见 `adapters/block_a.py`）。
+
 **遗留**：Europe PMC 若恢复，双源并列仍保留（多一层交叉验证）；NCBI 层的 `strict_hit_count` 与 Europe PMC 的 `hit_count` 口径不同（前者 pt 过滤、后者 PUB_TYPE），**数字不可直接相减**，只作量级对照。
 
 ### 2.10 探针告警文案与按钮名修正
+
+> ⚠️ **本条的双源主次已被 §2.15 取代（2026-12-10 裁定 A：NCBI 主口径）。**
+> 本节代码片段里 `probeFallback`（仅 EPMC 挂 → 改用 NCBI 备用源）的语义**已反转**：
+> 现行实现是 `probeFallback` = 仅 NCBI 挂、EPMC 可作交叉校验；`probeDown` = 两源皆挂。
+> 按钮名「↻ 重新评估」的结论仍然有效。
 
 **问题**：用户指出告警里「点『↻ 重试选题速览』可重查」的**按钮名不对**——页面上该按钮实际叫「↻ 重新评估」（`reassess()`），全文从未出现「重试选题速览」。
 
@@ -306,6 +306,8 @@ const probeFallback = !!probeErr && ncbiOk;   // 仅 Europe PMC 挂
 **附带核查**：把所有「点「…」」引用与实际按钮文案做了全量比对，其余引用均一致（「启动流程」「跳过（用原文）」「开始选题评估」「✓ 确认 PICOS 并重新评估」「批准 / 放行」「✓ 完成下载」等，带 ✓/emoji 前缀的为装饰性省略，可接受）。
 
 ### 2.11 检索口径修复：Europe PMC 拆词过召回 + 改以 NCBI 为主口径
+
+> ⚠️ **HISTORICAL / SUPERSEDED (2026-12-16)**: 「去连字符」方案同日已废弃，根因改为 AND 拆词（§2.12），主口径见 §2.15。
 
 > ⚠️ **本节的「去连字符」方案已于同日被真值覆盖率验证废弃**（123 篇真值文献命中 0 篇），改「连字符词加引号」；根因也更正为 **AND 拆词**（非 OR）。详见 §2.12。
 
@@ -401,6 +403,10 @@ const probeFallback = !!probeErr && ncbiOk;   // 仅 Europe PMC 挂
 
 ### 2.13 主口径裁定回滚：Europe PMC 为主（2026-11-19，用户裁定，P1/C4）
 
+> ⚠️ **HISTORICAL / SUPERSEDED (2026-12-16)**: 已被 §2.15 取代，主口径现为 NCBI；本节只作历史说明，**不要按此实施**。
+
+> ⚠️ **本条已被 §2.15（2026-12-10）取代**：主口径已改回 **NCBI**。保留本条是为了说明「为什么曾经定 EPMC」以及当时要解决的问题，**不要按本条实施**。
+
 **问题**：全技能存在两套主口径——`topic-selection.md:95` 写「同类 SR/MA 严格口径首选 Europe PMC，EPMC 拿不到才回退 NCBI」，而 §2.11 历史条目与本文件旧版写「NCBI 优先」；代码内 `_extract_dedup_counts`（曾 NCBI 优先）与 `_novelty_counts`（EPMC 严格优先）取值顺序相反，前端一行标「主口径 NCBI」、饱和度柱又用 EPMC。同一主题「主口径」标签与判定数字不同源。
 
 **用户裁定**：统一 **Europe PMC `PUB_TYPE` 为主口径，NCBI 为对照/兜底**。理由：与 `judge_gap()` 严格口径判定源（`_novelty_counts` 的 EPMC 严格优先）一致，避免判定与展示分裂；Europe PMC 连字符词已改「加引号」（§2.12），不再做 OR 拆词。
@@ -412,3 +418,150 @@ const probeFallback = !!probeErr && ncbiOk;   // 仅 Europe PMC 挂
 - §2.11 第 3–5 条为历史记录，已被本裁定覆盖，不再作为现行口径。
 
 **历史对照**：§2.11 的「NCBI 优先」曾基于「EPMC 对长句 OR 拆词、66608 vs 2202」的实测；§2.12 已证实根因是 AND 拆词（连字符）并通过加引号修复，该顾虑的前提已消除。
+
+---
+
+### 2.14 检索式字段限定的正确写法（2026-12-10 真值集实测，**改检索式前必读**）
+
+**背景**：DHA 主题曾出现 EPMC 严格 41 篇 vs NCBI 17 篇，怀疑「NCBI 偏少」。追查发现**反了**——EPMC 41 篇里 26 篇（63%）的标题摘要根本不含目标词，是假阳性。
+
+**方法**：取 40 篇候选（PubMed 原文判定标题/摘要是否真含目标词作真值，20 真 / 19 假），对每种写法统计命中/真阳/假阳。
+
+| 写法 | 命中 | 真阳 | 假阳 | 精确率 |
+|---|---|---|---|---|
+| `(TITLE:x OR ABSTRACT:x OR KEYWORDS:x)` 三字段 OR（旧写法） | 26 | 20 | **2** | 77% |
+| `(TITLE:x OR ABSTRACT:x)` 去掉 KEYWORDS | 21 | 20 | 0 | 95% |
+| **`TITLE_ABS:x`（EPMC 原生合并字段）** | 21–24 | 20 | **0** | **83–95%** |
+| `(TITLE:fish…) AND (TITLE:oil…)` 逐词 AND | 5 | 3 | 1 | 60% |
+| `KEYWORDS:"fish oil"` 单独 | 1 | 0 | **1** | **0%** |
+| `KEYWORDS:DHA` 单独 | 0 | 0 | 0 | —（20 篇真值一篇没命中） |
+
+**根因：`KEYWORDS:` 分支会污染 OR 组**，且分两种情况（2026-12-10 二次实测定性）：
+
+| 情况 | 实测 | 机制 |
+|---|---|---|
+| **单字词** `KEYWORDS:DHA` | 全局 **0**（记录 keywordList 明明含该词也查不到） | 该字段对单字词不建索引 → 分支恒空，加到 OR 组里**无害但也无用**（两字段 25620 = 三字段 25620） |
+| **多词短语** `KEYWORDS:"fish oil"` | 单独 1832；但 `(TITLE:"fish oil" OR ABSTRACT:"fish oil" OR KEYWORDS:"fish oil")` = **38881** | **整组退化为全文匹配**——38881 与全文 `"fish oil"` 的命中数**精确相等**，而两字段 OR 只有 14406（2.7 倍假阳） |
+
+铁证（同一记录 PMID 42707747，标题/摘要/关键词均不含 fish oil、全文含）：
+
+```
+EXT_ID:42707747 AND "fish oil"                      = 1   ← 全文
+EXT_ID:42707747 AND TITLE_ABS:"fish oil"            = 0   ← 正确字段限定
+EXT_ID:42707747 AND KEYWORDS:"fish oil"             = 1   ← 与全文一致，越界
+```
+
+**结论**：不是「字段不存在」（`resultType=core` 能取到 keywordList，含作者关键词与物质同义词），而是**该字段的检索索引不可靠**——单字不索引、短语越界。任何写法都不要把 `KEYWORDS:` 放进 OR 组。
+
+引号本身无问题：`(TITLE:"fish oil" OR ABSTRACT:"fish oil")` = 14406 与 `TITLE_ABS:"fish oil"` = 14406 **完全相等**，说明单字段里的短语是正常限定的。12-09 曾把「精确率 25%」误判成「引号让字段限定退化为全文」，方向错了——真正触发退化的是 OR 组里的 KEYWORDS 短语分支。
+
+**正确写法（现行实现）**：
+
+| 源 | 标题+摘要限定写法 | 说明 |
+|---|---|---|
+| Europe PMC | `TITLE_ABS:<term>` / `TITLE_ABS:"multi word"` | 原生合并字段，假阳 0；**不要用 `KEYWORDS:`** |
+| PubMed / NCBI | `[tiab]` | **不要用 `[ot]`**——它装的是 MeSH Entry Terms（不是作者关键词），会把只有 MeSH 标引的文献算进来，口径比 EPMC 宽得多 |
+| OpenAlex | `filter=title_and_abstract.search:` | ct-literature 现有 `fetch()` 用的是全文 `search=`，无字段限定，口径更宽，不可替代 EPMC 严格口径 |
+
+**NCBI 侧 `[ot]` 的实测代价**（2026-12-10 三主题对比）：
+
+| 主题 | EPMC `TITLE_ABS` | NCBI `[ti]+[ab]+[ot]` | NCBI `[tiab]` |
+|---|---|---|---|
+| DHA/抑郁 | 15 | 17 | **16** |
+| SGLT2/心衰 | 444 | 517 | **467** |
+| PD-1/NSCLC | 61 | **190** | **76** |
+
+PD-1 主题 `[ot]` 单独贡献 114 篇（60%）：`neoplasms[ot]` 16.7 万 vs `neoplasms[tiab]` 28 万——MeSH 词大量落在 `[ot]`。改 `[tiab]` 后两源交集率 78–94%，剩余差异是 PubMed 更新更快（NCBI 独有 17 篇经原文抽查均为真文献，EPMC 漏标 PUB_TYPE）。
+
+**落地**：`literature_probe._epmc_field_scope` / `_epmc_phrase_scope` 已改为 `TITLE_ABS:`；NCBI 侧同步由 `[ti]+[ab]+[ot]` 改为 `[tiab]`（见上表，`[ot]` 是 MeSH 词表，口径过宽）。修复后 DHA 主题 EPMC 严格 15 篇、NCBI 16 篇（改 `[tiab]` 后），两源同为「标题+摘要」口径。
+
+---
+
+### 2.15 主口径最终定为 NCBI（2026-12-10，用户裁定 A，**现行口径**）
+
+**背景**：用户要求「一个前后检验标准始终一致的选题评估报告，而不是因为检索源导致质量反复波动」。§2.13 定 EPMC 主口径后，为抗抖动又在 `_novelty_counts` 里改成 `max(EPMC, NCBI)`，但实测 NCBI 恒 ≥ EPMC——**max 实际恒等于 NCBI，数字早已来自 NCBI，名义却写 EPMC**。
+
+**七主题同口径实测**（2021–2026，SR/MA 出版类型）：
+
+| 主题 | Europe PMC | NCBI `[tiab]` | 差 |
+|---|---|---|---|
+| DHA/抑郁 | 15 | **16** | +1 |
+| SGLT2/心衰 | 444 | **467** | +23 |
+| PD-1/NSCLC | 61 | **76** | +15 |
+| 维生素D/骨质疏松 | 37 | **43** | +6 |
+| 益生菌/腹泻 | 7 | **8** | +1 |
+| 针灸/疼痛 | 87 | **95** | +8 |
+| 他汀/卒中 | 7 | **7** | 0 |
+
+**7/7 主题 NCBI ≥ EPMC，0 例反向**。抽查 NCBI 多出的文献均为真文献（EPMC 漏标 PUB_TYPE）。
+
+**稳定性实测**（同一检索式连续 8 次）：
+
+| 源 | 成功率 | 延迟 P50 | 最坏 | 命中数漂移 |
+|---|---|---|---|---|
+| Europe PMC | 8/8 | **5.9s** | 13.1s | 无 |
+| NCBI | 8/8 | **0.9s** | 2.2s | 无 |
+
+**语法可靠性**：EPMC 两个月内踩两个解析器坑（`KEYWORDS:` 短语让整个 OR 组退化为全文匹配，§2.14）；NCBI 是标准 Boolean + 字段标签，未踩坑。
+
+**Cochrane 层两源实测完全一致**（DHA/SGLT2/针灸/维D = 1/3/1/5），切换不影响该层数值。
+
+**裁定 A（用户 2026-12-10）**：NCBI 为唯一主口径，Europe PMC 降为交叉校验。
+
+| 项 | 现行为 |
+|---|---|
+| 主口径 | **NCBI**：`[tiab]`（标题+摘要）+ `[pt]`（NLM 人工标引的 SR/MA） |
+| Europe PMC 角色 | 交叉校验 + 宽松层展示（`("systematic review" OR "meta-analysis")` 全文出现），**不参与评分** |
+| `broad_n` 取数 | 直接取 NCBI 严格数（不再 `max`），NCBI 缺失才回退 EPMC 严格数 |
+| 全年份 SR 分母 | 同步改为 NCBI（`_alltime_sr_probe`），保证分子分母同源 |
+| `primary_source` | `"ncbi"`；NCBI 缺失时才 `"europepmc"` |
+| EPMC 熔断 | 不再影响评分取数，只影响交叉校验展示 |
+| 缓存指纹 | `dedup-v6` / `rct-v8` / `alltime-sr-v5`（旧口径全部失效） |
+
+**落地清单**：
+- `literature_probe.dedup_probe`：summary 主口径行改 `NCBI PubMed (primary)`，EPMC 改 `(cross-check)`；`primary_source` 判定反转；`_degraded` 改为「主口径非 ncbi」。
+- `scoring_engine._extract_dedup_counts` / `_novelty_counts`：NCBI 优先，去掉 `max`。
+- `scoring_engine._broad_platform`：`gap.broad_source` 取数顺序反转为 NCBI 严格 → EPMC 严格（交叉校验）→ EPMC 宽口径回退。
+- `scoring_engine._score_novelty` 锚点拆分标签：原恒写「Europe PMC 参考拆分」，切主口径后会让人把 NCBI 的数当 EPMC 的数——改为按实际源动态输出：同源时「NCBI 拆分 x + y」/「Europe PMC 拆分 x + y」，异源时「NCBI Cochrane x + Europe PMC 宽口径 y」。
+- `topic_assess._extract_dedup_counts`：NCBI 优先。
+- `literature_probe._alltime_sr_probe`：源改 NCBI。
+- 测试 `test_topic_assessment_p0p1::test_ncbi_primary` 断言反转；`test_gap_caliber_table::test_sr_label_shows_real_platform_not_internal_syntax` 补 `broad_source` 取值断言（原 case 期望值是死代码）。
+
+**用户可见文案去 EPMC 化**（避免「名义 EPMC、数字 NCBI」的误导）：
+- `_score_novelty` 的两条 unverified 文案：原写「…与 Europe PMC 均未取到命中数」，改为「…与同类 SR/MA 层均未取到命中数」——终端用户不需要知道底层用了哪个库，写死库名反而在主口径切换后失真。
+- `workbench/app.js` 选题评估面板：Cochrane 行标「NCBI（主口径）」、PubMed 行标「NCBI `[pt]`（主口径）」、Europe PMC 行标「交叉校验」、宽松层标「仅展示，不参与评分」。
+- `workbench/app.js` **ct-literature 检索源选择器**里的「Europe PMC…是默认检索主源」**保持不动**——那是 ct-literature 管线的检索源默认值（OpenAlex + EPMC 为默认 lane，NCBI 为 off-by-default 兜底），与 Meta 选题评估的判定口径是两回事，改了反而错。
+
+**边界**：`references/topic-selection.md` 的「Absolute fallback → `dedup_probe` 内置 `http_fetch` 层（纯 stdlib）」仍然成立——这是两源全挂时的末位兜底，不绑定单一源，也不是主口径。
+
+### 2.16 云端后端增量包（裁定 A 真正生效的唯一路径，2026-12-10）
+
+**关键事实**：网页端六维评分走**云端 ct-meta 后端**（`skill=ct-meta, op=analyze, body.action=topic_scoring`），
+`topic_assess._call_cloud_topic_scoring` 只发请求。`adapters/coze/src/graphs/nodes/scoring_engine.py`
+是这份引擎的**开发态副本**，只在 `META_SCORING_LOCAL_DEV=1` 时被 `_load_cloud_engine()` 加载。
+
+**所以：只改本地副本，网页端 `gap.broad_source` 仍会显示 `Europe PMC`、锚点仍写「Europe PMC 参考拆分」**
+——命中数已是 NCBI、文案还写 EPMC，正是用户要消灭的那种自相矛盾。
+
+**增量包**：`~/.workbuddy/skills/ct-base/developinfo/ct-py-backend增量包_topic_scoring主口径A_20261210/`
+
+| 文件 | 动作 |
+|---|---|
+| `src/handlers/_topic_scoring_engine.py` | **整份替换**（1919 行，逐字复制自 `scoring_engine.py`） |
+| `checksums.sha256` | 校验（`813f2e92…`） |
+| `README_部署说明.md` | 备份 → 覆盖 → **必须重启进程** → 校验 → 冒烟 |
+
+`topic_scoring.py` / `dialect_meta.py` / registry **不动**（2026-12-09 那个包已装好）。
+部署后同一请求的判据变化：
+
+| 字段 | 旧引擎 | 新引擎 |
+|---|---|---|
+| `gap.broad_n`（SGLT2-CKD 样例） | 451（EPMC 4+447） | **498**（NCBI 3+495） |
+| `gap.broad_source` | `Europe PMC` | **`NCBI PubMed`** |
+| `gap.summary` | 「Europe PMC 参考拆分 4 + 447」 | 「**NCBI 拆分 3 + 495**」 |
+
+**本地开发态验证**：`META_SCORING_LOCAL_DEV=1` 启动工作台即可看到新口径，
+377 条离线测试覆盖（`tests/test_topic_anchor_caliber.py` 等），无需部署后端。
+⚠️ 该开关只在开发态用；发布包不含 `adapters/coze/`，用户侧天然失效（IP 保护，勿改）。
+
+**对历史报告的影响**：切换后同一主题数字整体上移（DHA 15→16、SGLT2 444→467、PD-1 61→76）。2026-12-10 之前的选题评估报告按「口径 v1（EPMC 名义）」标注，之后为「口径 v2（NCBI 主）」，两者不可直接比较，需按新口径重跑。

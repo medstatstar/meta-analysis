@@ -4,6 +4,10 @@
 
 本文件列出 RevMan 5.x 中所有可用功能及其对应的 R 实现代码。用户在 RevMan 中熟悉的操作均可通过 R 精确复现。
 
+> ⚠️ **历史映射警告（2026-11-27 订正）**：本文件成文于 RevMan 5.x 桌面版时代，**部分断言在 RevMan Web 2024+ 下已过时**（方法学默认值、漏斗检验、NMA 支持、预测区间）。以下逐处加 `[5.x 旧行为]` 订正注记。
+> **现状权威基线请查 ct-base 单一真源**：`ct-base/references/cochrane_rm_defaults_2024.md`（含官方逐字引用与 URL）。
+> 关键差异速记：τ² 自 2024 起默认 REML（DL 可选）；HKSJ 可用但**非默认**（默认仍 Wald）；预测区间 RevMan 已自动计算；**RevMan 明确不实现漏斗图不对称检验、不支持 NMA**。
+
 ---
 
 ## I. Review Creation & Data Management
@@ -233,8 +237,10 @@ funnel(mh_result)
 
 ### 5.2 Add Contour Lines
 
+> `[5.x 旧行为]` contour-enhanced funnel 是 Handbook 13.3.4.4 建议，但 **RevMan 未内建**；下方为 CT 侧 R 实现。见 `ct-base/references/cochrane_rm_defaults_2024.md` §1。
+
 ```r
-# Revman: Funnel plot with contour lines
+# CT 侧实现（RevMan 未内建 contour）：contour-enhanced funnel
 funnel(mh_result, contour = c(0.9, 0.95, 0.99))
 ```
 
@@ -267,8 +273,10 @@ cat(sprintf("Q = %.3f, df = %d, p = %.4f\n",
 
 ### 6.2 Prediction Interval
 
+> `[5.x 旧行为]` 原注"仅在 metafor 中可用"已过时：RevMan Web 自 2024 起**自动计算预测区间**（可选展示）。Handbook 建议 k≥5 且无明显漏斗不对称时使用；CT 侧的 k≥5 触发规则更严，见 `ct-base/references/cochrane_rm_defaults_2024.md` §1 与 meta-analysis `forest-binary.md`。下方 R 代码作为 CT 侧实现保留。
+
 ```r
-# RevMan: 仅在 metafor 中可用
+# CT 侧实现（非 RevMan 限制）：预测区间
 predict_int <- predict(reml_rma)
 cat(sprintf("Prediction Interval: [%.3f, %.3f]\n",
   predict_int$pred - 1.96*sqrt(predict_int$se^2 + reml_rma$tau2),
@@ -344,9 +352,10 @@ labbe(mh_result)
 
 ### 9.1 RevMan Bias Risk Test
 
+> `[5.x 旧行为]** 事实错误订正**：RevMan **从未实现**漏斗图不对称检验——Handbook 13.3.4.4 逐字句："None of the recommended tests for funnel plot asymmetry is implemented in RevMan." RevMan 可绘制漏斗图（下方 5.1/5.2），但检验需另用 R。CT 侧 `funnel-plot.md` 已补齐（k≥10 才检验、按结局类型选 Egger/Harbord/Peters），是相对优势。见 `ct-base/references/cochrane_rm_defaults_2024.md` §1。下方 R 代码是 CT 侧实现，非 RevMan 功能映射。
+
 ```r
-# Revman: Tests for funnel plot asymmetry → Egger/Begg
-# R 对应:
+# CT 侧实现（RevMan 无此功能）：漏斗图不对称检验
 metabias(mh_result, method = "egger")
 metabias(mh_result, method = "begg")
 ```
@@ -389,11 +398,12 @@ assess_grade_evidence <- function(analysis_result, risk_of_bias,
 
 ## XI. Network Meta-Analysis
 
+> `[5.x 旧行为]** 事实错误订正**：RevMan **不支持 NMA**——Handbook 第 11 章明确说明，RevMan Web 2024+ 仍不支持。下方内容是 CT 侧用 R `netmeta` 实现 NMA 的代码，**不是 RevMan 功能映射**。见 `ct-base/references/cochrane_rm_defaults_2024.md` §1。
+
 ### 11.1 Create Network Structure
 
 ```r
-# Revman: Network Meta-Analysis (NMA)
-# R 对应:
+# CT 侧实现（RevMan 无此功能）：Network Meta-Analysis
 library(netmeta)
 
 # 数据格式: study, treat1, treat2, TE, seTE

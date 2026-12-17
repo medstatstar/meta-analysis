@@ -41,6 +41,36 @@ sys.path.insert(0, ADAPTERS)
 import literature_probe  # noqa: E402
 import topic_assess      # noqa: E402
 import block_a           # noqa: E402  （2026-11-20：与 Web 共用评分链）
+from llm_prefill import LLMNeedRequired as _LLMNeedRequired  # noqa: E402
+
+
+def _resolve_user_llm(args):
+    """组装用户自带大模型配置（技能端无系统选项页的等价入口）。
+
+    优先级：命令行显式参数 > 环境变量（`CT_LLM_*` / `CT_LLM_*@meta-analysis`）> 无。
+    三者齐备才返回 dict；任一缺失返回 None（回落默认档，**不静默换模型**）。
+
+    安全：不提供 `--llm-api-key` 直传参数——密钥走命令行会留在 shell history 与
+    进程列表里。要么用 `--llm-api-key-env` 指定变量名，要么用 `CT_LLM_API_KEY`。
+    """
+    try:
+        import user_llm as _ul
+    except Exception:  # noqa: BLE001 - 模块缺失按未配置处理
+        return None
+    try:
+        cfg = dict(_ul.config_from_env("meta-analysis") or {})
+    except Exception:  # noqa: BLE001
+        cfg = {}
+    if args.llm_base_url:
+        cfg["base_url"] = args.llm_base_url.strip()
+    if args.llm_model:
+        cfg["model"] = args.llm_model.strip()
+    if args.llm_api_format:
+        cfg["api_format"] = args.llm_api_format
+    if args.llm_api_key_env:
+        # 显式指定密钥来源变量；变量为空则视为未配置，避免拿旧 env 蒙对
+        cfg["api_key"] = (os.environ.get(args.llm_api_key_env.strip()) or "").strip()
+    return cfg if _ul.is_valid(cfg) else None
 
 
 def render_md(topic, a):
@@ -129,6 +159,23 @@ def main():
                          "此参数不再直接影响评分（与 Web 工作台保持一致）")
     ap.add_argument("--out-json", default=None, help="输出评估 JSON 路径")
     ap.add_argument("--out-md", default=None, help="输出评估 Markdown 报告路径")
+    ap.add_argument("--llm-mode", choices=["agent", "http"], default="agent",
+                    help="LLM 环节执行方式（2026-12-10）："
+                         "agent（默认）= 技能端外化，翻译与临床价值交给宿主模型，"
+                         "缺件时输出待办清单并以 exit 3 结束；"
+                         "http = 脚本自己发请求（工作台语义，一般无需在技能端使用）")
+    # 用户自带大模型（ct-base §23.8.7 R16.10）：技能端没有系统选项页，改用参数/环境变量。
+    # 三要素齐备即生效，并自动关掉外化（用户指定了模型就不代劳，见 §29.13「配置即生效」）。
+    ap.add_argument("--llm-base-url", default=None,
+                    help="自定义模型端点（如 https://api.deepseek.com/v1）；"
+                         "等价于环境变量 CT_LLM_BASE_URL")
+    ap.add_argument("--llm-model", default=None,
+                    help="自定义模型 id（如 deepseek-chat）；等价于 CT_LLM_MODEL")
+    ap.add_argument("--llm-api-key-env", default=None,
+                    help="存放密钥的环境变量名（推荐，密钥不进命令行历史）；"
+                         "等价于 CT_LLM_API_KEY_ENV")
+    ap.add_argument("--llm-api-format", choices=["openai", "anthropic"], default=None,
+                    help="端点 API 格式；缺省按端点关键词自动识别（openai / anthropic）")
     args = ap.parse_args()
 
     picos = None
@@ -137,6 +184,37 @@ def main():
             picos = json.loads(args.picos)
         except json.JSONDecodeError as e:
             sys.exit("✗ --picos 不是合法 JSON：%s" % e)
+
+    # 用户自带大模型（ct-base §23.8.7 R16.10 / §29.13）：
+    # 技能端没有系统选项页，三要素改由参数或环境变量承载。齐备即生效，
+    # 并**自动关掉外化**——用户指定了模型就直连他的端点，不必再让宿主代劳。
+    _llm_cfg = _resolve_user_llm(args)
+    if _llm_cfg:
+        print("[llm] 使用自定义模型：%s @ %s（外化已关闭）"
+              % (_llm_cfg.get("model"), _llm_cfg.get("base_url")), file=sys.stderr)
+    _use_agent = (args.llm_mode == "agent" and not _llm_cfg)
+
+    # 2026-12-10 技能端外化：翻译缺件必须在联网探针之前拦下。
+    # 否则会白跑一轮 PubMed/Europe PMC，且带着中文 PICOS 得到的计数偏低，
+    # 缺口判定会被误读成「这个方向没人做过」——假信号比慢更糟。
+    if _use_agent:
+        _p_for_pre = picos
+        if not _p_for_pre:
+            try:
+                _p_for_pre, _ = block_a._infer_picos(args.topic)
+            except Exception:  # noqa: BLE001 - 推断失败就用空 PICOS，待办照发
+                _p_for_pre = {}
+        _fp, _task = block_a.agent_picos_en_task(_p_for_pre)
+        if _task is not None:
+            import llm_prefill as _lp
+            _lp.emit_need([_task], _fp, extra={
+                "skill_entry": "run_topic_assessment.py",
+                "resume": ("Agent 完成 out_file 写入后，用完全相同的命令重跑；"
+                           "本脚本会读到预填结果继续。"),
+            })
+            print("[need_llm] 缺少 PICOS 英文翻译，已输出待办清单，未发起任何检索。",
+                  file=sys.stderr)
+            sys.exit(3)
 
     # 2026-11-20 声明4 对齐：两侧走完全相同的评分链。
     # Web 工作台 server.py:1456 调用链 = dedup_probe + rct_probe → a1_topic_selection。
@@ -151,11 +229,25 @@ def main():
     except Exception as _re:  # noqa: BLE001 - 优雅降级，与 Web _safe_rct 一致
         rct = {"status": "error", "total": None,
                "note": "已发表 RCT 探针失败: %s" % _re, "query": None, "sample": []}
-    print("[3/3] 选题评分链（与 Web 共用 a1_topic_selection，含 LLM 临床覆盖）...",
-          file=sys.stderr)
-    report, _ = block_a.a1_topic_selection(
-        args.topic, dedup_probe=dedup, rct_probe=rct,
-        topic_en=args.topic_en, picos_override=picos, lang="zh")
+    # 用户配了模型 → 显式按 http 语义跑（直连用户端点），不再走外化待办
+    _mode_eff = "agent" if _use_agent else "http"
+    print("[3/3] 选题评分链（%s 模式%s，与 Web 共用 a1_topic_selection）..."
+          % (_mode_eff, "，用户自定义模型" if _llm_cfg else ""), file=sys.stderr)
+    try:
+        report, _ = block_a.a1_topic_selection(
+            args.topic, dedup_probe=dedup, rct_probe=rct,
+            topic_en=args.topic_en, picos_override=picos, lang="zh",
+            llm_config=_llm_cfg, llm_mode=_mode_eff)
+    except _LLMNeedRequired as _need:
+        # 临床价值缺件：探针已跑完（结果有磁盘缓存，重跑近乎免费），此处只补待办。
+        import llm_prefill as _lp
+        _lp.emit_need(_need.tasks, _need.fingerprint, extra={
+            "skill_entry": "run_topic_assessment.py",
+            "resume": ("Agent 完成 out_file 写入后，用完全相同的命令重跑；"
+                       "探针结果已缓存，不会重复请求文献库。"),
+        })
+        print("[need_llm] 缺少临床价值判断，已输出待办清单。", file=sys.stderr)
+        sys.exit(3)
     # a1_topic_selection 内部已含云端 assess + 临床覆盖 + 方向判定，
     # 其输出 topic_analysis 即 Web 工作台拿到的同一份 assessment。
     a = dict(report.get("topic_analysis") or {})
@@ -191,6 +283,10 @@ def main():
         "rct_total": a["probes"]["rct_total"],
         "direction": a.get("direction"),
         "gap": a["gap"].get("label"),
+        # 溯源：本次用的是什么模型（2026-12-10 §23.8.7 R16.10 要求可解释）
+        "llm_engine": ("user-llm" if _llm_cfg
+                       else ("agent" if _use_agent else "v2-default")),
+        "llm_model": (_llm_cfg or {}).get("model") or None,
     }, ensure_ascii=False, indent=2))
 
 

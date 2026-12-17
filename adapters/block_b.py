@@ -1327,7 +1327,7 @@ def _soft_stop(env, pid, stages, stage, sid, pause_at, decisions):
 def run_block_b(studies, effect_measure="OR", nma=False, network_studies=None,
                 claims_text=None, grade_inputs=None, debug=False,
                 human_decision=None, pause_at=None, claims_meta=None,
-                topic=None, lang="zh"):
+                topic=None, lang="zh", on_line=None):
     """Block B 驱动器（coze 计算 + 本地编排）。返回与 run_pipeline 同构的 dict。
 
     B1 计算上 coze（b1_meta_analysis 默认 engine="coze"）；B2/B3/B4 为本地启发式
@@ -1343,6 +1343,16 @@ def run_block_b(studies, effect_measure="OR", nma=False, network_studies=None,
     """
     _LANG.set("en" if str(lang or "zh").lower().startswith("en") else "zh")
     interpretation.set_lang(lang)   # 同步叙述层语言（_interpretation 块随界面语言）
+
+    def _say(msg):
+        # 2026-12-12 用户反馈「提交后卡死无更新」：B1 coze 合并计算可达数分钟，
+        # 此前无任何进度上屏。这里按阶段推「进入 / 完成」，回调可选、失败不影响主流程。
+        if on_line:
+            try:
+                on_line("[B] " + msg)
+            except Exception:  # noqa: BLE001 — 展示层回调失败不阻断计算
+                pass
+
     env = build_block_b_env(studies, effect_measure)
     pid = env["pipeline_id"]
     stages = []
@@ -1350,6 +1360,7 @@ def run_block_b(studies, effect_measure="OR", nma=False, network_studies=None,
     # 2026-09-19：B1 无数据（A3 强制进入 B 但未上传/提取）→ 以「待补数据」停靠，
     # 不调用 coze 合并计算、不级联到 C；前端在 B1 内提供上传/录入入口，上传后就地重算。
     if not studies:
+        _say("无可用数据，B1 待补数据（请在下方上传 / 录入 2×2）")
         s1 = _mk_stage(B1, 0, "await_human",
                        {"pairwise": {"k": 0, "effect_measure": effect_measure,
                                      "notes": [_t("B1 合并计算需要数据：请在下方上传/录入 2×2 数据后重算。",
@@ -1366,8 +1377,10 @@ def run_block_b(studies, effect_measure="OR", nma=False, network_studies=None,
                 "attachments": [], "tool_card_outputs": [], "final": s1, "gate": None}
 
     # B1（coze 计算；engine="coze" 为唯一运行路径，绝不回退本地）
+    _say("B1 合并计算开始（%d 篇研究，云端计算，可能耗时数十秒至数分钟）…" % len(studies))
     b1 = b1_meta_analysis(studies, effect_measure, engine="coze", nma=nma,
                           network_studies=network_studies, topic=topic)
+    _say("B1 合并计算完成")
     # 2026-10-27：极端效应 / 质量门红灯警告随 B1 stage_result 下发（此前仅对话态
     # run_analysis 有，工作台前端无消费——两条路径呈现不统一）。缺省不产键。
     _b1_sr = {"pairwise": b1["pairwise"], "nma": b1["nma"],
@@ -1393,6 +1406,7 @@ def run_block_b(studies, effect_measure="OR", nma=False, network_studies=None,
         return _st
 
     # B2
+    _say("B2 GRADE 分级中…")
     gi = grade_inputs or {}
     grade_rep = b2_grade(b1["pairwise"],
                         risk_of_bias=gi.get("risk_of_bias", "moderate"),
@@ -1405,6 +1419,7 @@ def run_block_b(studies, effect_measure="OR", nma=False, network_studies=None,
         return _st
 
     # B3（stats 来自 B1 pairwise）
+    _say("[B3] 过度声明检测中…")
     pw = b1["pairwise"]
     stats = {"effect_measure": effect_measure,
              "ci_random": pw.get("ci_random"), "ci_fixed": pw.get("ci_fixed"),
@@ -1470,6 +1485,7 @@ def run_block_b(studies, effect_measure="OR", nma=False, network_studies=None,
         return _st
 
     # B4 — 🔴 红线闸
+    _say("[B4] 质量门判定中…")
     b4_rep, nha4 = b4_quality_gate(grade_rep, overclaims)
     # 2026-09-17 修复「质量报告 null」：前端 B4 面板读 `editable.report`
     # （EDITABLE_KEYS["B4.quality_gate"]=["report"]，_view 从 stage_result 同名键取），

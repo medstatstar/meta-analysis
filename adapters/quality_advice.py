@@ -584,3 +584,78 @@ def _evaluate_quality_cinema(stats: dict, task: str, lang: str = None) -> dict:
         "quality_gate": qg_report,
         "summary": summary,
     }
+
+
+# ---------------------------------------------------------------------------
+# 2026-11-27 P1-4：联赛表 CINeMA 着色映射（只借公开方法，不依赖外部报告文件）
+#   输入为 cinema_grade() 的 domains{域:{rating,reason}}；输出颜色 + 降级理由。
+#   供渲染层（app.js / xlsx_delivery）按对比着色；不修改统计内核。
+# ---------------------------------------------------------------------------
+CINEMA_RATING_COLORS = {
+    "no_concerns": "#2e7d32",       # 绿
+    "some_concerns": "#f9a825",     # 黄
+    "major_concerns": "#c62828",    # 红
+    "unclear": "#9e9e9e",           # 灰
+}
+
+
+def league_cinema_shading(cg: dict, lang: str = None) -> dict:
+    """把 CINeMA 六域结论映射为联赛表可用的着色与降级理由。
+
+    返回 {colors, cell_annotations, overall_color, overall_note, source}。
+    无 domains 时返回空映射（不伪造评级）；unclear 不升级为 no_concerns。
+    """
+    cg = cg or {}
+    domains = cg.get("domains") or {}
+    colors, annotations = {}, {}
+    for name, item in domains.items():
+        if not isinstance(item, dict):
+            continue
+        rating = str(item.get("rating") or "unclear")
+        colors[name] = CINEMA_RATING_COLORS.get(rating, CINEMA_RATING_COLORS["unclear"])
+        annotations[name] = {
+            "rating": rating,
+            "reason": str(item.get("reason") or ""),
+            "color": colors[name],
+        }
+    overall = str(cg.get("rating") or "unclear")
+    note = _t(
+        "按 CINeMA 六域结论着色；unclear 表示数据不足、须人工评级，不视为无关切。"
+        "联赛表着色仅呈现证据置信度，不改变相对效应估计。",
+        "Colouring reflects CINeMA domain ratings; unclear means insufficient data "
+        "and requires manual rating, not 'no concerns'. Shading presents evidence "
+        "confidence only and does not change relative effect estimates.")
+    return {
+        "colors": colors,
+        "cell_annotations": annotations,
+        "overall_color": CINEMA_RATING_COLORS.get(overall, CINEMA_RATING_COLORS["unclear"]),
+        "overall_rating": overall,
+        "overall_note": note,
+        "source": "cinema_grade() local heuristic; no external CINeMA report imported",
+    }
+
+
+def nma_reporting_completeness(params: dict = None, lang: str = None) -> dict:
+    """NMA 前置报告规范完整性检查（PRISMA-NMA）：缺失出 warnings，不阻断。
+
+    检查 protocol/注册号、RoB 数据、效应修饰因子三项；全部可选。
+    """
+    params = params or {}
+    checks = {
+        "protocol_or_registration": bool(params.get("protocol_link") or params.get("registration_id")),
+        "rob_assessment": bool(params.get("rob_data") or params.get("risk_of_bias")),
+        "effect_modifiers": bool(params.get("effect_modifiers") or params.get("transitivity_covariates")),
+    }
+    labels = {
+        "protocol_or_registration": "方案链接/注册号",
+        "rob_assessment": "RoB 偏倚风险评估数据",
+        "effect_modifiers": "效应修饰因子",
+    }
+    missing = [labels[k] for k, v in checks.items() if not v]
+    warnings = []
+    if missing:
+        warnings.append(
+            ("PRISMA-NMA 报告规范提示：未提供 %s；结果仍可计算，但应在报告中说明"
+             "或补做后重算。" % "、".join(missing)))
+    return {"checks": checks, "missing": missing, "warnings": warnings,
+            "blocking": False, "source": "PRISMA-NMA (open reporting standard)"}

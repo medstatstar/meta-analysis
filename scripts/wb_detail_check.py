@@ -122,6 +122,20 @@ DEFAULT_ESCAPE_FUNCS = ("esc(", "escapeHtml(", "escHtml(", "escapeHTML(",
                         # XML/通用转义（ct-adam 生成 Define-XML 用 escXML）
                         "escXML(", "escXml(", "escapeXml(", "escapeXML(", "xmlEsc(")
 
+# C-detail-escape 家族默认豁免：B 档共享件 wb-deid.js 的脱敏输出占位符（<ID>/<PHONE>/…
+# 与内部日期键 <PD:…>）。这些是写入 CSV 单元格的**数据值**，不是拼 innerHTML 的标签，
+# 由脱敏引擎按 Python _PII_DEEP_PATTERNS 逐字对应生成；机检保守规则会误判为裸 <。
+# 形状统一为「'<大写标识' 或 '<PD:'」，故按前缀逐条登记（单一真源，全家族 B 档受益；
+# 禁止各叶子 rules.json 重复登记——那必然漂移）。叶子仍可用 escape_allow_add 追加自有项。
+# 2026-12-03 补 <CT: / <PHI_：wb-deid.js 的映射键占位符（'<CT:'+scope+…+'>'、
+# '<PHI_'+type+'_'+n+'>'），与 <PD: 同类（该文件零 innerHTML，纯数据值）；此前漏登记，
+# 导致 ct-sas2r / ct-adam / ct-datacheck 三技能 C-detail-escape 齐报 P1 假阳性。
+DEFAULT_ESCAPE_ALLOW = (
+    "<ID>", "<PHONE>", "<EMAIL>", "<MRN>", "<ACCOUNT>",
+    "<LICENSE>", "<FAX>", "<SSN>", "<IP>", "<ZIP>",
+    "<URL>", "<ADDRESS>", "<NAME>", "<PD:", "<CT:", "<PHI_",
+)
+
 # 扫描"可见文案"的标签（其 inner text 参与 label 模糊名检查）
 LABEL_TAGS = ["label", "button", "summary", "option"]
 
@@ -142,7 +156,7 @@ def load_rules(rules_path: Path | None):
         "scope": None,          # {"selectors": [...], "values": [...]}
         "dupctl": None,         # {"pairs": [[a,b],...], "concepts":[{names,kws,owner}], "generic_similarity": bool}
         "escape_funcs": list(DEFAULT_ESCAPE_FUNCS),
-        "escape_allow": [],     # 逐条豁免的字符串字面量
+        "escape_allow": list(DEFAULT_ESCAPE_ALLOW),  # 家族默认 + 叶子追加的豁免串
         "escape_tag_allow": [],  # 追加「非 HTML 但合法的标签名」（如 Define-XML 的 ItemDef）
         "enable_scope": False,
         "enable_dupctl": False,

@@ -1,8 +1,25 @@
+> ⚠️ CLOSED / INTERNAL ONLY (2026-12-16): 论文撰写模块在对话态与网页均未开放。本文件是历史设计稿，不得作为用户可见能力或调用入口。
+
 # 稿件措辞质量能力（外部技能内化）/ Manuscript Wording Quality
 
 > **状态**：本地已更新（2026-11-16），**未发布**（未改 `workbench/publish/`、未部署工作台）。
 > **实现**：`adapters/manuscript_quality.py` + `adapters/block_c.py` 的 C2/C4 调用点。
 > **适用面**：仅 Block C（C1 初稿 → C2 AI 审稿 → C3 参考核验 → C4 证据 QA）内部，**提示性检查**，不拦截、不改写。
+> **上游规范（2026-11-26）**：写作功能路由见 `ct-base/references/writing_quality.md` §7；主张—来源支持关系的**可阻断门禁**见 `ct-base/references/claim_audit.md`（引用三查 + locator + PASS/REVIEW/BLOCK），机检实现 `ct-base/scripts/claim_audit_gate.py`（字段层，不判定语义支持）。本文件的措辞检查与门禁互补，不互相替代。Block C3 的 `reference_verification` 为终闸，未过闸不得声称「可投稿」。
+
+## 0. C3 双层分工与调用点（2026-11-26 明确）
+
+C3 参考核验是**两层互补**，不是二选一，顺序固定：
+
+| 层 | 工具 | 职责 | 判定 |
+|---|---|---|---|
+| ① 外部身份核验 | `adapters/ref_verify.py` | 参考条目是否真实存在（DOI/PMID 可解析、作者/期刊/年份匹配） | 通过才进入②；身份核不过 = 条目本身不可信 |
+| ② 内部语义门禁 | `ct-base/scripts/claim_audit_gate.py` | 草稿句与其所引来源的支持关系：引用三查 + `locator` + `source_hash` 留痕；文稿变化 → BLOCK + `stale=true` | PASS=0 / REVIEW=1 / BLOCK=2（`ct-base/references/gate_semantics.md`） |
+
+- **调用点**：C3 中每个已通过①的条目，其支撑句跑②；②的 VERIFIED 必须带三查留痕，缺痕降级 REVIEW。
+- **互不替代**：①不判语义支持，②不验来源真实性；两者都绿才记 `reference_verification` 通过。机检结果**提示性留痕**，不冒充人工核验、不改数字。
+- 数字照抄铁律不变：`stats`/`pooled`/`heterogeneity` 逐字引用，任何门禁都无权改写。
+- **已知问题 DEG-004（2026-11-26 显性化，登记于 `ct-base/references/degradation_registry.json`）**：`ref_verify` 归一到 ct-literature 后，`adapters/tests/test_block_c.py` 有 2 项既有失败（mock 的 `_get2` 不再命中），属代码—测试漂移，**不代表 ref_verify 运行时故障**；修复方向是更新测试 mock 目标，不回滚归一。解读 C3 双层结果时忽略这 2 项既有失败，新增门禁测试不得被其掩盖（CI 中应单独标记）。
 
 ## 1. 定位与边界（先读）
 
@@ -76,6 +93,43 @@
 - 状态集：`TRACKER_STATUSES = ["pending", "in_progress", "done", "wont_fix"]`。
 - **阻塞推导**：`blocking` 缺省由状态推导——`pending` / `in_progress` 视为阻塞（未闭环即不可提交）。
 - 汇总：`{items, n_total, n_blocking, n_open, ready}`；`ready = (n_total > 0 and n_blocking == 0)`。
+
+## 6B. PRISMA 2020 写作期自查（2026-11-26，接住 compliance-precheck 交棒项）
+
+> `compliance-precheck.md` 的 PRISMA 2020 预检只覆盖**选题期 11 项**（1–11/16/19），并明确写「items 12–15, 17–18, 20–27 confirmed at write-up」。本节点补齐**写作期 12–27 项**，两者合起来覆盖 27 项全清单。Grounding: Page MJ et al., BMJ 2021;372:n71。
+
+**调用点**：Block C4 `manuscript_approval` 定稿前逐项勾选；未勾全不得声称「符合 PRISMA 2020 报告规范」。
+
+| # | 写作期项目 | 自查要求 |
+|---|---|---|
+| 12 | 结局指标定义 | 列出所有结局的定义、测量时间点、优先级（主/次） |
+| 13 | 效应量类型 | 每项结局的效应量（MD/SMD/RR/OR/HR）与合成模型明确 |
+| 14 | 异质性评估 | 报告 Q / I² / τ²；预设阈值（如 I²>50% 触发亚组/元回归）是否执行 |
+| 15 | 敏感性分析 | 报告 leave-one-out 等敏感性分析结果 |
+| 17 | 研究筛选流 | PRISMA 流程图：命中数 → 去重 → 初筛 → 全文评估 → 纳入，每步排除数与原因 |
+| 18 | 研究特征表 | 第一作者/年份/国家/设计/样本量/干预对照详情/结局齐全 |
+| 19 | 偏倚风险结果 | 每项纳入研究的 RoB 评分表（工具名与逐项依据可回溯） |
+| 20a | 各研究统计量 | 每项研究的结果数值（均值±SD / 事件数）可定位原文 |
+| 20b | 可视化 | 森林图（R 引擎 metafor 直出 SVG），必要时加 funnel/TSA |
+| 21 | 综合结果 | 合并效应量 + 95% CI + I² + τ² + k 数 |
+| 22 | 发表偏倚 | ≥10 项研究才做 Egger/Harbord/Peters（binary 用 Harbord 避免 logOR-SE 相关偏倚），报统计量与 k；k<10 明确写「未评估（研究数不足）」而非「未发现偏倚」 |
+| 23 | 确定性评价 | GRADE（如适用）逐结局等级与理由 |
+| 24a | 证据总结 | 主要发现概括，不超出数据支持范围 |
+| 24b | 纳入研究局限 | 偏倚风险、不一致性、不精确性、间接性逐项讨论 |
+| 24c | 评价过程局限 | 检索不完整、语言限制、仅摘要纳入等坦诚列明 |
+| 25 | 解释与实践启示 | 对实践/政策/未来研究的影响，区分因果与相关 |
+| 26 | 注册与方案 | PROSPERO 注册号 + URL + 方案获取方式（注册门见 compliance-precheck.md） |
+| 27 | 资助与角色 | 资助来源及资助方在评价中的角色（无则写「无」） |
+
+**纪律**：清单查的是**报告透明度**，不证明设计质量或统计正确（与 `claim_audit.md` §9 边界一致）；写作期新发现的缺口回写 `revision_tracker`（§6）作为待办，不静默放过。
+
+### 6B.1 亚组/调节分析的预设纪律（写作期，2026-11-26）
+
+来自 meta-analysis-topic-selection 的 H/RQ 区分，与 `topic-selection.md` 的选题期预设形成前后呼应：
+
+- 写作时区分**验证性假设 H**（看数据前已确定身份的调节变量）与**探索性研究问题 RQ**（看数据后才提出的）。文中须明确标注每个亚组/调节分析属于 H 还是 RQ。
+- **调节变量的身份必须在看合并结果之前确定**；事后挑显著分组再讲故事属于数据挖掘（data dredging），审稿人重点。凡写作期新增的分组，一律标 RQ 并降调为「探索性 / 需验证」，不得写成预设结论。
+- PROSPERO 方案（#26）中登记的调节变量应与 H 一致；若写作期出现方案外分组，须在局限性（#24c）中披露为方案偏离。
 
 ## 7. 未引入项与理由（避免重复造轮子）
 

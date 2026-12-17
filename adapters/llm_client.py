@@ -28,7 +28,7 @@ def _llm_cfg():
         try:
             from llm_config import _FALLBACK as _fb
         except Exception:
-            _fb = {"baseUrl": "https://api.longcat.chat/openai", "model": "LongCat-2.5"}
+            _fb = {"baseUrl": "https://tokenhub.tencentmaas.com/v1", "model": "hy4-flash"}
         return dict(_fb)
 
 
@@ -98,7 +98,18 @@ def _call(base: str, key: str, model: str, prompt: str,
         messages.append({"role": "system", "content": system})
     messages.append({"role": "user", "content": prompt})
 
-    url = base.rstrip("/") + "/v1/chat/completions"
+    # 2026-12-09：默认档切 hy4-flash（baseUrl 自带 /v1），统一走 resolve_chat_url 避免拼出 /v1/v1。
+    try:
+        from llm_config import resolve_chat_url
+        url = resolve_chat_url(base)
+    except Exception:  # 极小概率解析器缺失：本地兜底，逻辑与 resolve_chat_url 一致
+        _b = base.rstrip("/")
+        if "/chat/completions" in _b:
+            url = _b
+        elif _b.endswith("/v1"):
+            url = _b + "/chat/completions"
+        else:
+            url = _b + "/v1/chat/completions"
     payload = json.dumps({
         "model": model,
         "messages": messages,
@@ -126,8 +137,27 @@ def _call(base: str, key: str, model: str, prompt: str,
         return None
 
 
-def expand(prompt: str, timeout: int = 120, system: str | None = None) -> str | None:
-    """用候选梯队调用 LLM，返回生成文本或 None（全失败）。"""
+def expand(prompt: str, timeout: int = 120, system: str | None = None,
+           llm_config: dict | None = None) -> str | None:
+    """用候选梯队调用 LLM，返回生成文本或 None（全失败）。
+
+    2026-12-09 ct-base §29.13.2：系统选项填齐用户大模型时**优先直连用户端点**
+    （支持 OpenAI 兼容 / Anthropic 双格式），失败再按原梯队降级。
+    """
+    msgs = []
+    if system:
+        msgs.append({"role": "system", "content": system})
+    msgs.append({"role": "user", "content": prompt})
+
+    # 统一入口：用户配置优先直连；未配置走 V2 网关（后端默认 key，零密钥站点）
+    try:
+        import v2_llm_client as _v2
+        reply = _v2.chat(msgs, llm_config=llm_config, timeout=timeout)
+        if reply.get("ok") and reply.get("content"):
+            return reply["content"]
+    except Exception:  # noqa: BLE001 - V2 不可用 → 保留本地候选作最后兜底
+        pass
+    # 最后兜底：本地 models.json / env 候选用例（离线调试场景）
     for base, key, model in _cands():
         result = _call(base, key, model, prompt, timeout=timeout, system=system)
         if result:

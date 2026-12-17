@@ -60,11 +60,15 @@ def _get(url: str, timeout: int = 30, retries: int = 2, ua: str = None, skip_pro
             with opener.open(req, timeout=timeout) as r:
                 return r.read()
         except urllib.error.HTTPError as e:
-            if e.code in (403, 404, 429):
-                time.sleep(1)
-                last = f"HTTP {e.code}"
-                continue
-            raise
+            # 2026-12-12（用户裁定「单篇失败要么不重试，要么只重试一次」）：
+            # 403/404 是确定性失败（无权限 / 不存在），429 是限流（再试只会更糟），
+            # 三类一律直接判失败，不再 sleep+重试——旧实现每篇最多打 3 遍还各等 1s。
+            if e.code in (403, 404):
+                raise RuntimeError(f"HTTP {e.code}（确定性失败，不重试）")
+            if e.code == 429:
+                raise RuntimeError("HTTP 429（被限流，本轮不重试）")
+            last = f"HTTP {e.code}"
+            time.sleep(0.5)
         except Exception as e:  # URLError / ProxyError 等
             last = f"{type(e).__name__}: {e}"
             time.sleep(0.5)
@@ -91,6 +95,25 @@ _PAGE_TYPE_GUIDELINE = re.compile(
 _PAGE_TYPE_META = re.compile(
     r"""name=["']citation_article_type["'][^>]*content=["']([^"']+)["']|"""
     r"""content=["']([^"']+)["'][^>]*name=["']citation_article_type["']""", re.I)
+
+
+def openalex_work(doi: str) -> dict:
+    """按 DOI 取 OpenAlex work（type + OA 位置），免费公开端点。
+
+    2026-12-14：新增为「类型判定 + OA 直链」的首选数据源，替代此前对
+    Europe PMC pubType / EPMC 全文链接的依赖。任一失败返回 None（不抛异常），
+    调用方照常走后续兜底通道。
+    """
+    if not doi:
+        return None
+    url = ("https://api.openalex.org/works/https://doi.org/"
+           + urllib.parse.quote(str(doi), safe="")
+           + "?select=type,open_access,best_oa_location,primary_location&mailto="
+           + urllib.parse.quote(DEFAULT_EMAIL))
+    try:
+        return json.loads(_get(url, timeout=15, retries=1).decode("utf-8"))
+    except Exception:  # noqa: BLE001 - 元数据探测失败不阻断下载
+        return None
 
 
 def epmc_pubtypes(pmid=None, doi=None):
@@ -140,22 +163,43 @@ def landing_type_text(url, timeout=10):
 def screen_page_type(study):
     """下载前类型探测。返回 (excluded, reason, source) —— excluded 才终止下载。
 
-    ① Europe PMC pubType（权威）；② 条目页徽标 / citation_article_type。
-    任一命中 review/guideline 即排除；两通道皆失败 → 不排除（照常下载，
+    2026-12-14 换源顺序（EPMC 由首选降为兜底）：
+      ① study 自带的 type / study_type（零网络，最可信）
+      ② OpenAlex `type`（独立基础设施，0.5–2s）
+      ③ Europe PMC pubType（兜底，端点慢/间歇 503）
+      ④ 条目页徽标 / citation_article_type
+    任一命中 review/guideline 即排除；全部失败 → 不排除（照常下载，
     由 PDF 层 classify_pdf 强制甄别兜底）。
     """
     if not isinstance(study, dict):
         return False, None, ""
     pmid = study.get("pmid")
     doi = study.get("doi")
-    # ① pubType 元数据
+    # ① 本地已带类型（A2 归一化产物 / 用户上传清单）
+    for key in ("type", "study_type", "pub_type"):
+        val = study.get(key)
+        if not isinstance(val, str) or not val.strip():
+            continue
+        if re.search(r"review|meta[- ]?analysis", val, re.I):
+            return True, "条目自带类型标注综述：%s" % val, "study_type"
+        if re.search(r"guideline|consensus|position statement|advisory", val, re.I):
+            return True, "条目自带类型标注指南/共识：%s" % val, "study_type"
+    # ② OpenAlex type（首选网络源）
+    oa = openalex_work(doi) if doi else None
+    oa_type = (oa or {}).get("type")
+    if isinstance(oa_type, str) and oa_type.strip():
+        if re.search(r"review|meta[- ]?analysis", oa_type, re.I):
+            return True, "OpenAlex type 标注综述：%s" % oa_type, "openalex_type"
+        if re.search(r"guideline|consensus|standard", oa_type, re.I):
+            return True, "OpenAlex type 标注指南/共识：%s" % oa_type, "openalex_type"
+    # ③ pubType 元数据（兜底）
     pts = epmc_pubtypes(pmid=pmid, doi=doi)
     for pt in pts:
         if re.search(r"review|meta[- ]?analysis", pt, re.I):
             return True, f"Europe PMC pubType 标注综述：{pt}", "epmc_pubtype"
         if re.search(r"guideline|consensus|position statement|advisory", pt, re.I):
             return True, f"Europe PMC pubType 标注指南/共识：{pt}", "epmc_pubtype"
-    # ② 条目页徽标
+    # ④ 条目页徽标
     for u in (study.get("url"), study.get("open_access_url")):
         page = landing_type_text(u)
         if not page:
@@ -194,26 +238,34 @@ def doi_to_pdf(doi: str, email: str) -> str | None:
 
 
 def doi_to_pmc_pdf(doi: str) -> str | None:
-    """Europe PMC：按 DOI 查 PMC OA 全文 PDF 直链（出版商付费墙外的开放获取副本）。
+    """NCBI PMC OA：DOI → PMCID → OA PDF 直链。
 
-    返回 PMC OA PDF URL；无 PMC OA 版本返回 None。免费、无密钥。
+    2026-12-14 换源：原实现经 Europe PMC REST 取 fullTextUrlList，端点慢且
+    间歇 503；现改走 NCBI 自有设施（esearch db=pmc → oa.fcgi），与 EPMC 完全
+    解耦。oa.fcgi 返回 ftp:// 地址时转换为等价 https://；若 OA 包只有 XML
+    则退回 PMC 文章 PDF 页，由下游下载器继续解析。免费、无密钥。
     """
-    q = urllib.parse.quote(f'DOI:"{doi}"')
-    url = (f"https://www.ebi.ac.uk/europepmc/webservices/rest/search"
-           f"?query={q}&format=json&resultType=core&pageSize=1")
+    if not doi:
+        return None
+    term = urllib.parse.quote('"%s"[doi]' % str(doi))
+    esearch = ("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
+               "?db=pmc&term=%s&retmode=json&tool=meta-analysis&email=%s"
+               % (term, urllib.parse.quote(DEFAULT_EMAIL)))
     try:
-        data = json.loads(_get(url).decode("utf-8"))
-    except Exception:
+        data = json.loads(_get(esearch, timeout=15, retries=1).decode("utf-8"))
+        ids = (data.get("esearchresult") or {}).get("idlist") or []
+        if not ids:
+            return None
+        pmcid = "PMC" + str(ids[0])
+        oa_url = "https://www.ncbi.nlm.nih.gov/pmc/utils/oa/oa.fcgi?id=%s" % pmcid
+        xml = _get(oa_url, timeout=15, retries=1).decode("utf-8", "replace")
+        m = re.search(r'href="ftp://ftp\.ncbi\.nlm\.nih\.gov/([^"]+\.pdf)"',
+                      xml, re.I)
+        if m:
+            return "https://ftp.ncbi.nlm.nih.gov/pub/pmc/" + m.group(1).strip()
+        return "https://www.ncbi.nlm.nih.gov/pmc/articles/%s/pdf/" % pmcid
+    except Exception:  # noqa: BLE001 - 探测失败不阻断下载
         return None
-    res = (data.get("resultList") or {}).get("result", [])
-    if not res:
-        return None
-    rec = res[0]
-    for ft in (rec.get("fullTextUrlList") or {}).get("fullTextUrl", []):
-        if (ft.get("documentStyle") == "pdf"
-                and str(ft.get("availability", "")).lower().startswith("open")):
-            return ft.get("url")
-    return None
 
 
 def pmid_to_pdf(pmid: str) -> str | None:
@@ -240,7 +292,8 @@ def _sanitize(name: str) -> str:
 
 def download(url: str, out_path: str, ua: str = None, skip_proxy: bool = True) -> bool:
     try:
-        data = _get(url, timeout=60, ua=ua, skip_proxy=skip_proxy)
+        # 2026-12-12：单篇下载最多试 2 次（1 次 + 1 次重试），不再反复重试
+        data = _get(url, timeout=60, retries=1, ua=ua, skip_proxy=skip_proxy)
         with open(out_path, "wb") as f:
             f.write(data)
         return len(data) > 1000  # 粗略校验：PDF 至少 ~1KB
@@ -409,7 +462,13 @@ def _coze_pdf_download(doi: str, out_path: str) -> dict | None:
 
 
 def _resolve_pdf_url(doi: str, study=None) -> tuple:
-    """解析可下载 PDF URL，按优先级返回 (url, src) 或 (None, None)。"""
+    """解析可下载 PDF URL，按优先级返回 (url, src) 或 (None, None)。
+
+    2026-12-14 起全链不依赖 Europe PMC：
+      ① study 自带的 OA 直链；② Unpaywall；③ OpenAlex best_oa_location；
+      ④ NCBI PMC OA（doi_to_pmc_pdf，已改走 esearch + oa.fcgi）。
+    EPMC 不再是任何一环的首选或兜底。
+    """
     if isinstance(study, dict):
         oa = study.get("open_access_url") or study.get("oa_url")
         if oa:
@@ -417,24 +476,36 @@ def _resolve_pdf_url(doi: str, study=None) -> tuple:
     u = doi_to_pdf(doi, DEFAULT_EMAIL)
     if u:
         return u, "unpaywall"
+    # ③ OpenAlex best_oa_location（Unpaywall 未命中时的独立第二通道）
+    oa = openalex_work(doi) if doi else None
+    loc = (oa or {}).get("best_oa_location") or (oa or {}).get("primary_location") or {}
+    u = loc.get("pdf_url") or loc.get("url_for_pdf") or loc.get("landing_page_url")
+    if u and str(u).lower().endswith(".pdf"):
+        return u, "openalex_oa"
     u = doi_to_pmc_pdf(doi)
     if u:
-        return u, "europepmc"
+        return u, "pmc_oa"
     return None, None
 
 
 def _title_from_doi(doi: str) -> str | None:
-    """按 DOI 取标题（预印本回退需要标题检索，免费、无密钥）。"""
-    q = urllib.parse.quote(f'DOI:"{doi}"')
-    url = (f"https://www.ebi.ac.uk/europepmc/webservices/rest/search"
-           f"?query={q}&format=json&resultType=core&pageSize=1")
-    try:
-        data = json.loads(_get(url).decode("utf-8"))
-        res = (data.get("resultList") or {}).get("result", [])
-        if res:
-            return res[0].get("title")
-    except Exception:
+    """按 DOI 取标题（预印本回退需要标题检索，免费、无密钥）。
+
+    2026-12-14 换源：原走 Europe PMC REST，现改 Crossref（DOI 的注册机构，
+    对 DOI→标题 是最权威来源，且与 EPMC 完全解耦）。
+    """
+    if not doi:
         return None
+    url = ("https://api.crossref.org/works/"
+           + urllib.parse.quote(str(doi), safe=""))
+    try:
+        data = json.loads(_get(url, timeout=15, retries=1).decode("utf-8"))
+        titles = (data.get("message") or {}).get("title") or []
+        if titles:
+            return titles[0]
+    except Exception:  # noqa: BLE001 - 探测失败不阻断
+        pass
+    return None
     return None
 
 
@@ -565,6 +636,54 @@ def _cscl_official_pdf(doi: str) -> str | None:
         except Exception:
             continue
     return None
+
+
+def _oa_preprint_search(title: str) -> list:
+    """OpenAlex `type:preprint` 按标题检索 bioRxiv / medRxiv 候选。
+
+    2026-12-14 替代 `_epmc_preprint_search`（保留旧函数仅为历史参考）：
+    返回同形状 [{doi, venue, pdf_url, authors}]，venue 语义一致（biorxiv /
+    medrxiv / biorxiv_medrxiv），供既有开关与作者级同篇校验原样使用。
+    OpenAlex 的 DOI 前缀 10.1101 无法区分 bio/med（与 EPMC 相同），统一标
+    biorxiv_medrxiv 后由调用方的开关 + 作者校验做最终放行。
+    """
+    if not title or len(title.strip()) < 8:
+        return []
+    params = {
+        "search": title.strip(),
+        "filter": "type:preprint",
+        "per-page": 15,
+        "select": ("doi,display_name,primary_location,best_oa_location,"
+                   "authorships"),
+        "mailto": DEFAULT_EMAIL,
+    }
+    url = "https://api.openalex.org/works?" + urllib.parse.urlencode(params)
+    try:
+        recs = json.loads(_get(url, timeout=20, retries=1).decode("utf-8")).get("results") or []
+    except Exception:  # noqa: BLE001 - 兜底探测失败不阻断
+        return []
+    out = []
+    for rec in recs:
+        doi = str(rec.get("doi") or "").replace("https://doi.org/", "").strip()
+        if not doi:
+            continue
+        low = doi.lower()
+        if low.startswith("10.1101"):
+            venue = "biorxiv_medrxiv"
+        elif low.startswith("10.48550"):
+            venue = "arxiv"
+        else:
+            continue  # Research Square 等未被开关覆盖，宁缺不滥
+        loc = rec.get("best_oa_location") or rec.get("primary_location") or {}
+        pdf_url = loc.get("pdf_url") or loc.get("url_for_pdf") or ""
+        authors = []
+        for a in (rec.get("authorships") or [])[:8]:
+            name = str(((a.get("author") or {}).get("display_name") or "")).split()
+            if name:
+                authors.append(name[-1])
+        out.append({"doi": doi, "venue": venue,
+                    "pdf_url": pdf_url, "authors": authors})
+    return out
 
 
 def _epmc_preprint_search(title: str) -> list:
@@ -710,7 +829,7 @@ def _try_preprint_fallback(title: str | None, out_path: str,
                                 "按「不能弄错」原则跳过预印本回退"}
     candidates = []
     if wb or wm:
-        for c in _epmc_preprint_search(title):
+        for c in _oa_preprint_search(title):
             v = c["venue"]
             # biorxiv/medrxiv 精确命中各自开关；biorxiv_medrxiv（CSHL 模糊）任一开关即放行
             if (v == "biorxiv" and wb) or (v == "medrxiv" and wm) \

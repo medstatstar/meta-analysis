@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
-"""网页功能开关（单一真源，2026-09-17）。
+"""网页功能开关（单一真源，2026-12-16 口径）。
 
-背景 —— 用户裁定（2026-09-17）：
-    「网页只提供 A2 检索 + A3 PDF 下载；A4 数据提取暂时隐藏不提供。」
+背景 —— 现行裁定：
+    「A4 独立阶段关闭；PDF 抽取与审核在工作台「数据获取 / 数据提取」tab 内完成，
+     计算链止于 A3，B1 接收 tab 审核后的数据。」（2026-12-09 / 12-10）
+    网页另提供 A1 选题评估、B1 合并计算、系统选项与完整报告（后台 LLM）。
 
 设计原则：
 - **集中开关**：后端（block_a / fullflow / form_schema / server）与前端（GET /api/features）
@@ -22,25 +24,31 @@ import os
 
 #: 功能开关表（True = 提供；False = 隐藏）
 FEATURES = {
-    # A4 数据提取：逐篇 2×2 抽取 / 原文对照 / 剔除 / 手工补行 / 补传 PDF / 红线核验。
-    # False → A4 节点降级为「PDF 全文下载」：只按 A2 裁决清单下载 OA 全文，
-    #         不做任何抽取；下载完成后流程即终点（不进 Block B）。
-    #         B/C 节点定义保留，日后开启本开关即可续跑。
-    #         2026-09-27 旁路收口：三处直连 pdf_extractor.extract()、原本绕过本开关的
-    #         后端端点（/api/upload_pdf、/api/upload_pdf_auto、fastpath data_mode="pdf"）
-    #         已统一加 a4_extraction_enabled() 闸门（关闭时返回 409）。解冻只需把本值改回 True。
+    # A4 数据获取：2026-12-16 用户裁定「A4 编码正式启用」——A4.data_extraction 已成为
+    # 「数据获取」tab 的正式阶段编码（时间轴/会话状态可见），不再是隐藏备用。
+    # ⚠️ 本开关控制的是 **fullflow 自动抽取旁路**（block_a A4 阶段 / /api/upload_pdf /
+    # /api/upload_pdf_auto / fastpath data_mode="pdf"），仍保持 False：数据获取执行走下方
+    # review_tab 的人工路径，避免 fullflow 再跑一遍 A4 造成重复抽取。开关与「A4 编码可见」
+    # 已解耦（form_schema / 前端 STAGE_ORDER 恒定含 A4），翻本开关只影响自动抽取阶梯。
     "a4_extraction": False,
-    # 开始页「我已备好全文 PDF → 跳到 A4 数据提取步骤」（依赖 a4_extraction；A4 隐藏期间不开放）
+    # 数据提取 tab（2026-12-10 收编）：工作台内原生完成「选文献 / 上传 PDF → 抽取
+    # → 审核 → 提交进 B1」。此开关**只放行 pdf_extractor 抽取**，不激活已从流程移除
+    # 的 A4 阶段（流程尾部仍止于 A3），故与 a4_extraction 分立；8766 外部审阅服务
+    # 随之废弃（tab 不再依赖本地手动启动的服务）。
+    "review_tab": True,
+    # 依赖 a4_extraction；A4 关闭后该通道随之关闭。
     "fastpath_pdf": False,
     # 开始页「我已备好原始数据 → 直接进 B 部分合并计算」（2026-09-17 重新开放）
     "fastpath_raw_csv": True,
     # 开始页「我已备好 B 信封 → 直接进 C 部分撰稿」（2026-09-17 新增：
-    # 后端 run_fastpath("draft") 早已支持，此前缺前端入口）
-    "fastpath_draft": True,
+    # 后端 run_fastpath("draft") 早已支持，但「论文撰写」锁定期间入口关闭，
+    # 避免绕过锁定；恢复写作模块时同步改回 True（前后端一起改）。
+    "fastpath_draft": False,
 }
 
 _ENV_KEYS = {
     "a4_extraction": "CT_FEATURE_A4_EXTRACTION",
+    "review_tab": "CT_FEATURE_REVIEW_TAB",
     "fastpath_pdf": "CT_FEATURE_FASTPATH_PDF",
     "fastpath_raw_csv": "CT_FEATURE_FASTPATH_RAW_CSV",
     "fastpath_draft": "CT_FEATURE_FASTPATH_DRAFT",
@@ -62,6 +70,15 @@ def enabled(name):
 def a4_extraction_enabled():
     """A4 数据提取是否启用（block_a 抽取路径 / fullflow 推进逻辑共用）。"""
     return enabled("a4_extraction")
+
+
+def review_tab_enabled():
+    """数据提取 tab 是否启用（tab 内上传 / 抽取 / 审核 / 提交共用）。
+
+    2026-12-10：收编外部 8766 审阅器后，tab 改由工作台服务端承载；
+    与 a4_extraction 分立，本开关只影响「tab 内本地 PDF 抽取」，不影响流程阶段。
+    """
+    return enabled("review_tab")
 
 
 def as_dict():

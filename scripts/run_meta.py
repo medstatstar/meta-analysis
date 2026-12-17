@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.join(SKILL_DIR, "adapters"))
 
 from build_request import build
 from run_analysis import run_analysis, run_batch_analysis
-from extraction_guard import check_verified
+from extraction_guard import check_verified, check_field_review_states
 
 
 def _resolve_out_dir(arg_out_dir, data_arg):
@@ -68,6 +68,8 @@ def main():
     ap.add_argument("--model", help="LLM 兜底回灌：模型覆盖")
     ap.add_argument("--language", default=None,
                     help="用户语言（zh/en/...），覆盖自动检测；注入 coze 入参 user_language 备用")
+    ap.add_argument("--route-formats", action="store_true",
+                    help="2026-11-27 可选：进入核验闸前先做异构原文格式路由（公开公式推导 TE/SE，输出 derivation.R；NR 不猜测）。默认关闭，且不替代 stamp --confirm")
     ap.add_argument("--trust-data", action="store_true",
                     help="显式担责兜底：跳过抽取人工核验闸（仅用于用户确认可信的手搓/存量 CSV）")
     a = ap.parse_args()
@@ -110,12 +112,45 @@ def main():
     if not a.query:
         ap.error("单任务轨必须传 --query（或用 --batch 走批量轨）")
 
+    # 2026-11-27 可选格式路由（默认关闭）：进入核验闸前把异构原文格式归一为 TE/SE。
+    # 输出新 CSV + derivation.R，**不复制 provenance**，因此新文件必须重新 stamp --confirm。
+    # 这是有意的安全设计：路由层不继承原表的人工核验状态。
+    if a.route_formats and a.data and a.data.lower().endswith(".csv"):
+        try:
+            import csv as _csv
+            import tempfile as _tf
+            from format_router import route_and_derive
+            with open(a.data, encoding="utf-8-sig", newline="") as f:
+                _rows = list(_csv.DictReader(f))
+            _dir = os.path.join(_tf.gettempdir(), "meta_route_" + os.path.basename(a.data))
+            _res = route_and_derive(_rows, output_dir=_dir)
+            _fields = ["study", "source_format", "te", "se", "derivation_formula"]
+            for _r in _res["rows"]:
+                for _k in _r:
+                    if _k not in _fields:
+                        _fields.append(_k)
+            _new = os.path.join(_dir, "routed.csv")
+            with open(_new, "w", encoding="utf-8-sig", newline="") as f:
+                _w = _csv.DictWriter(f, fieldnames=_fields, extrasaction="ignore")
+                _w.writeheader(); _w.writerows(_res["rows"])
+            a.data = _new
+            print("META_ROUTE=applied | derivation=%s | unresolved=%d | 新表须重新 stamp --confirm"
+                  % (os.path.join(_dir, "derivation.R"), len(_res["unresolved"])))
+        except Exception as _e:
+            print("META_STATUS=route_error | 格式路由失败，未改动数据：%s" % _e)
+            sys.exit(3)
+
     # 抽取核验闸：extract_assist 生成的 CSV 须人工核验（stamp --confirm）后才可进计算轨；
     # 无同伴 .provenance.json 的存量/手搓 CSV 视为可信放行（见 extraction_guard.check_verified）。
     if a.data:
         ok, reason, status = check_verified(a.data, trust=a.trust_data)
         if not ok:
             print("META_STATUS=%s | %s" % (status, reason))
+            sys.exit(3)
+        # 2026-11-27 P1-2：逐字段审阅状态闸（suggested 字段硬拦截）
+        ok2, reason2, status2 = check_field_review_states(a.data, trust=a.trust_data)
+        if not ok2:
+            print("META_STATUS=%s | %s" % (status2, reason2))
             sys.exit(3)
 
     # 内部 request.json 默认落临时目录，绝不污染用户工作区

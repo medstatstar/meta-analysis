@@ -24,3 +24,26 @@
 fastapi
 uvicorn
 pydantic
+# 2026-12-10：数据提取收编后，抽取改由服务端执行，以下各项从「本地可选」变为必需。
+# 与服务器升级包保持一致：
+#   ct-base/developinfo/meta-analysis_Python依赖升级请求_2026-12-10/01_依赖清单/
+numpy              # block_b 顶层 import（缺则服务起不来）
+PyMuPDF            # fitz：PDF 渲染与逐篇抽取主引擎
+pdfplumber         # 表格解析（有框表 / 无框表重建）
+Pillow             # 扫描页 OCR 前的图像处理
+pymysql            # 人工判定 → MySQL 六张表
+python-multipart   # FastAPI Form / UploadFile（PDF 上传端点）
+requests           # 文献探针 / 外部接口探测
+
+# 判定入库与定时规则优化的连接参数走环境变量（2026-12-10 改为独立命名空间）：
+#   MA_MYSQL_HOST / MA_MYSQL_PORT / MA_MYSQL_USER / MA_MYSQL_PASSWORD / MA_MYSQL_DATABASE
+# 未设置时回退旧变量 CT_MYSQL_*（兼容既有环境）；再缺失则 fail-closed（不再内嵌默认地址，2026-12-17）。
+# 缺密码或驱动时自动降级 JSONL，不影响审核流程。
+#
+# 服务器已装这些包时：只更新本文件，不要 pip install -U -r（会强升已满足的包）；
+# 补装用 pip install --upgrade-strategy only-if-needed <包名>。
+
+# 可选（缺失自动降级）：
+# rapidocr_onnxruntime   # 扫描版 PDF 的 OCR；缺则扫描页跳过 OCR
+# pandas                 # CSV/Excel 快速通道（懒加载）
+# cairosvg               # 仅 PNG 输出模式

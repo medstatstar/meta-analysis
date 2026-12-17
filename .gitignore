@@ -197,3 +197,31 @@ probe_*.py
 config/.log_session.json
 config/.meta_dedup_cache.json
 config/mesh_cache.json
+
+# ── 2026-12-17 安全加固：后端源码/测试夹具/内部文档不得入库 ──
+# 与 .gitattributes export-ignore 对齐，堵住 git add -f 之外的所有常规路径。
+# 2026-11-24 Root cause: git add -f 强制绕过本文件纳入 157 个后端文件。
+adapters/coze/
+adapters/coze_cases/
+adapters/coze_out/
+adapters/tests/
+workbench/publish/
+# 内部备查文档（逆向工程/QA 分析）不随公开包外发
+references/*reverse_engineering*.md
+references/p21_validator*.md
+references/qc_ai201*.md
+references/readme_case_probe_*.md
+# 注意：references/intel_<date>_meta-analysis.md 是 INDEX.md 登记的现行技能资产，
+# 不在此排除（2026-12-17 修正：上轮误排导致 INDEX 指向缺失资产）。
+
+# ── 2026-12-17：9 个内部 QA/评测脚本不进发布（用户裁定：内部 QA 信息不对外）──
+# 这些脚本 web 前端/服务端/adapters 零调用，仅本地 QA 用途；与 .clawhubignore 同集。
+scripts/audit_extraction.py
+scripts/dual_path_fusion.py
+scripts/extraction_regression.py
+scripts/silver_pipeline.py
+scripts/round_pipeline.py
+scripts/measure_validation.py
+scripts/fetch_batch.py
+scripts/review_sheet.py
+scripts/study_design.py

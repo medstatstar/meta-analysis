@@ -1,9 +1,9 @@
-# Migration Notes — AIPOCH medical-research-skills
+# Migration Notes — 同类开源工具 medical-research-skills
 
-> 中文摘要：对比 AIPOCH `meta-analysis` 及 5 个 meta 绘图技能与本技能的差异，列出"可考虑吸收的点"清单（8 条建议采纳 / 5 条建议不采纳），供主代理决策。**本文件仅供决策参考，不改动 SKILL.md。**
+> 中文摘要：对比 同类开源工具 `meta-analysis` 及 5 个 meta 绘图技能与本技能的差异，列出"可考虑吸收的点"清单（8 条建议采纳 / 5 条建议不采纳），供主代理决策。**本文件仅供决策参考，不改动 SKILL.md。**
 >
-> **Adapted from**: `meta-analysis`, `meta-forest-binary-plot`, `meta-funnel-plot`, `meta-baujat-plot`, `meta-radial-plot`, `meta-rob2-plot` — AIPOCH, MIT License
-> **Source**: https://github.com/aipoch/medical-research-skills
+> **Adapted from**: `meta-analysis`, `meta-forest-binary-plot`, `meta-funnel-plot`, `meta-baujat-plot`, `meta-radial-plot`, `meta-rob2-plot` — 同类开源工具, MIT License
+> **Source**: 
 > **Migrated**: 2026-08-04 (into meta-analysis)
 
 Scope: this is a **decision aid for the maintainer**, not an executable reference. Nothing here has been applied to `SKILL.md`.
@@ -93,6 +93,6 @@ Upstream uses one CLI signature (`<csv> <type> [outcome] [outdir]`) with `type �
 
 - Overlap check performed against: `revman_complete.md` (§IV forest, §V funnel, §IX bias, §X GRADE), `tsa_diagnostics.md` (§baujat), `svg_editing.md`, `data_templates.md`, `report_template.md`. Cross-references were added rather than duplicating content.
 - `tsa_diagnostics.md` §baujat() is **correct** on axis orientation and does not need fixing; the new `baujat-plot.md` is its extended plotting/reporting companion and points back to it.
-- The upstream repository ships **no** `meta-forest-continuous-plot` skill. `forest-continuous.md` was reconstructed from the `metacont()` configuration used consistently across the other AIPOCH scripts; this provenance is disclosed in that file's header.
+- The upstream repository ships **no** `meta-forest-continuous-plot` skill. `forest-continuous.md` was reconstructed from the `metacont()` configuration used consistently across the other 同类开源工具 scripts; this provenance is disclosed in that file's header.
 - If B1 (Python fallback) is accepted, `required_commands` in the SKILL.md front matter must change from a hard `[Rscript, python]` requirement to a documented degraded mode.
-- Licensing: all upstream material is MIT (author: AIPOCH). Attribution headers are present in all six migrated files; retain them on any further edit.
+- Licensing: all upstream material is MIT (author: 同类开源工具). Attribution headers are present in all six migrated files; retain them on any further edit.

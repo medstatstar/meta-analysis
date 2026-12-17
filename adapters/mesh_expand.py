@@ -8,8 +8,8 @@
 用户裁定：优先 MeSH API 自动扩展，查不到再人工运维。
 
 策略（逐级回退，全部带缓存）：
-  1. 离线词表（ct-literature/references/mesh_terms_mapping.json，33 条精选词）——
-     命中即返回等价 entry_terms，零网络、最快；但该表非完整 MeSH（仅 33 条）。
+  1. 离线词表（后端 MeSH 术语索引 `kw_localize.load_lexicon("mesh")`）——
+     命中即返回等价 entry_terms，零网络、最快；但该表非完整 MeSH。
   2. NLM MeSH Lookup API（https://id.nlm.nih.gov/mesh/lookup/descriptor）——
      精确 label 查询，返回规范 descriptor label + 部分 entry term。
   3. 缩写兜底：若 label 查不到，按「核心词前缀 + 空格」再查一次
@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -51,23 +52,29 @@ _MANUAL_ABBREV = {
 _MEM = {}                      # {word_lower: [synonyms]}
 _CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "..", "config", "mesh_cache.json")
-# 2026-11-20：MeSH 同义词表已上移 ct-base 单一真源，并由 publish_inject
-# 注入各技能包。改为读本技能内副本；脱离 sibling 技能也能工作（发布态自包含）。
-_MESH_TABLE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                           "..", "references", "mesh_terms_mapping.json")
 _TABLE_MEM = None
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _load_table():
-    """加载离线 MeSH 词表（33 条精选词），返回 {lower_term: [synonyms]}。"""
+    """加载离线 MeSH 词表（精选词），返回 {lower_term: [synonyms]}。
+
+    2026-12-10 · R15.1 词典上收：数据源改为后端
+    `kw_localize.load_lexicon("mesh")`，技能端不再携带
+    `references/mesh_terms_mapping.json` 明文。后端不可用 → 空表，
+    第 3 级兜底自动退化为「原词」，检索仍可用（本模块第 1/2 级不依赖词表）。
+    """
     global _TABLE_MEM
     if _TABLE_MEM is not None:
         return _TABLE_MEM
     out = {}
     try:
-        d = json.load(open(_MESH_TABLE, encoding="utf-8"))
-        terms = d.get("terms") or {}
+        _scripts = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts")
+        if _scripts not in sys.path:
+            sys.path.insert(0, _scripts)
+        import kw_localize as _kwl
+        d = _kwl.load_lexicon("mesh")
+        terms = (d or {}).get("terms") or {}
         for mesh_name, meta in terms.items():
             ents = [str(x) for x in (meta.get("entry_terms") or [])]
             syns = [mesh_name] + ents
@@ -76,7 +83,7 @@ def _load_table():
                 for t in syns:
                     if t.lower() != s.lower() and t not in out[s.lower()]:
                         out[s.lower()].append(t)
-    except Exception:
+    except Exception:  # noqa: BLE001 - 词表不可得 → 空表降级，不阻断检索
         pass
     _TABLE_MEM = out
     return out

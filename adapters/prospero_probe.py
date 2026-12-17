@@ -96,7 +96,10 @@ def _coze_prospero_search(term, timeout=60, max_sample=5):
         return None, [], None, RuntimeError("Coze 检索客户端不可用: %s" % e)
     kw = json.dumps({"raw_query": term, "max_results": max_sample}, ensure_ascii=False)
     pl = coze_run("prospero", {"keyword": kw, "max_results": max_sample},
-                  timeout=max(60, int(timeout or 60)))
+                  timeout=max(60, int(timeout or 60)),
+                  # 2026-12-10：声明式契约——本探针判读必须有真实 hit_count，
+                  # 缺字段即视为通道不可用（见 ctsearch_client 硬门禁）
+                  require_fields=("hit_count",))
     if not isinstance(pl, dict):
         return None, [], None, RuntimeError("PROSPERO Coze 端点无有效响应")
     st = pl.get("status")
@@ -104,6 +107,13 @@ def _coze_prospero_search(term, timeout=60, max_sample=5):
         return None, [], None, RuntimeError("PROSPERO Coze error: %s"
                                             % (pl.get("error") or st))
     cnt = pl.get("hit_count")
+    # 2026-12-10 加固：hit_count 必须是真实整数（bool 也不接受）。
+    # 历史上 V2 通道只回当页题录、缺此字段 → cnt=None → 下游崩在 `cnt > 0`
+    # 并被 UI 误报成「上游接口异常」。此处就地判契约，带 contract: 前缀，
+    # 便于日志/诊断把它和真正的上游故障区分开。
+    if not isinstance(cnt, int) or isinstance(cnt, bool):
+        return None, [], None, RuntimeError(
+            "contract: 响应缺有效 hit_count（当前通道无法提供 PROSPERO 真实注册总数）")
     sample = []
     for w in (pl.get("projects") or []):
         _w = w if isinstance(w, dict) else {}
@@ -115,7 +125,7 @@ def _coze_prospero_search(term, timeout=60, max_sample=5):
     return cnt, sample[:max(1, int(max_sample))], (pl.get("query") or term), None
 
 
-def probe(topic, timeout=20, max_sample=5, picos=None):
+def probe(topic, timeout=20, max_sample=5, picos=None, lang="zh"):
     """自动检索 PROSPERO 是否已注册同类系统评价。
 
     Args:
@@ -134,6 +144,7 @@ def probe(topic, timeout=20, max_sample=5, picos=None):
         manual_url  : 一键手动核查深链
         note        : 说明
     """
+    _en = str(lang or "zh").lower().startswith("en")  # 2026-12-13 EN 界面 note 双语化
     out = {
         "status": "unavailable",
         "hit_count": None,
@@ -148,12 +159,16 @@ def probe(topic, timeout=20, max_sample=5, picos=None):
     }
     if not topic or not topic.strip():
         out["error"] = "empty topic"
-        out["note"] = "主题为空白，无法检索 PROSPERO。"
+        out["note"] = ("The topic is blank; PROSPERO could not be searched."
+                       if _en else "主题为空白，无法检索 PROSPERO。")
         return out
     # PROSPERO 是英文注册库：纯中文主题不硬查（否则恒 0，会被误读成「无同类注册」）
     if not re.search(r"[A-Za-z]", topic):
         out["error"] = "no english query"
-        out["note"] = ("PROSPERO 为英文注册库，当前主题无英文检索词（建议填「英文题名」后重试）；"
+        out["note"] = ("PROSPERO indexes English records; the current topic has no English search terms "
+                       "(fill in the \"English title\" and retry); you can also check manually via manual_url."
+                       if _en else
+                       "PROSPERO 为英文注册库，当前主题无英文检索词（建议填「英文题名」后重试）；"
                        "可点 manual_url 手动核查。")
         return out
 
@@ -172,7 +187,8 @@ def probe(topic, timeout=20, max_sample=5, picos=None):
     term = _strict_term(topic)
     if not term:
         out["error"] = "no english query"
-        out["note"] = "构造不出英文检索式，无法检索 PROSPERO。"
+        out["note"] = ("Could not construct an English search query; PROSPERO could not be searched."
+                       if _en else "构造不出英文检索式，无法检索 PROSPERO。")
         return out
 
     # 2026-11-19 P1 修复 C3（用户裁定：修复实现，让 I/C 参与检索）：
@@ -197,17 +213,51 @@ def probe(topic, timeout=20, max_sample=5, picos=None):
     cnt, sample, norm, err = _coze_prospero_search(
         term, timeout=timeout, max_sample=max_sample)
     if err is not None:
-        out["error"] = "coze: %s" % err
-        out["note"] = ("PROSPERO 经 Coze 检索端点调用失败（%s）；"
-                       "请稍后重试，或使用 manual_url 手动核查。" % err)
+        _contract = "contract:" in str(err)
+        # contract: 前缀保留原样，不再套一层 coze: —— 诊断时一眼区分
+        # 「执行层路由/契约错配」与「真正的上游接口故障」。
+        out["error"] = str(err) if _contract else ("coze: %s" % err)
+        out["note"] = (
+            (("PROSPERO search channel returned a non-conforming format (%s): the required true "
+              "registration count (hit_count) is missing — usually the execution layer was misrouted "
+              "(e.g. the V2 literature channel returned only the current page of records), not an "
+              "upstream PROSPERO failure. Check the prospero channel configuration, or verify manually "
+              "via manual_url." % err) if _en else
+             ("PROSPERO 检索通道返回格式不符合契约（%s）：本接口要求的真实注册总数 "
+              "hit_count 缺失，通常是执行层被错误路由（如 V2 文献通道只回当页题录），"
+              "并非 PROSPERO 上游故障。请检查 prospero 的通道配置；"
+              "或点 manual_url 手动核查。" % err))
+            if _contract else
+            (("PROSPERO search via the Coze endpoint failed (%s); please retry later, or verify "
+              "manually via manual_url." % err) if _en else
+             ("PROSPERO 经 Coze 检索端点调用失败（%s）；请稍后重试，"
+              "或使用 manual_url 手动核查。" % err)))
+        return out
+    if cnt is None:
+        # 2026-12-10 加固：上游被误路由（如 V2 ct-literature/search 只返回当页题录、
+        # 无 hit_count）时，必须 fail-closed 报 unavailable，不能让下方 note 的
+        # `cnt > 0` 抛 TypeError 把「上游异常」变成一次崩溃。
+        out["error"] = "contract: missing hit_count"
+        out["note"] = (("PROSPERO search channel returned no valid hit count (missing hit_count); "
+                        "this is usually an execution-layer routing error rather than an upstream "
+                        "failure — check whether prospero was routed into the V2 literature channel, "
+                        "or verify manually via manual_url.")
+                       if _en else
+                       "PROSPERO 检索通道未返回有效命中数（缺 hit_count）；"
+                       "这通常是执行层路由错误而非上游故障，请检查 prospero 是否"
+                       "被接入 V2 文献通道；或点 manual_url 手动核查。")
         return out
     out["query_used"] = norm
     out["picos_added"] = _picos_added  # 2026-11-19：I/C 实际追加的词，便于核对命中口径
     out.update(status="available", hit_count=cnt, sample=sample,
                source="coze", error=None, engine="coze",
-               note=("PROSPERO 实时检索（Coze，全部核心词 AND%s）→ %d 条注册方案%s。"
-                     % (("，含 PICOS I/C" if _picos_added else ""), cnt,
-                        "" if cnt > 0 else "；0 命中即如实报告，未放宽检索式")))
+               note=((("PROSPERO live search (Coze, all core terms AND%s) → %d registered protocols%s."
+                       % ((", incl. PICOS I/C" if _picos_added else ""), cnt,
+                          "" if cnt > 0 else "; 0 hits is reported as-is, no query relaxation"))
+                      if _en else
+                      ("PROSPERO 实时检索（Coze，全部核心词 AND%s）→ %d 条注册方案%s。"
+                       % (("，含 PICOS I/C" if _picos_added else ""), cnt,
+                          "" if cnt > 0 else "；0 命中即如实报告，未放宽检索式")))))
     return out
 
 

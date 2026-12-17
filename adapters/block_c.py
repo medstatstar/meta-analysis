@@ -1151,7 +1151,7 @@ def build_narrative_prompt(topic, scaffold, b_summary, studies_list=None,
 
 
 def c1_expand_narrative(c1, topic, b_summary, studies=None, references=None,
-                        picos=None, language="zh"):
+                        picos=None, language="zh", llm_config=None):
     """C1 scaffold → 完整叙述（LLM 驱动，降级安全）。
 
     修改 c1["manuscript"] 原地替换，更新 char_count。
@@ -1188,7 +1188,8 @@ def c1_expand_narrative(c1, topic, b_summary, studies=None, references=None,
     )
 
     # 调用 LLM（候选梯队自动降级）
-    raw = _llm_expand(prompt, timeout=120, system=_SYSTEM_PROMPT_EN if language == "en" else _SYSTEM_PROMPT_ZH)
+    raw = _llm_expand(prompt, timeout=120, system=_SYSTEM_PROMPT_EN if language == "en" else _SYSTEM_PROMPT_ZH,
+                      llm_config=llm_config)   # 系统选项大模型优先（§29.13.2）
 
     if raw and isinstance(raw, str) and raw.strip() and raw != c1["manuscript"]:
         # 基本质量检查：包含至少 3 个章节标记

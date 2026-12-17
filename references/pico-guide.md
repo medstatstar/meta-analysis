@@ -10,6 +10,25 @@ Operationalize a research question into **searchable** components. A
 meta-analysis topic is only viable if every PICO element can be expressed as
 a search term / MeSH / free-text block.
 
+## 0B. 问题类型分流门（2026-11-26，B5，先于 PICO 分解）
+
+> 来源：rw-research-question 的问题类型分类学 + rw-search-strategy 的框架分流。**PICO 不是默认格式**——先选问题类型，再选框架，最后才做元素分解。对诊断准确性、预测模型、定性综合类证据，硬套 PICO 会系统性错配。
+
+| 问题类型 | 推荐框架 | 说明 |
+|---|---|---|
+| 干预/疗效 | **PICO** | 本文件默认路径 |
+| 暴露/病因（观察性） | **PECO** | I→E 暴露，C→对照队列 |
+| 定性/体验 | **SPIDER** | Sample / Phenomenon of Interest / Design / Evaluation / Research type |
+| 预后/预测模型 | PICO 扩展 + 开发/验证分层 | 区分开发 / 内部验证 / 外部验证 / 更新 / 影响评价（见 rw-research-design） |
+| 诊断准确性 | PICO 变体 | 必须显式写 index test / reference standard / 阈值 / 使用情境 |
+| 描述 / 关联 / 因果 / 经济 / 证据综合 | 按类型选或自定义 | 关联型可无 C（比较项），经济型需成本/效果维度 |
+
+**分流门纪律**：
+1. 先判问题类型（上表 9 类），写进 topic_report；**不得跳过直接上 PICO**。
+2. 每个核心构念须有明确定义，并列出**不可接受的替代定义**（防止检索时概念漂移）。
+3. 框架元素分解后，仍须逐元素可表达为检索词/受控词（本文件后续规则不变）。
+4. 若所选框架非 PICO/PECO，检索策略文档须说明为何 PICO 不适用（可回溯决策）。
+
 ## Four elements
 
 | Element | Question | Must be expressible as |

@@ -219,7 +219,7 @@ meta-analysis/
 
 ## 9. 示例实测记录 / Example Test Records（§16.6 实测闸门留痕）
 
-> 测试日期 2026-08-20，依据 ct-base §16.6 逐示例实测：**7/7 通过**。计算类示例 2/3/4/7 经 coze 端点（`https://ct-meta.coze.site/run`）真实返回 `stats` + `figures` + `repro`；行为类示例 1/5/6 与 SKILL.md Triage（§5.2）及 `references/topic-selection.md` / `references/interactive_menu.md` 一致。完整报告见 `meta_readme_test/README_EXAMPLES_TEST_REPORT.md`。
+> 测试日期 2026-08-20，依据 ct-base §16.6 逐示例实测：**7/7 通过**。计算类示例 2/3/4/7 经云端 R 后端真实返回 `stats` + `figures` + `repro`；行为类示例 1/5/6 与 SKILL.md Triage（§5.2）及 `references/topic-selection.md` / `references/interactive_menu.md` 一致。完整报告见 `meta_readme_test/README_EXAMPLES_TEST_REPORT.md`。（注：测试时后端为旧扣子端点，现统一 R 后端 `https://ct.medstatstar.com/backend/r/run`，同一契约。）
 
 | 示例 | 类型 | 实测状态 |
 |---|---|---|

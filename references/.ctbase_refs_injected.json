@@ -3,20 +3,22 @@
   "ct_base": "C:\\Users\\WintoneFileSrv\\.workbuddy\\skills\\ct-base",
   "skill": "meta-analysis",
   "files": [
+    "writing_quality.md",
     "language_policy.md",
     "report_template.md",
-    "xlsx_delivery.md"
+    "xlsx_delivery.md",
+    "paper_evaluations.md"
   ],
   "backups": [
-    "C:\\Users\\WintoneFileSrv\\.workbuddy\\skills\\meta-analysis\\references\\language_policy.md.ctbase_bak_20261120-101831"
+    "C:\\Users\\w2\\.workbuddy\\skills\\meta-analysis\\references\\writing_quality.md.ctbase_bak_20261216-210654"
   ],
   "unchanged": [
+    "language_policy.md",
     "report_template.md",
-    "xlsx_delivery.md"
+    "xlsx_delivery.md",
+    "paper_evaluations.md"
   ],
   "skipped_exempt": [],
-  "skipped_not_referenced": [
-    "writing_quality.md"
-  ],
-  "timestamp": "2026-11-20T10:18:31.085718"
+  "skipped_not_referenced": [],
+  "timestamp": "2026-12-16T21:06:54.890383"
 }

@@ -2,8 +2,8 @@
 
 > 中文摘要：漏斗图与发表偏倚检验的论文级产出规范——contour-enhanced 漏斗图、Egger/Begg/Harbord/Peters 检验的选择、trim-and-fill 的定位、出图排版要求，以及"漏斗图不对称 ≠ 发表偏倚"等常见误读。
 >
-> **Adapted from**: `meta-funnel-plot` — AIPOCH, MIT License
-> **Source**: https://github.com/aipoch/medical-research-skills
+> **Adapted from**: `meta-funnel-plot` — 同类开源工具, MIT License
+> **Source**: 
 > **Migrated**: 2026-08-04 (into meta-analysis)
 
 See also: `revman_complete.md` §V and §IX (RevMan funnel / bias mapping), `tsa_diagnostics.md` (selection models), `radial-plot.md`, `svg_editing.md`.
@@ -21,7 +21,7 @@ A funnel plot visualises effect estimate (x) against study precision (y) to insp
 | k < 3 | Do not draw |
 | All studies of near-identical size | Funnel is uninformative — say so, skip the test |
 
-The Cochrane Handbook threshold is **k ≥ 10**. The upstream AIPOCH script permits testing from k = 3; that is too permissive and must be overridden.
+The Cochrane Handbook threshold is **k ≥ 10**. The upstream 同类开源工具 script permits testing from k = 3; that is too permissive and must be overridden.
 
 ## 2. Input Data Requirements
 

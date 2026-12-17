@@ -72,24 +72,32 @@ def s1_enabled():
 
 
 def _extract_dedup_counts(dedup):
-    """取数辅助（无 IP）：从 dedup 结果取 Cochrane / PubMed 严格命中数。"""
+    """取数辅助（无 IP）：从 dedup 结果取 Cochrane / PubMed 严格命中数。
+
+    2026-12-10 用户裁定 A：**NCBI 为主口径**（`[pt]` 人工标引），Europe PMC 降为
+    交叉校验/兜底。此前 EPMC 优先的写法与 `_novelty_counts` 的 `max()` 规则并存，
+    而七主题实测 NCBI 恒 ≥ EPMC，max 实际恒等于 NCBI——数字早已来自 NCBI，
+    名义却写 EPMC。现统一为 NCBI 单一主口径，两处取数同源、口径确定。
+    """
     cochrane = pubmed = None
     if isinstance(dedup, dict):
         layers = dedup.get("layers") or {}
         if layers:
-            ep_co = layers.get("cochrane") or {}
-            ep_pm = layers.get("pubmed_meta") or {}
-            cochrane = ep_co.get("hit_count")
-            pubmed = (ep_pm.get("strict_hit_count") if isinstance(ep_pm, dict) else None)
-            if pubmed is None and isinstance(ep_pm, dict):
-                pubmed = ep_pm.get("hit_count")
-            if cochrane is None:
-                cochrane = (layers.get("ncbi_cochrane") or {}).get("hit_count")
+            # 主口径：NCBI
+            cochrane = (layers.get("ncbi_cochrane") or {}).get("hit_count")
+            npm = layers.get("ncbi_pubmed") or {}
+            pubmed = npm.get("strict_hit_count")
             if pubmed is None:
-                npm = layers.get("ncbi_pubmed") or {}
-                pubmed = npm.get("strict_hit_count")
-                if pubmed is None:
-                    pubmed = npm.get("hit_count")
+                pubmed = npm.get("hit_count")
+            # 交叉校验/兜底：Europe PMC
+            if cochrane is None:
+                cochrane = (layers.get("cochrane") or {}).get("hit_count")
+            if pubmed is None:
+                ep_pm = layers.get("pubmed_meta") or {}
+                pubmed = (ep_pm.get("strict_hit_count")
+                          if isinstance(ep_pm, dict) else None)
+                if pubmed is None and isinstance(ep_pm, dict):
+                    pubmed = ep_pm.get("hit_count")
         else:
             cochrane = dedup.get("cochrane")
             pubmed = dedup.get("pubmed")
@@ -236,19 +244,74 @@ def _call_cloud_topic_scoring(data, topic=""):
     此前薄封装在本地 dev 引擎缺失时直接 fail-closed，即便云端评分服务可用也不会去调
     ——与 §14.4「能直调 coze 后端就别因本地缺件而卡死」冲突。现改为一律走云端。
     """
+    # 2026-12-09 迁移修复：绕开旧路径的 HTTP 400（fail-closed → 六维评分全空）。
+    # 旧路径 run_meta("topic_scoring") 打到 R 后端 skill=meta-analysis / op=analyze，
+    # V2 网关校验 op=analyze 要求 body.data.rows 非空 → HTTP 400。
+    # ⚠️ 2026-12-10 二次校正（推翻同日早前那条「其实仍走 R 后端」的注释）：
+    #   run_meta_llm 的端点由 _py_backend_endpoint() 决定，信封写死
+    #   skill=ct-meta / op=analyze / body.action=topic_scoring → 请求进 **PY 后端**，
+    #   经 dialect_meta（_ACTIONS 含 topic_scoring）→ handlers/topic_scoring.py →
+    #   handlers/_topic_scoring_engine.py 的 assess() 本地执行。
+    #   证据：① 12-09 部署回执：两槽 probe actions =
+    #     ["topic_llm","topic_reconstruction","topic_scoring"]，引擎两槽落地；
+    #   ② 12-10 17:20 服务器回执：线上实测 skill=ct-meta, action=topic_scoring
+    #     返回 code=200 六维分数，四份引擎同 SHA，R 后端未参与。
+    #   R 侧 graphs/nodes/scoring_engine.py 只被 topic_scoring_node 引用，
+    #   而 R 后端 graph.py 只注册 samplesize / mysql_save —— R 那条路不可达。
+    #   → 改评分口径请改 PY 后端 handlers/_topic_scoring_engine.py（两槽）。
+    #   早前「ct-meta 白名单只有两个 action」的判断来自过期的本地源码树
+    #   （12-09 迁移三件当时未回写到 ct-py-backend/src/handlers，已补回）。
+    # 2026-12-12：冷阻塞缓冲——timeout 60→120 + 一次退避重试。
+    # PY 后端 /run 曾在事件循环主线程同步等 MySQL/PubMed（冷窗口 11–39s），
+    # 旧预算 60s 且零重试，一次卡顿就 fail-closed 废掉整次评分。这里给一次
+    # 恢复窗口；不改变 fail-closed 语义——两次都拿不到可用结果照样抛错，
+    # 绝不降级为本地/伪造评分。
+    # 2026-12-12 patch2（服务器 19:01 代码审查标注）：
+    #   ① run_meta_llm 把 HTTPError 统一转 {"status":"unavailable",
+    #      "error":"ct-meta HTTP 400: ..."}，导致 4xx 业务错误也被重试。
+    #      现按 error 前缀区分：HTTP 4xx（除 429）不可重试，其余（超时/连接/
+    #      5xx/unreachable）才重试。② 删两处已被 _try_call 过滤的死代码。
+    import re as _re
+    import time as _time
     try:
         import coze_client as cc
-        res = cc.run_meta("topic_scoring", data=data, timeout=60,
-                          query="%s scoring" % (topic or ""))
     except Exception as e:  # noqa: BLE001
         raise AssessmentServiceError(
             "云端评分服务不可达（fail-closed，不降级本地评分）: %s" % e) from e
-    if not isinstance(res, dict):
+
+    _RE_HTTP_4XX = _re.compile(r"^ct-meta HTTP ([1-4]\d\d):")
+
+    def _try_call():
+        # 返回 (res, error_str, retryable)。
+        # retryable=False：确定性业务/客户端错误（HTTP 4xx，429 除外），不重试。
+        try:
+            r = cc.run_meta_llm("topic_scoring", data=data, timeout=120)
+        except Exception as e:  # noqa: BLE001 — 网络/超时异常
+            return None, str(e), True
+        if not isinstance(r, dict):
+            return None, "响应非 dict: %s" % str(r)[:120], True
+        if str(r.get("status") or "") == "unavailable":
+            err = str(r.get("error") or "unavailable")
+            m = _RE_HTTP_4XX.match(err)
+            # 429 是限流，属可恢复；其它 4xx（400/401/403/404…）为确定性错误。
+            retryable = not (m and int(m.group(1)) != 429)
+            return None, err, retryable
+        return r, "", True
+
+    res, _err, _retryable = _try_call()
+    _did_retry = False
+    if not res and _retryable:
+        # 一次退避重试（1.5s），仅针对可恢复的不可用/异常；第二次仍失败才 fail-closed。
+        _time.sleep(1.5)
+        _did_retry = True
+        res, _err, _retryable = _try_call()
+    if not res:
+        _suffix = ("，已重试1次" if _did_retry
+                   else ("，客户端错误未重试（4xx）" if not _retryable else ""))
         raise AssessmentServiceError(
-            "云端评分服务返回异常（fail-closed）: %s" % str(res)[:200])
-    # 实测（2026-11-19 部署后）：topic_scoring 节点返回的 {assessment, engine, error}
-    # 被 coze_client 直接摊平到顶层（与 topic_reconstruction 包在 result 里不同）。
-    # 兼容两种形态：① 顶层 assessment ② result 包裹（JSON 字符串或 dict）。
+            f"云端评分服务不可达（fail-closed，不降级本地评分{_suffix}）: {_err}")
+    # run_meta_llm 返回算子结果本体 {assessment, engine, error}（后端已摊平 data）。
+    # 兼容旧形态：① 顶层 assessment ② result 包裹（JSON 字符串或 dict）。
     payload = res
     if "assessment" not in res and "result" in res:
         payload = res.get("result")
@@ -257,6 +320,7 @@ def _call_cloud_topic_scoring(data, topic=""):
                 payload = json.loads(payload, strict=False)
             except (TypeError, ValueError) as e:
                 raise AssessmentServiceError("云端评分结果解析失败: %s" % e) from e
+    # 死代码已删：_try_call 保证 res 是 dict 且 status != unavailable（旧 L296/L309）。
     if not isinstance(payload, dict) or not payload.get("assessment"):
         raise AssessmentServiceError(
             "云端评分不可用（fail-closed）: %s" % str(

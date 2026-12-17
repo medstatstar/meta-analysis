@@ -1,3 +1,5 @@
+> ⚠️ CLOSED / INTERNAL ONLY (2026-12-16): 论文撰写模块在对话态与网页均未开放。本文件是历史设计稿，不得作为用户可见能力或调用入口。
+
 # Block C 解冻清单 / Manuscript Module Unfreeze Runbook
 
 > **状态**：本地已具备解冻条件（2026-11-16），**未发布**。

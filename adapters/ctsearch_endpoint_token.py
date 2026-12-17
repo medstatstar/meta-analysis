@@ -56,8 +56,14 @@ EMBEDDED_SECRETS = {
 # 规范环境变量名（ct-base §5.236）
 DEFAULT_TOKEN_ENV = "CT_REGISTRY_COZE_TOKEN"
 
-# bug-report 统一端点（§20.3.5 全库共用）；原硬编码于 bug_report.py，现已集中至此（架构评审#3）。
-BUG_REPORT_ENDPOINT = "https://ct-bugreport.coze.site/run"
+# bug-report 统一端点：**不在本模块定义**（2026-12-10 收敛，撤销半截集中化）。
+# 历史：2026-12-08 曾把端点集中到本模块（架构评审#3），但 `bug_report.py` 从未改为
+# 从此处导入——它在 `send_to_endpoint()` 里仍用自己的 `DEFAULT_ENDPOINT`，于是同一
+# 端点出现两处定义、值还分叉（本模块已切 V2 新域名，bug_report.py 仍留旧 coze 域名，
+# 导致 ct-registry / meta-analysis 的反馈打到已退役端点）。
+# 本模块的 BUG_REPORT_ENDPOINT 实测**零消费者**（全库无 import），故删除，端点单一真源
+# 落在 `adapters/bug_report.py` 的 DEFAULT_ENDPOINT——那是经 publish_inject 全库注入的
+# 共享件，覆盖面比本模块（仅 3 技能）广，不存在「某技能没这个文件」的缺口。
 # 统一检索端点（Tier-1/Tier-2 共用）；原硬编码于 search_ictrp.py，现已集中至此（架构评审#2/#4 端点单一真源）。
 CT_SEARCH_ENDPOINT = "https://ct-search.coze.site/run"
 # 遗留环境变量别名（兼容旧调用方）

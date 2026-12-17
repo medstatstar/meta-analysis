@@ -1,6 +1,6 @@
 # Workbench — published app & local launch
 
-> Extracted from SKILL.md §2.5. Last sync: v2.17.1.
+> Extracted from SKILL.md §2.5. Last sync: v2.36.0 (2026-12-16 口径核对)。本文件只保留发布常量与本地启动命令；能力描述以 `SKILL.md` §2.5 与 `workbench/workbench.config.json` 为单一真源。
 
 ## 2.5 Workbench — the HTML interactive frontend for full-flow
 
@@ -44,23 +44,12 @@
 # Launch the workbench locally (default 127.0.0.1:8765, auto-opens the browser)
 python workbench/launch_workbench.py
 
-# Or start the backend manually
-cd workbench && coze/.venv/Scripts/python.exe -m uvicorn server:app --host 127.0.0.1 --port 8765
+# Or start the backend manually (uses the skill's own Anaconda Python, not the removed coze/.venv)
+python workbench/server.py
 ```
 
 After launch, open the workbench in the preview panel with `present_files(["http://127.0.0.1:8765"])`.
 
-## Workbench capabilities added 2026-09-22 (web ⇄ agent parity)
+## 历史能力表（2026-09-22，已废弃）
 
-| Capability | Web | Agent / CLI context |
-|---|---|---|
-| 研究主题中→英自动翻译（喂 Europe PMC） | ✅ 选题速览 & C1 自动翻译并展示检索式（`adapters/topic_translate.py`，缓存 + 多端点降级） | same engine; agent may pass `topic_en` explicitly |
-| 选题可行性速览文案 | 「先帮我选题」；探针失败显示「暂不可达 + 原因 + ↻ 重试」 | `flow_menu.py ... probe` |
-| 演示模式（无 B 信封直接跑 C） | ✅ 三级兜底（粘贴 → 上传 → 内置示例）；页面有常驻「⚠ 演示数据」角标 | `block_b.demo_b_env()` |
-| C1 上传作者自备文献 | ✅「初稿证据来源」面板（xlsx/csv/tsv / RIS / BibTeX / txt / zip / pdf） | `adapters/evidence_upload.py collect_uploads(paths)` |
-| 软停「跳过本步确认」 | ✅ (2026-09-22 恢复显示) | ✅ CLI 菜单 `skipped` |
-| 节点可修订字段 | 由 `await.editable_payload`（= `fullflow.EDITABLE_KEYS`）自动渲染；无专用面板的键给通用编辑框 | CLI 修订项同样由 `EDITABLE_KEYS` 派生 |
-
-**Single source of truth for "what is editable at stage X"** = `adapters/fullflow.EDITABLE_KEYS`.
-Both the web (`editable_payload` → generic panel) and the CLI menu derive from it — do **not** add a second list.
-The workbench backend reuses the fullflow HITL state machine (red-line checks preserved verbatim); the frontend shows real-time progress and human-gate interactions across direction judgment → retrieval → screening → extraction → computation.
+> ⚠️ 下表原描述 C1「初稿证据来源」上传与 CLI 菜单 `flow_menu.py ... probe`，二者均已停用（论文撰写模块关闭、对话态 CCM 禁用）。保留此处仅为解释历史代码，不代表现行能力；不要再据此配置页面或对话菜单。现行能力见 `SKILL.md` §2 与 `workbench/workbench.config.json`。

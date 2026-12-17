@@ -38,7 +38,7 @@ python scripts/run_meta.py --query "<用户原始请求>" --data "<数据csv绝�
 3. **上下文只给文字分析结果**：对话流里**只输出文字版分析结论**（来自 `stats` 原样引用 + 一句必要解读），**绝不在对话流内联图形**（`show_widget` 已废止）。
 4. **HTML 直出，不做任何渲染**：`run_analysis` 生成的 `out['html_report']`（聚合 HTML 报告，内嵌所有 `figures[].svg`）即**最终交付物**。大模型**不得**对其内容做任何再加工 / 再排版 / 再渲染 / 重新抽取数值——直接 `present_files` 打开预览即可。图形只在 HTML 中展示，按原始宽度、过宽滚动。
 5. **数字零改写**：所有数值必须原样引用 coze 返回的 `stats` / `pooled` / `heterogeneity` / `bias`，禁止大模型四舍五入、换算或重新格式化（呈现层硬约束 #1 同义重申）。
-6. **后端绝对锁定 coze（HARD BAN 本地计算）**：**严禁**用本地 R 或 Python（含 `statsmodels`/`scipy`/`metafor`/`meta` 等）自行完成任何 meta 分析计算——**连"考虑用本地算"都不允许**。所有需求一律**严格转发 coze 端点执行**（`adapters/run_analysis.py` → `https://ct-meta.coze.site/run`）。无论用户是否声明"本地算"，均不走本地；若 coze 不可达/未授权，按技能 §6 返回结构化错误，**绝不静默回落本地**。本技能无本地-R 回退分支。
+6. **后端绝对锁定云端 R 后端（HARD BAN 本地计算）**：**严禁**用本地 R 或 Python（含 `statsmodels`/`scipy`/`metafor`/`meta` 等）自行完成任何 meta 分析计算——**连"考虑用本地算"都不允许**。所有需求一律**严格转发统一 R 后端执行**（`adapters/run_analysis.py` → `https://ct.medstatstar.com/backend/r/run`）。无论用户是否声明"本地算"，均不走本地；若后端不可达，按技能 §6 返回结构化错误，**绝不静默回落本地**。本技能无本地-R 回退分支。
 7. **有边界 LLM 兜底（error-only，不破默认快路径）**：`build_request.py` 先对列名做**别名自动匹配**（中/英同义表），仍解析不出才发 `needs_llm_fallback` JSON（exit 2）。此时 LLM **仅做最小判断**——补 `-colmap` 缺的列映射或 `-measure`/`-model` 纠正参数后**重跑** `build_request.py`，**禁止**重读 SKILL/references/adapter/config、禁止重算任何统计量。非数值/缺值等用户数据错误一律硬错误（exit 1），不触发兜底。默认快路径（列名规范/可别名匹配）仍是 1 次调用、零 LLM。
 
 ## Latency invariants / 延迟不变量（防回归硬指标，违规 = 拖慢）

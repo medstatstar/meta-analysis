@@ -43,6 +43,20 @@
 
 ## Type 2: Continuous Data / 连续型数据
 
+### 单位统一纪律（2026-11-26）
+
+同一结局跨研究合并前必须统一单位；换算须在提取表记录**原值、换算系数与换算后值**（不可覆盖原值），并在森林图标注单位。
+
+| 物理量 | 换算 |
+|---|---|
+| 体重 lb → kg | ×0.45359237 |
+| 身高 in → cm | ×2.54 |
+| 能量 kcal → kJ | ×4.184 |
+| BMI | 统一 kg/m² |
+| 体脂率 | 统一 %（不做转换） |
+
+> 百分比/比例类结局注意分母口径一致；对数尺度（logOR/logHR）不可与原始尺度直接合并。
+
 **Required columns / 必填列**:
 
 | study | n_exp | mean_exp | sd_exp | n_ctrl | mean_ctrl | sd_ctrl | year |
@@ -204,6 +218,12 @@ CheckMate-9LA,0.68,0.54,0.86
 |---|---|---|
 | `not_reported` | **未报告留白列**：列出该研究**未报告**的关键项 | 多个项用 `;` 分隔（如 `sd; followup; allocation`）；无未报告项留空或写 `none`。**禁止**把未报告当成 0 或缺失值填入数值列——数值列保持真空白，未报告事实记在本列 |
 | `support_refs` | **支持文献列**：每条**综合判断**所依据的文献/出处 | 逐条编号，与提取表中的判断行对应（如 `1. Smith2020 表2; 2. [reflib:doc_x#chunk_3]`）；无出处写 `none`，**禁止**空口给综合判断 |
+
+> **语义标注不进 CSV**：终点层级 / 多重性 / 假设类型 / 人群口径 / 不确定性标记等审阅元数据
+> 写在 `<csv>.provenance.json` 的 `semantic_annotations`（按 study 索引），以免干扰
+> `run_meta --data` 的列检测。字段定义、合法值与门禁行为见
+> `references/semantic_annotations.md`；命令 `extract_assist.py semantics` /
+> `extract_assist.py covariates --domain <领域>`。
 
 **纪律**：
 

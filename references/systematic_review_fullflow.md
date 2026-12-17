@@ -197,6 +197,16 @@ python scripts/extract_assist.py scaffold --type <binary|continuous|precomputed|
 # 3) validate structure + numeric sanity + missing markers
 python scripts/extract_assist.py validate --csv extracted.csv
 
+# 3B) DOI ownership gate — 每个带 DOI 的研究须通过 ct-literature 的归属检查
+#     （ct-base claim_audit.md §2B 单一真源；通过 normalize_doi 归一化后核验）
+#     python <ct-literature>/scripts/verify_dois.py --in <works>.merged.json --run
+#     doi_ownership ∈ {NOT_THIS_RECORD, IS_CONTAINER} 的行**不得进入合并**；
+#     UNRESOLVED 待人工核验。若数据提取表由文献清单补 DOI 生成，此步为强制。
+
+# 3C) Quality gate — 逐研究登记质量工具与分级（compliance-precheck.md「质量分级合并门禁」）
+#     差（PEDro 0-3）排除出定量合并；一般（4-5）仅定性综合；良好/优秀（6+）纳入合并。
+#     与 DOI 归属门禁并列，两者都过才算合并输入合格。
+
 # 4) HUMAN verifies each row against source page/table → stamp (requires --confirm)
 python scripts/extract_assist.py stamp --csv extracted.csv --confirm
 

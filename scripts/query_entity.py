@@ -37,20 +37,18 @@ from __future__ import annotations
 
 import re
 
-# 语言检测复用 ct-base 共用件（本地优先：分发后各技能 scripts/ 均携带 kw_localize.py；
-# 开发态在 ct-base 内直接 import 同目录真源）。禁止在此重建同义实现。
-try:
-    from kw_localize import detect_lang as _detect_lang
-except ImportError:  # pragma: no cover - 仅当脱离 ct-base 且未 vendor 时兜底
-    def _detect_lang(text):
-        if not text:
-            return "en"
-        for ch in text:
-            o = ord(ch)
-            if (0x4E00 <= o <= 0x9FFF) or (0x3400 <= o <= 0x4DBF) or \
-               (0x3000 <= o <= 0x303F) or (0xFF00 <= o <= 0xFFEF):
-                return "zh"
+# 语言检测（2026-12-09 IP 保护迁移）：kw_localize.py 的词法资产已整体迁后端，
+# detect_lang 属无 IP 的通用 CJK 正则（十几技能依赖），在此内联为单一真源，
+# 不走网络、不依赖 kw_localize。与源实现逐字等价。
+def _detect_lang(text):
+    if not text:
         return "en"
+    for ch in text:
+        o = ord(ch)
+        if (0x4E00 <= o <= 0x9FFF) or (0x3400 <= o <= 0x4DBF) or \
+           (0x3000 <= o <= 0x303F) or (0xFF00 <= o <= 0xFFEF):
+            return "zh"
+    return "en"
 
 
 # ── 生成物尾段剥离（2026-11-20 根治：长上下文污染）────────────────────────────
@@ -79,7 +77,7 @@ def strip_generated_tail(text: str) -> str:
 
 
 def has_cjk(text: str) -> bool:
-    """是否含中日韩文字。复用 kw_localize.detect_lang 作为单一真源。"""
+    """是否含中日韩文字。本文件内联的 _detect_lang 是单一真源（无 IP、无网络）。"""
     return _detect_lang(text) == "zh"
 
 
@@ -173,6 +171,10 @@ def extract_mixed_entities(q: str) -> dict:
     的 topic）。ct-safety 的 drug 绝不取本模块的 drug_cjk（openFDA 只认英文名）。
     """
     q = strip_generated_tail(q)
+    # 2026-12-15 修复：前导请求动词会让疾病正则把「检索非小细胞肺癌」整段吞成
+    # cond=_检索非小细胞肺癌_。_LEAD_VERB 已存在（drug_cjk 分支在用），此处
+    # 在疾病/靶点抽取入口统一剥离一次，cond 与 intr 都受益；不影响英文问句。
+    q = _LEAD_VERB.sub("", q).strip() or q
     disease = ""
     parts = _TREAT_SPLIT.split(q)
     if len(parts) > 1:

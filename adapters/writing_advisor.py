@@ -804,10 +804,120 @@ def _data_availability():
     return "建议公开分析代码与数据（如 PROSPERO 注册、OSF / GitHub 托管），提升可重复性。"
 
 
+# ── 2026-11-24 增量：deep-research (lit-review 模式) 借鉴 ─────────────────────
+# 来源：公众号文章《用100篇文献写一篇投稿级综述全流程实测》(2026-11-22) 对照分析。
+# ① 阅读深度四级申报（abstract_only / bibliographic 禁报数值）
+# ② 讨论段三态措辞（established / debated / emerging）
+# ③ 三层资料来源指引（框架层/证据层/前沿层）
+# ④ 证据索引 + 引用编号映射种子
+# ⑤ 写作六维自检（质量自评表）
+# 全部纯规则、防御性 fallback，不阻断主流程。
+_EVIDENCE_LEVEL_RULES = {
+    "full_text": "全文核验——可支撑数值性论断与页码级引用",
+    "partial": "仅核验部分章节——数值论断须标注核验范围",
+    "abstract_only": "仅读到摘要——禁止产出摘要中没有的数值论断",
+    "bibliographic": "仅有书目——只可引用题名，不报告任何结果",
+}
+
+
+def _verification_depth(evidence_levels=None, ref_verification=None):
+    """[增量①] 阅读深度分级披露。
+
+    evidence_levels: agent 写作层申报的四级统计 {full_text/partial/abstract_only/bibliographic: n}；
+    缺省 None 时**不虚构阅读深度**——只透传在线引文核验的状态统计，并提示 agent 申报。
+    """
+    stats = {}
+    for r in (ref_verification or []):
+        if isinstance(r, dict) and r.get("status"):
+            st = r["status"]
+            stats[st] = stats.get(st, 0) + 1
+    if evidence_levels is None:
+        return {
+            "reported": False,
+            "levels": None,
+            "online_verify_status": stats,
+            "rules": _EVIDENCE_LEVEL_RULES,
+            "note": ("agent 未申报阅读深度分级；写作输出须按四级口径申报 "
+                     "(full_text/partial/abstract_only/bibliographic)，"
+                     "abstract_only / bibliographic 级文献不得支撑数值性论断。"),
+        }
+    return {
+        "reported": True,
+        "levels": {k: int(v) for k, v in evidence_levels.items() if isinstance(v, (int, float))},
+        "online_verify_status": stats,
+        "rules": _EVIDENCE_LEVEL_RULES,
+        "note": "阅读深度已分级申报；abstract_only / bibliographic 级文献不得支撑数值性论断。",
+    }
+
+
+def _claim_stance_guide(sx):
+    """[增量②] 讨论段三态措辞指引（established / debated / emerging）。纯规则。"""
+    k = sx.get("k")
+    i2 = sx.get("i2")
+    stance, guide = "established", []
+    if isinstance(k, int) and k < 5:
+        stance = "emerging"
+        guide.append("纳入研究数 k=%d 偏少，结论应使用「初步证据提示」类 emerging 措辞，不写成共识" % k)
+    elif isinstance(i2, (int, float)) and i2 >= 50:
+        stance = "debated"
+        guide.append("异质性高（I²=%.0f%%），结论须区分「多数研究显示」与「存在争议」，不得表述为已验证共识" % i2)
+    elif isinstance(i2, (int, float)) and i2 >= 25:
+        guide.append("存在中等异质性（I²=%.0f%%），可用 established 措辞但须注明异质性来源待探索" % i2)
+    else:
+        guide.append("可使用 established 措辞，但仍须区分「纳入研究的计数结果」与「领域已验证共识」")
+    return {"stance": stance, "guide": guide}
+
+
+def _discussion_sources_guide():
+    """[增量③] 三层资料来源指引（防二手综述滞后/失真/缺口误判）。"""
+    return {
+        "framework_layer": "框架层：已发表 meta 分析/系统综述——定位研究脉络与既有合并结论，讨论段须对照（一致/不一致及原因）",
+        "evidence_layer": "证据层：纳入原始研究——所有关键论断回到原始论文核对效应量、人群、干预条件",
+        "frontier_layer": "前沿层：检索截止后新文献——补充检索，防止按过时「研究缺口」立论",
+    }
+
+
+def _evidence_index(ref_verification):
+    """[增量④] 证据索引结构（引用编号映射的种子，可直接落盘为 md/csv）。"""
+    idx = []
+    for i, r in enumerate(ref_verification or [], 1):
+        if isinstance(r, dict):
+            idx.append({
+                "no": i,
+                "doi": r.get("doi") or "",
+                "verify_status": r.get("status") or "unresolved",
+                "engine": r.get("engine") or r.get("via") or "",
+                "note": r.get("note") or "",
+                "evidence_level": "",  # agent 申报：full_text/partial/abstract_only/bibliographic
+            })
+    return idx
+
+
+def _writing_self_check(sx, evidence, ref_verification, claim_stance):
+    """[增量⑤] 写作六维自检：能自动判定的给 auto_*，不能的标 manual 由 agent 申报。"""
+    k = sx.get("k")
+    verified = sum(1 for r in (ref_verification or [])
+                   if isinstance(r, dict) and r.get("verified"))
+    return [
+        {"dim": "证据支撑", "status": "auto_pass" if (isinstance(k, int) and k >= 10) else "manual",
+         "note": "k=%s；建议 ≥10 项研究且关键数值定点复核" % k},
+        {"dim": "可追溯性", "status": "auto_pass" if verified else "manual",
+         "note": "在线核验通过 %d 条；输出须附证据索引 + 页码定位" % verified},
+        {"dim": "结论克制", "status": "auto_%s" % claim_stance["stance"],
+         "note": "；".join(claim_stance["guide"])},
+        {"dim": "诚实边界", "status": "manual",
+         "note": "须明确列出未做环节（同行评审/复现/系统检索范围外事项等）"},
+        {"dim": "覆盖完整性", "status": "manual",
+         "note": "对照 prisma_checklist 自查检索覆盖；目的性选文须显式声明"},
+        {"dim": "可操作性", "status": "manual", "note": "清单/流程建议须标注「待验证」属性"},
+    ]
+
+
 # ── 主入口 ───────────────────────────────────────────────────────────────────────
 def advise_publication(stats=None, task="pairwise_meta", params=None, topic="", field="",
                        grade="", grade_framework="", interpretation=None, references=None,
-                       merged_json=None, use_network=True, ref_sections=None):
+                       merged_json=None, use_network=True, ref_sections=None,
+                       evidence_levels=None):
     """生成结构化发表建议。
 
     参数：
@@ -829,6 +939,8 @@ def advise_publication(stats=None, task="pairwise_meta", params=None, topic="", 
       use_network:  False=纯本地（--no-network）；True 时启用 P2b/P2c 网络增强（失败自动降级）
       ref_sections: 已纳入 PDF 的章节切片（写作风格/结构参考），可选；
                     有值时 discussion_template 与 reviewer_questions 可参考同类文献写法
+      evidence_levels: [增量①] agent 申报的阅读深度四级统计，可选；
+                    {full_text/partial/abstract_only/bibliographic: n}；缺省不虚构阅读深度
     """
     field_used, field_source = _infer_field_ex(topic, field, merged_json, use_network)
     interp = interpretation if isinstance(interpretation, dict) else {}
@@ -851,6 +963,8 @@ def advise_publication(stats=None, task="pairwise_meta", params=None, topic="", 
     # P2c：报告规范出处核验 + Semantic Scholar 高引推荐（均为可选增强，失败降级）
     standards, prisma_source = _reporting_standards(task, use_network)
     highly_cited, s2_status = _highly_cited(topic, field_used, use_network)
+    # 2026-11-24 增量（deep-research lit-review 借鉴）：全部可选增强，失败/缺省安全降级
+    claim_stance = _claim_stance_guide(sx)
 
     # 期刊推荐文案
     if recs:
@@ -870,6 +984,10 @@ def advise_publication(stats=None, task="pairwise_meta", params=None, topic="", 
             ref_verification = _verify_refs_structural(references)
     else:
         ref_verification = []
+
+    # 2026-11-24 增量（deep-research lit-review 借鉴）：依赖 ref_verification，置于其后
+    vdepth = _verification_depth(evidence_levels, ref_verification)
+    evidence_index = _evidence_index(ref_verification)
 
     return {
         "reporting_checklist": _FIELD_TEMPLATES.get(field_used, {}).get("reporting_guideline", "PRISMA 2020"),
@@ -898,6 +1016,12 @@ def advise_publication(stats=None, task="pairwise_meta", params=None, topic="", 
         "s2_status": s2_status,
         # ── ref_sections 参考标注 ──
         "ref_sections_used": bool(ref_sections),
+        # ── 2026-11-24 增量（deep-research lit-review 借鉴）──
+        "verification_depth": vdepth,
+        "claim_stance": claim_stance,
+        "discussion_sources_guide": _discussion_sources_guide(),
+        "evidence_index": evidence_index,
+        "writing_self_check": _writing_self_check(sx, evidence, ref_verification, claim_stance),
     }
 
 

@@ -1,6 +1,8 @@
-# 用户交互菜单逻辑 · 权威参考（Menu Logic Reference）
+# 用户交互菜单逻辑 · 历史参考（已停用，Menu Logic Reference）
 
-> 本文件是 meta-analysis 技能「对话侧菜单」的**唯一权威依据**。
+> ⚠️ **ARCHIVED / NOT EXECUTABLE（2026-12-16）**：对话侧 CCM（`flow_menu.py` / `flow_menu_widget.py` 渲染的选项菜单）自 2026-09-27 起禁用；现行对话态只用自然语言提问，网页侧由 `workbench/app.js` 自行渲染。本文件只作历史菜单设计参考，**不得在对话中照此渲染菜单**，也不代表现行能力。
+>
+> 本文件是 meta-analysis 技能「对话侧菜单」的**历史权威依据**。
 > 排查菜单行为时，以此为准；代码仅是实现。改菜单前先读本节，改完同步 §8 列出的所有落点。
 >
 > 适用范围：HITL orchestrator 在 `adapters/fullflow.py` 状态机驱动下，由

@@ -34,6 +34,7 @@
 import copy
 import datetime
 import json
+import logging
 import os
 import re
 import time
@@ -43,6 +44,32 @@ import coze_client as cc
 import block_a
 import block_b
 import block_c
+
+# 2026-12-12 S5：阶段耗时埋点。走标准 logging（服务已采集 stdout/stderr 到
+# out.log/err.log），不新建文件；日志只含阶段 ID / 耗时 / 状态，不含令牌/PII。
+_FF_LOG = logging.getLogger("meta.fullflow.timing")
+if not _FF_LOG.handlers:
+    _h = logging.StreamHandler()
+    _h.setFormatter(logging.Formatter("[FF_TIMING] %(asctime)s %(message)s"))
+    _FF_LOG.addHandler(_h)
+    _FF_LOG.setLevel(logging.INFO)
+    _FF_LOG.propagate = False
+
+
+def _ff_stage_log(session_id, stage_id, event, elapsed_ms, status="ok", **extra):
+    """阶段级耗时日志（进入/退出/子步骤统一出口）。
+
+    安全红线：只透传白名单字段（block / err_type），任何其它 kwargs 一律忽略——
+    防止调用方误传令牌 / 密钥 / PII 被写进 out.log。
+    """
+    bits = ["session=%s" % session_id, "stage=%s" % stage_id,
+            "event=%s" % event, "elapsed_ms=%d" % int(elapsed_ms),
+            "status=%s" % status]
+    for k in ("block", "err_type"):
+        v = extra.get(k)
+        if v is not None:
+            bits.append("%s=%s" % (k, v))
+    _FF_LOG.info(" ".join(bits))
 import features  # 网页功能开关（2026-09-17：A4 数据提取隐藏 → 下载完即终点）
 import session_store  # 会话落盘加速层（2026-09-20：本地先落地 + 后台回写网络盘）
 
@@ -95,8 +122,13 @@ STAGE_TO_GATE = {v: k for k, v in GATE_TO_STAGE.items()}
 EDITABLE_KEYS = {
     "A1.topic_selection": ["report", "include_reviews", "sources"],
     "A2.literature_search": ["query", "screened"],
-    "A3.pdf_download": ["pdf_dir", "extracted_rows"],
-    "A4.data_extraction": ["extracted_rows", "pdf_dir"],
+    # 2026-12-11 清理（Web 端过时设定）：
+    #   A3 的 pdf_dir 是 CLI 本地运行时代的设计，Web 端服务账号读不到用户本机路径 → 恒无效；
+    #   A3 的 extracted_rows 恒空（本节点不抽取），真实入口是 a3JumpToB 上传 → 直接写 revision，
+    #   不经本表；把它留在 editable_payload 只会在「其他可修订字段」里露出一个无意义的裸 JSON 框。
+    #   两键均从 A3 移除；A4 保留 extracted_rows（真实会话里 A4 的核心审阅数据），移除 pdf_dir。
+    "A3.pdf_download": [],
+    "A4.data_extraction": ["extracted_rows"],
     "B1.meta_analysis": ["pairwise", "nma"],
     # B3.overclaim 刻意**不**收录（2026-09-20 移除）：
     #   claims_text 是 B3 的**输入**（由 _build_claims_text 从选题 + A2 文献标题/摘要派生），
@@ -149,6 +181,36 @@ def load_session_data(path):
     """
     with open(path, "rb") as f:
         return _rehydrate(json.loads(f.read()))
+
+
+def normalize_session_path(path):
+    """把历史会话路径映射到当前进程可访问的等价路径。
+
+    同一份会话文件，服务端可能以 `C:/Users/WintoneFileSrv/...` 落盘，
+    换到共享盘启动的进程后该盘符不存在（实际在 `//filesrv/c$/Users/WintoneFileSrv/...`），
+    旧页面带着旧路径回来 approve 就会 FileNotFoundError。这里在读取前做一次
+    本地盘符 ↔ UNC 的等价映射；文件已存在则原样返回，不做任何改写。
+    """
+    if not path:
+        return path
+    p = str(path)
+    if os.path.exists(p):
+        return p
+    s = p.replace("\\", "/")
+    pairs = (
+        ("C:/Users/WintoneFileSrv", "//filesrv/c$/Users/WintoneFileSrv"),
+        ("C:/Users/Sandy", "//filesrv/c$/Users/Sandy"),
+    )
+    for a, b in pairs:
+        if s.lower().startswith(a.lower()):
+            alt = b + s[len(a):]
+            if os.path.exists(alt):
+                return alt
+        elif s.lower().startswith(b.lower()):
+            alt = a + s[len(b):]
+            if os.path.exists(alt):
+                return alt
+    return p
 
 
 def _canon_json(obj):
@@ -357,6 +419,8 @@ class FullflowSession:
 
     @classmethod
     def load(cls, path):
+        # 兼容旧页面带来的盘符路径（C:/Users/WintoneFileSrv ↔ UNC 共享盘）。
+        path = normalize_session_path(path)
         # 优先本地副本（本进程刚写过 / 有未回写修订）；否则读原文件。
         # 读网络盘 2.4MB ≈ 33 ms，可接受；写网络盘 ≈ 272 ms，才是瓶颈（见 session_store）。
         text = session_store.read_text(path)
@@ -526,6 +590,13 @@ def _run_block(letter, sess, debug, on_line=None, on_a4_event=None, start_stage=
     cfg = sess.data["cfg"]
     creds = sess.decisions_for_block(letter) or None
     pause = sess.effective_pause_at() or None
+    # 2026-12-16 修「中断下载→继续下载又倒退回废弃的选题契约 A1 页」：
+    #   文献准备从 A2 起步的会话，A1 闸门永远不该出现。判据：历史决策里出现过 A2、且从无 A1。
+    #   即使 A2 的 approved 被作废（中断返回 / rewind 都会作废凭据），A 块重跑也不能软停 A1。
+    _hdec = sess.data.get("human_decisions") or []
+    _saw_a2 = any(isinstance(d.get("stage_id"), str) and d["stage_id"][:2] == "A2" for d in _hdec)
+    _saw_a1 = any(isinstance(d.get("stage_id"), str) and d["stage_id"][:2] == "A1" for d in _hdec)
+    _skip_a1 = bool(_saw_a2 and not _saw_a1)
     if letter == "A":
         # live 路径默认开启 A4 自动落盘（auto_fetch=True）：文献集（A2）门控 → 下载 OA PDF →
         # 抽取 2×2 草稿。extracted_rows 经 handoff.studies_for_b 直送 B1。
@@ -580,6 +651,10 @@ def _run_block(letter, sess, debug, on_line=None, on_a4_event=None, start_stage=
         return block_a.run_block_a(
             sess.data["topic"], max_results=cfg.get("max_results", 50),
             year_from=cfg.get("year_from"),
+            # 2026-12-10：截止年 / 研究设计 / 初筛额外排除词透传 A2/A3。
+            year_to=cfg.get("year_to"),
+            study_design=cfg.get("study_design", "all"),
+            exclusion_terms=cfg.get("exclusion_terms"),
             extraction_table=_extraction_input(sess),
             human_decision=creds, pause_at=pause, debug=debug,
             out_dir=cfg.get("session_dir", "."),
@@ -587,10 +662,19 @@ def _run_block(letter, sess, debug, on_line=None, on_a4_event=None, start_stage=
             auto_fetch_dir=cfg.get("session_dir"),
             pdf_dir=pdf_dir,
             pdf_email=cfg.get("pdf_email"),
-            max_attempts=cfg.get("max_attempts", 12),
+            max_attempts=cfg.get("max_attempts", 20),
+            # 2026-12-09：预印本回退开关（默认关提速；前端勾选才开）透传到 A2 检索。
+            include_preprint_fallback=cfg.get("include_preprint_fallback", False),
             inclusion_hints=None,
-            override_query=a2_rev.get("query"),
-            a1_report_override=_a1_report_search_override(sess),
+            # 2026-12-10：PICOS 已从检索链路彻底移除（实测：PICOS 平铺进检索式导致命中
+            # 腰斩至千分之几、次要维度抢走检索主导权造成主题偏移、中文 PICOS 直查 0 命中）。
+            # A2 检索主题优先级 = A2 手改 > 关键字英文翻译(topic_en) > 中文 topic。
+            # 不再读 cfg["picos"]、不再合并 A1 报告的 PICOS —— 检索式只由用户填的
+            # 「检索关键字 + 关键字英文翻译」决定。
+            override_query=(a2_rev.get("query")
+                            or (sess.data.get("topic_en") or "").strip()
+                            or None),
+            a1_report_override=None,  # 已废弃：PICOS 不再进检索式
             override_screened=a2_rev.get("screened"), on_line=on_line,
             on_a4_event=on_a4_event,
             start_stage=start_stage,
@@ -600,18 +684,27 @@ def _run_block(letter, sess, debug, on_line=None, on_a4_event=None, start_stage=
             #   ① 回退进 A 块（rewind 保留信封作复用源）；② 只回传裁决（screened）的 A2 修订。
             cached_envelope=cached_env,
             include_reviews=include_reviews, sources=sources,
-            topic_en=(sess.data.get("topic_en") or "").strip() or None)
+            topic_en=(sess.data.get("topic_en") or "").strip() or None,
+            skip_a1=_skip_a1)
     if letter == "B":
         # B3 过度声明检测：拼 claims_text（从 A2 检索结果标题/摘要 + 选题）
         # 修复 2026-09-17：此前未传 claims_text → detect_overclaims("") 文本模式全失效
         # 2026-09-20：同时回收来源说明（claims_meta），供 B3 页面自证扫了哪些文本
         _claims_text, _claims_meta = _build_claims_text(sess, with_meta=True)
+        if on_line:
+            try:
+                on_line("[B] 进入合并计算（Block B）…")
+            except Exception:  # noqa: BLE001 — 展示层回调失败不阻断流程
+                pass
         return block_b.run_block_b(
             sess.data["handoff"].get("studies_for_b") or [],
             effect_measure=cfg.get("effect_measure", "OR"),
             nma=cfg.get("nma", False),
             human_decision=creds, pause_at=pause, debug=debug,
             claims_text=_claims_text, claims_meta=_claims_meta,
+            # 2026-12-12 用户反馈「提交后卡死无更新」：B1 coze 合并计算静默可达数分钟，
+            # 这里与 A 块口径一致透传 on_line，逐阶段推「进入 / 完成」到工作台 SSE。
+            on_line=on_line,
             # 2026-10-29：B1–B4 叙述层随界面语言（此前漏传 → GRADE/过度声明页面整块中文）
             lang=_sess_lang(sess),
             # 2026-10-27 路线 B 透传：起始页「研究主题」→ B1 params → coze LLM
@@ -831,12 +924,31 @@ def _apply_a3_upload(sess):
     return False
 
 
-def _a1_report_search_override(sess):
-    """A1 编辑版 PICOS 报告 → A2 检索主题覆盖（用户需求 2026-09-19）。
+def _merge_search_terms(primary, secondary):
+    """【已废弃 · 2026-12-10】词级去重合并两路检索主题。
 
-    仅当 A1 revision.report 与系统预填原文**不同**（用户真的改过/补充过）才解析，
-    避免只点批准未改内容也覆盖原始主题。抽不到可检索值返回 None（回落原始 topic）。
-    优先级：A2 手改检索式（query revision）> 此覆盖 > 原始 topic。
+    PICOS 已从检索链路移除，此函数不再被 run_block_a 调用，仅为历史测试留档。
+    实测：PICOS 平铺进检索式会把命中腰斩至千分之几、造成主题偏移，故停用。
+    新链路检索式只取「关键字英文翻译(topic_en)」或「A2 手改」，见 run_block_a。
+    """
+    def _tokens(s):
+        return [t for t in re.split(r"\s+", str(s or "").strip()) if t]
+    out, seen = [], set()
+    for tok in _tokens(primary) + _tokens(secondary):
+        k = tok.lower()
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(tok)
+    return " ".join(out)[:400] or None
+
+
+def _a1_report_search_override(sess):
+    """【已废弃 · 2026-12-10】A1 编辑版 PICOS 报告 → A2 检索主题覆盖。
+
+    PICOS 不再进检索式，此函数不再被 run_block_a 调用，仅为历史测试留档。
+    保留函数体是为了不破坏可能的历史会话回放；新链路检索式只由
+    「检索关键字 + 关键字英文翻译」决定，见 run_block_a 的 override_query。
     """
     # 2026-10-25：工作台「选题评估」人工确认的 PICOS 优先于 A1 revision。
     # 原因：「文献准备」从 A2 起步、A1 不跑，人工确认的 PICOS 原本没有任何通道
@@ -1022,13 +1134,15 @@ def _view(sess, env):
 # 公开入口（spec §4）
 # ---------------------------------------------------------------------------
 def run_fullflow(topic: str, *, max_results: int = 50, year_from=None,
+                 year_to=None, study_design: str = "all", exclusion_terms=None,
                  effect_measure: str = "OR", nma: bool = False,
                  pause_at=None, extraction_table=None,
                  session_dir: str = ".", debug: bool = False,
-                 pdf_email: str = None, max_attempts: int = 12,
+                 pdf_email: str = None, max_attempts: int = 20,
                  include_reviews: bool = False, picos=None, sources=None,
                  on_line=None, on_a4_event=None, start_stage: str = None,
-                 lang: str = "zh") -> dict:
+                 lang: str = "zh", include_preprint_fallback: bool = False,
+                 topic_en: str = None) -> dict:
     """启动 fullflow：跑 Block A，遇停靠点即停。返回 = 块信封 + fullflow 视图。
 
     pdf_email / max_attempts 透传给 Block A 的 A4 自动落盘（文献集门控 → OA PDF
@@ -1045,13 +1159,21 @@ def run_fullflow(topic: str, *, max_results: int = 50, year_from=None,
     if pause_at is None:
         pause_at = DEFAULT_PAUSE_AT
     cfg = {"max_results": max_results, "year_from": year_from,
+           # 2026-12-10：检索时间窗上限 + 研究设计限定 + 初筛额外排除词。
+           "year_to": year_to,
+           # 2026-12-10：研究设计支持复选，归一为逗号串透传 A2。
+           "study_design": block_a.normalize_study_design(study_design),
+           "exclusion_terms": (str(exclusion_terms).strip() or None) if exclusion_terms else None,
            "effect_measure": effect_measure, "nma": nma,
            "pause_at": sorted(pause_at), "extraction_table": extraction_table,
            "session_dir": session_dir, "pdf_email": pdf_email,
            "max_attempts": max_attempts, "include_reviews": include_reviews,
-           # 2026-10-25：工作台「选题评估」人工确认的 PICOS（{"P":…,"I":…}）。
-           # 存入 cfg 而非 sess.data 顶层 —— 会话重建（load/save）时随 cfg 一起持久化，
-           # 由 _a1_report_search_override() 转成 A2 检索主题。
+           # 2026-12-09：预印本回退开关入 cfg 并持久化；A2 检索时由 _run_block 读出。
+           "include_preprint_fallback": bool(include_preprint_fallback),
+           # 2026-12-09：用户填的英文题名/检索词，A2 检索式优先用它（免翻译、最准）。
+           "topic_en": (str(topic_en).strip() or None) if topic_en else None,
+           # 2026-12-10：cfg 仍保留 picos 字段（选题评估/报告展示可能引用），
+           # 但不再进 A2 检索式 —— 检索式只由 topic_en 手改值决定。
            "picos": picos if isinstance(picos, dict) else None,
            # 2026-10-26：检索数据源（要检索的数据库清单）随启动请求下发，存入 cfg。
            # A2 检索时 _src 优先读 cfg["sources"]；为 None 时回落 block_a.DEFAULT_SOURCES。
@@ -1060,6 +1182,11 @@ def run_fullflow(topic: str, *, max_results: int = 50, year_from=None,
            # 2026-10-29：界面语言随启动请求入 cfg（持久化），A/B/C 各块统一消费
            "language": "en" if str(lang or "zh").lower().startswith("en") else "zh"}
     sess = FullflowSession.new(topic, cfg, session_dir)
+    # 2026-12-09：用户填的英文题名存入会话（与选题评估 topic_en 同源），
+    # 供 A2 检索式优先使用（避免中文主题靠弱翻译 → 未完整翻译告警）。
+    if cfg.get("topic_en"):
+        sess.data["topic_en"] = cfg["topic_en"]
+        sess.data["topic_en_source"] = "user"
     return _advance(sess, debug=debug, on_line=on_line, on_a4_event=on_a4_event,
                     start_stage=start_stage)
 
@@ -1374,7 +1501,11 @@ def resume_fullflow(session_path: str, decision: dict, *, debug: bool = False,
         view = copy.deepcopy(view)
         view["fullflow"]["note"] = decision.get("note") or "人工打回，请修订后重新决策。"
         return view
-    res = _advance(sess, debug=debug, on_a4_event=on_a4_event)
+    # 2026-12-11 修复「A2 提交后卡死无更新」：approved（非 revised）路径此前漏传
+    # on_line，导致下游 A2 真实检索 / A3 逐篇 PDF 下载期间所有进度日志被丢弃，
+    # 前端只剩 tick 空心跳，视觉上等同卡死。start 路径（run_fullflow→_advance）
+    # 一直正确传递，只有决策提交路径漏了。这里补齐，与 revised 分支口径一致。
+    res = _advance(sess, debug=debug, on_line=on_line, on_a4_event=on_a4_event)
     art = _auto_export_on_approve(sess, decision)
     if art:
         res = dict(res or {})
@@ -1469,14 +1600,24 @@ def _advance(sess, debug=False, on_line=None, on_a4_event=None, start_stage=None
                                            "options": ["approved"]},
                                  "handoff_preview": None}}
 
+    # 2026-12-12 S5：块级阶段耗时埋点（进入/退出各一行）。此前 start_stream→首 /py/run
+    # 之间 439s 空白窗无任何日志，只能靠请求间隔反推；此处直接打 elapsed_ms。
+    _ff_sid = str(sess.path or "").rsplit("/", 1)[-1].rsplit("\\", 1)[-1] or "unknown"
+    _ff_stage = sess.cursor.get("stage_id") or ("%s.block" % letter)
+    _ff_t0 = time.time()
+    _ff_stage_log(_ff_sid, _ff_stage, "enter", 0, status="start", block=letter)
     try:
         env = _run_block(letter, sess, debug, on_line=on_line, on_a4_event=on_a4_event, start_stage=start_stage)
     except Exception as e:  # noqa: BLE001 — coze 失败/网络异常返回结构化错误，不推进
+        _ff_stage_log(_ff_sid, _ff_stage, "exit", (time.time() - _ff_t0) * 1000,
+                      status="error", block=letter, err_type=type(e).__name__)
         sess.cursor["await_kind"] = sess.cursor.get("await_kind") or "error"
         sess.save()
         return {"error": f"{type(e).__name__}: {e}",
                 "fullflow": {"session_path": sess.path, "cursor": dict(sess.cursor),
                              "await": {"kind": "error"}, "handoff_preview": None}}
+    _ff_stage_log(_ff_sid, _ff_stage, "exit", (time.time() - _ff_t0) * 1000,
+                  status="done" if env.get("done") else "await_human", block=letter)
 
     env = _apply_revisions(env, sess.revisions_for_block(letter))
 
@@ -1574,7 +1715,8 @@ def _advance_until_pause(sess, debug=False, on_line=None, on_a4_event=None):
 
 
 def rewind_fullflow(session_path: str, target_stage_id: str, *, debug: bool = False,
-                    on_line=None, on_a4_event=None, force_refresh: bool = False) -> dict:
+                    on_line=None, on_a4_event=None, force_refresh: bool = False,
+                    resume_download: bool = False) -> dict:
     """Phase 2 公开入口：回退到 target 所属块并重算下游，直到回到原闸位/完成。
 
     target 可为块字母（'A'/'B'/'C'）或 stage_id（'A2.literature_search' 等）；
@@ -1610,6 +1752,16 @@ def rewind_fullflow(session_path: str, target_stage_id: str, *, debug: bool = Fa
     # 作废回退目标及其下游的人工凭据：否则重跑时该闸被历史 approved 直接放行，
     # 「打回到 A1」会静默跳过 A1 → 重跑整块检索 → 又停在 A2（用户看到「打回无效」）。
     sess.invalidate_decisions(target_stage_id)
+    # 2026-12-16「续跑 PDF 下载」：中断返回裁决表时作废了 A2 凭据；续下场景 A2 裁决不变，
+    # 若仍作废，A2 软停会把用户又打回「文献检索」裁决表（用户实测）。这里恢复 A2 凭据，
+    # 让 A 块重跑时 A2 直接放行、直达 A3 续下。只恢复 A2，不动 target(A3) 及下游的作废。
+    if resume_download:
+        for d in sess.data.get("human_decisions") or []:
+            if (isinstance(d.get("stage_id"), str) and d["stage_id"][:2] == "A2"
+                    and d.get("invalidated")):
+                d.pop("invalidated", None)
+        if on_line:
+            on_line("[A2] 续跑下载：沿用已确认的文献集裁决，直接放行到 PDF 下载")
     sess.save()
     out = _advance_until_pause(sess, debug=debug, on_line=on_line, on_a4_event=on_a4_event)
     if "error" in out:

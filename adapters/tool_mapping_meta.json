@@ -3,8 +3,8 @@
   "ct-literature": {
     "description": "文献检索（OpenAlex / Europe PMC / MeSH），供 A2 检索委派",
     "cmd": ["{python}", "{skill_dir}/scripts/ct_literature.py"],
-    "arg_map": {"topic": "--topic", "max": "--max", "year_from": "--year-from", "out_dir": "--out-dir", "include_reviews": "--include-reviews", "sources": "--sources"},
-    "fixed_flags": ["--run"],
+    "arg_map": {"topic": "--topic", "max": "--max", "year_from": "--year-from", "year_to": "--year-to", "review_type": "--review-type", "out_dir": "--out-dir", "include_reviews": "--include-reviews", "sources": "--sources", "verify": "--verify", "verify_top_n": "--verify-top-n", "include_preprint_fallback": "--preprint-fallback"},
+    "fixed_flags": ["--run", "--no-pubmed-fallback", "--no-consistency"],
     "skill_dir": "~/.workbuddy/skills/ct-literature",
     "output": "ndjson"
   },

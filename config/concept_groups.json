@@ -1,0 +1,658 @@
+{
+ "schema": 2,
+ "entries": {
+  "5976ea06f563d6d4f0cd9d4ae0e4453cc5acb043": {
+   "topic_en": "SGLT2 inhibitor heart failure",
+   "topic_zh": "SGLT2 心衰",
+   "groups": [
+    {
+     "role": "intervention",
+     "variants": [
+      "SGLT2",
+      "inhibitor"
+     ]
+    },
+    {
+     "role": "condition",
+     "variants": [
+      "heart failure"
+     ]
+    }
+   ],
+   "source": "llm",
+   "model": "LongCat-2.5",
+   "ts": 1796825740,
+   "hits": {}
+  },
+  "b5acb55fd03edf5c25be19084e186a4f05949493": {
+   "topic_en": "PD-1 inhibitor non-small cell lung cancer",
+   "topic_zh": "PD-1 NSCLC",
+   "groups": [
+    {
+     "role": "intervention",
+     "variants": [
+      "PD-1",
+      "inhibitor"
+     ]
+    },
+    {
+     "role": "condition",
+     "variants": [
+      "non-small cell lung cancer"
+     ]
+    }
+   ],
+   "source": "llm",
+   "model": "LongCat-2.5",
+   "ts": 1796825757,
+   "hits": {}
+  },
+  "6af7e7c9f9bb07891ecab64da986766030937e84": {
+   "topic_en": "DHA fish oil supplementation adult depression efficacy",
+   "topic_zh": "DHA 鱼油补充对成人抑郁症的疗效",
+   "groups": [
+    {
+     "role": "intervention",
+     "variants": [
+      "DHA",
+      "fish oil",
+      "supplementation"
+     ]
+    },
+    {
+     "role": "population",
+     "variants": [
+      "adult"
+     ]
+    },
+    {
+     "role": "condition",
+     "variants": [
+      "depression"
+     ]
+    },
+    {
+     "role": "outcome",
+     "variants": [
+      "efficacy"
+     ]
+    }
+   ],
+   "source": "llm",
+   "model": "LongCat-2.5",
+   "ts": 1796825765,
+   "hits": {
+    "ncbi_pubmed_strict": 16
+   },
+   "last_verified": 1796973215
+  },
+  "ad38ed43e33fa2f27a3b5a02c6ae00e2b1d06731": {
+   "topic_en": "melatonin Rett syndrome sleep quality",
+   "groups": [
+    {
+     "role": "intervention",
+     "variants": [
+      "melatonin",
+      "melatonin receptor"
+     ]
+    },
+    {
+     "role": "condition",
+     "variants": [
+      "Rett syndrome"
+     ]
+    }
+   ],
+   "last_verified": 1796826480,
+   "hits": {
+    "epmc_cochrane": 0,
+    "epmc_pubmed_strict": 7,
+    "epmc_pubmed_loose": 30,
+    "ncbi_pubmed_strict": 1
+   }
+  },
+  "5561a5d39e18b4493891b31709715c04ba685cd3": {
+   "topic_en": "SGLT2 inhibitors chronic kidney disease",
+   "topic_zh": "SGLT2 inhibitors chronic kidney disease",
+   "groups": [
+    {
+     "role": "intervention",
+     "variants": [
+      "SGLT2",
+      "inhibitors"
+     ]
+    },
+    {
+     "role": "condition",
+     "variants": [
+      "chronic",
+      "kidney",
+      "disease"
+     ]
+    }
+   ],
+   "source": "llm",
+   "model": "hy4-flash",
+   "ts": 1796871972,
+   "hits": {
+    "epmc_cochrane": 4,
+    "epmc_pubmed_strict": 447,
+    "epmc_pubmed_loose": 2215,
+    "ncbi_pubmed_strict": 495
+   },
+   "last_verified": 1796872504
+  },
+  "250a4df76f4ca41d2f8cdf3a47afb4deba4904cf": {
+   "topic_en": "regression probe nonexistent topic",
+   "topic_zh": "回归探针：不存在的题目",
+   "groups": [
+    {
+     "role": "intervention",
+     "variants": [
+      "probe"
+     ]
+    },
+    {
+     "role": "condition",
+     "variants": [
+      "regression"
+     ]
+    },
+    {
+     "role": "other",
+     "variants": [
+      "nonexistent",
+      "topic"
+     ]
+    }
+   ],
+   "source": "llm",
+   "model": "hy4-flash",
+   "ts": 1796873495,
+   "hits": {
+    "epmc_cochrane": 0,
+    "epmc_pubmed_strict": 1,
+    "epmc_pubmed_loose": 3,
+    "ncbi_pubmed_strict": 1
+   },
+   "last_verified": 1796873607
+  },
+  "07eb14f4a8046d06ff00ba71d29b5c612ec2a1e2": {
+   "topic_en": "SGLT2 inhibitors chronic kidney disease renal protection",
+   "topic_zh": "SGLT2 抑制剂在慢性肾脏病中的肾保护作用",
+   "groups": [
+    {
+     "role": "other",
+     "variants": [
+      "disease",
+      "kidney"
+     ]
+    }
+   ],
+   "source": "learned",
+   "model": null,
+   "ts": 1796876812,
+   "hits": {
+    "epmc_cochrane": 0,
+    "epmc_pubmed_strict": 19,
+    "epmc_pubmed_loose": 80,
+    "ncbi_pubmed_strict": 22
+   },
+   "last_verified": 1796878393
+  },
+  "b901f16c58ed0328b697bce354f3a371e93101d0": {
+   "topic_en": "SGLT2 inhibitors chronic kidney disease renal protection cardiovascular benefits",
+   "topic_zh": "SGLT2 抑制剂在慢性肾脏病（CKD）中的肾保护与心血管获益",
+   "groups": [
+    {
+     "role": "intervention",
+     "variants": [
+      "SGLT2 inhibitors"
+     ]
+    },
+    {
+     "role": "condition",
+     "variants": [
+      "chronic kidney disease"
+     ]
+    },
+    {
+     "role": "outcome",
+     "variants": [
+      "renal protection",
+      "cardiovascular benefits"
+     ]
+    }
+   ],
+   "source": "llm",
+   "model": "LongCat-2.5",
+   "ts": 1796882757,
+   "hits": {
+    "epmc_pubmed_strict": 9,
+    "ncbi_pubmed_strict": 9
+   },
+   "last_verified": 1796886670
+  },
+  "c755c1dd6f89650d7ce3733dcd70399226d5755e": {
+   "topic_en": "SGLT2 inhibitors for cardiovascular outcomes in chronic kidney disease",
+   "topic_zh": "SGLT2 抑制剂对慢性肾病患者心血管结局的影响",
+   "groups": [
+    {
+     "role": "intervention",
+     "variants": [
+      "SGLT2",
+      "inhibitors"
+     ]
+    },
+    {
+     "role": "outcome",
+     "variants": [
+      "cardiovascular",
+      "outcomes"
+     ]
+    },
+    {
+     "role": "condition",
+     "variants": [
+      "chronic",
+      "kidney",
+      "disease"
+     ]
+    }
+   ],
+   "source": "llm",
+   "model": "LongCat-2.5",
+   "ts": 1796883649,
+   "hits": {
+    "epmc_cochrane": 3,
+    "epmc_pubmed_strict": 354,
+    "epmc_pubmed_loose": 1646,
+    "ncbi_pubmed_strict": 0
+   },
+   "last_verified": 1796883696
+  },
+  "fe6e79ec5745ee191fc1a05e42a0d6be30b1c7d7": {
+   "topic_en": "abbreviated report testing",
+   "topic_zh": "测试精简报告",
+   "groups": [
+    {
+     "role": "other",
+     "variants": [
+      "abbreviated",
+      "report",
+      "testing"
+     ]
+    }
+   ],
+   "source": "llm",
+   "model": "LongCat-2.5",
+   "ts": 1796884485,
+   "hits": {
+    "epmc_cochrane": 541,
+    "epmc_pubmed_strict": 16629,
+    "epmc_pubmed_loose": 100349,
+    "ncbi_pubmed_strict": 16798
+   },
+   "last_verified": 1796884551
+  },
+  "d629a4e39e50438febfddb26765a5e88f6dbc3b2": {
+   "topic_en": "DHA fish oil depression efficacy",
+   "topic_zh": "DHA鱼油对抑郁症的疗效",
+   "groups": [
+    {
+     "role": "intervention",
+     "variants": [
+      "DHA",
+      "fish oil"
+     ]
+    },
+    {
+     "role": "condition",
+     "variants": [
+      "depression"
+     ]
+    },
+    {
+     "role": "outcome",
+     "variants": [
+      "efficacy"
+     ]
+    }
+   ],
+   "source": "llm",
+   "model": "LongCat-2.5",
+   "ts": 1796886198,
+   "hits": {}
+  },
+  "c6a57204b83723b30e0cd205ac6e2e6e6392b4d8": {
+   "topic_en": "ibuprofen tension-type headache",
+   "topic_zh": "布洛芬紧张型头痛",
+   "groups": [
+    {
+     "role": "intervention",
+     "variants": [
+      "ibuprofen"
+     ]
+    },
+    {
+     "role": "condition",
+     "variants": [
+      "tension-type",
+      "headache"
+     ]
+    }
+   ],
+   "source": "llm",
+   "model": "LongCat-2.5",
+   "ts": 1796906229,
+   "hits": {
+    "epmc_cochrane": 0,
+    "epmc_pubmed_strict": 3,
+    "epmc_pubmed_loose": 4,
+    "ncbi_pubmed_strict": 3
+   },
+   "last_verified": 1796906329
+  },
+  "df93bb09b92eb58074f4671ea899e4141279baad": {
+   "topic_en": "omega-3 supplementation depression efficacy",
+   "topic_zh": "omega-3 补充剂与抑郁症疗效",
+   "groups": [
+    {
+     "role": "intervention",
+     "variants": [
+      "omega-3",
+      "supplementation"
+     ]
+    },
+    {
+     "role": "condition",
+     "variants": [
+      "depression"
+     ]
+    },
+    {
+     "role": "outcome",
+     "variants": [
+      "efficacy"
+     ]
+    }
+   ],
+   "source": "llm",
+   "model": "LongCat-2.5",
+   "ts": 1796912398,
+   "hits": {
+    "epmc_cochrane": 3,
+    "epmc_pubmed_strict": 41,
+    "epmc_pubmed_loose": 142,
+    "ncbi_pubmed_strict": 45
+   },
+   "last_verified": 1796912473
+  },
+  "145a09e505d7f3c3a4739497e902ff0b795c3b37": {
+   "topic_en": "omega-3 supplements depression randomized controlled trial",
+   "topic_zh": "omega-3 补充剂 抑郁症 随机对照",
+   "groups": [
+    {
+     "role": "intervention",
+     "variants": [
+      "omega-3",
+      "supplements"
+     ]
+    },
+    {
+     "role": "condition",
+     "variants": [
+      "depression"
+     ]
+    },
+    {
+     "role": "other",
+     "variants": [
+      "randomized",
+      "controlled",
+      "trial"
+     ]
+    }
+   ],
+   "source": "llm",
+   "model": "LongCat-2.5",
+   "ts": 1796912951,
+   "hits": {}
+  },
+  "b058ba769683f1816d8880e136350f2bcec9e70e": {
+   "topic_en": "SGLT2 inhibitors non-diabetic chronic kidney disease renal protection nephroprotection",
+   "topic_zh": "SGLT2 抑制剂在非糖尿病慢性肾病患者中的肾脏保护",
+   "groups": [
+    {
+     "role": "intervention",
+     "variants": [
+      "SGLT2 inhibitors"
+     ]
+    },
+    {
+     "role": "population",
+     "variants": [
+      "non-diabetic"
+     ]
+    },
+    {
+     "role": "condition",
+     "variants": [
+      "chronic kidney disease"
+     ]
+    },
+    {
+     "role": "outcome",
+     "variants": [
+      "renal protection",
+      "nephroprotection"
+     ]
+    }
+   ],
+   "source": "llm",
+   "model": "hy4-flash",
+   "ts": 1796947131,
+   "hits": {}
+  },
+  "292df6cc5c8a0528075293de1aefe7030cd409f4": {
+   "topic_en": "DHA fish oil supplementation adult depression",
+   "topic_zh": "DHA fish oil supplementation adult depression",
+   "groups": [
+    {
+     "role": "intervention",
+     "variants": [
+      "DHA",
+      "fish oil",
+      "supplementation"
+     ]
+    },
+    {
+     "role": "population",
+     "variants": [
+      "adult"
+     ]
+    },
+    {
+     "role": "condition",
+     "variants": [
+      "depression"
+     ]
+    }
+   ],
+   "source": "llm",
+   "model": "LongCat-2.5",
+   "ts": 1796948072,
+   "hits": {
+    "epmc_cochrane": 1,
+    "epmc_pubmed_strict": 15,
+    "epmc_pubmed_loose": 60,
+    "ncbi_pubmed_strict": 16
+   },
+   "last_verified": 1796951951
+  },
+  "9a7646fac43447002192c0284fb0e9b44220515c": {
+   "topic_en": "DHA fish oil supplementation for depression in adults",
+   "topic_zh": "DHA fish oil supplementation for depression in adults",
+   "groups": [
+    {
+     "role": "intervention",
+     "variants": [
+      "DHA",
+      "fish oil",
+      "supplementation"
+     ]
+    },
+    {
+     "role": "condition",
+     "variants": [
+      "depression"
+     ]
+    },
+    {
+     "role": "population",
+     "variants": [
+      "adults"
+     ]
+    }
+   ],
+   "source": "llm",
+   "model": "hy4-flash",
+   "ts": 1796948176,
+   "hits": {
+    "epmc_cochrane": 1,
+    "epmc_pubmed_strict": 15,
+    "epmc_pubmed_loose": 60,
+    "ncbi_pubmed_strict": 0
+   },
+   "last_verified": 1796952316
+  },
+  "60204ca10ea9628f768fcc4deea695f4e0eac8c5": {
+   "topic_en": "DHA \"fish oil\" depression",
+   "topic_zh": "((TITLE_ABS:DHA) OR (TITLE_ABS:\"fish oil\")) AND (TITLE_ABS:depression) AND (PUB_YEAR:[2021 TO 3000])",
+   "groups": [
+    {
+     "role": "intervention",
+     "variants": [
+      "DHA",
+      "fish oil"
+     ]
+    },
+    {
+     "role": "condition",
+     "variants": [
+      "depression"
+     ]
+    }
+   ],
+   "source": "llm",
+   "model": "hy4-flash",
+   "ts": 1796954608,
+   "hits": {
+    "epmc_cochrane": 1,
+    "epmc_pubmed_strict": 15,
+    "epmc_pubmed_loose": 60,
+    "ncbi_pubmed_strict": 16
+   },
+   "last_verified": 1796954708
+  },
+  "3d7f54792069c0cf8771bee91fb3b87ba3d70985": {
+   "topic_en": "fish oil DHA depression",
+   "topic_zh": "DHA 鱼油 抑郁症",
+   "groups": [
+    {
+     "role": "intervention",
+     "variants": [
+      "fish oil",
+      "DHA"
+     ]
+    },
+    {
+     "role": "condition",
+     "variants": [
+      "depression"
+     ]
+    }
+   ],
+   "source": "llm",
+   "model": "hy4-flash",
+   "ts": 1796972786,
+   "hits": {
+    "ncbi_pubmed_strict": 16
+   },
+   "last_verified": 1796973053
+  },
+  "68e512e952fc5918f2cc4464d564a103e12b4faa": {
+   "topic_en": "SGLT2 inhibitors chronic kidney disease cardiovascular outcomes",
+   "topic_zh": "SGLT2 抑制剂对慢性肾脏疾病患者肾脏保护与心血管获益的影响",
+   "groups": [
+    {
+     "role": "other",
+     "variants": [
+      "disease",
+      "kidney"
+     ]
+    }
+   ],
+   "source": "learned",
+   "model": null,
+   "ts": 1797253219,
+   "hits": {
+    "epmc_cochrane": 2,
+    "epmc_pubmed_strict": 83,
+    "epmc_pubmed_loose": 118,
+    "ncbi_pubmed_strict": 83
+   },
+   "last_verified": 1797253395
+  }
+ },
+ "synonym_pairs": {
+  "dha|fish oil": {
+   "count": 51,
+   "last": 1796973215
+  },
+  "inhibitors|sglt2": {
+   "count": 4,
+   "last": 1796883696
+  },
+  "chronic|kidney": {
+   "count": 4,
+   "last": 1796883696
+  },
+  "chronic|disease": {
+   "count": 4,
+   "last": 1796883696
+  },
+  "disease|kidney": {
+   "count": 12,
+   "last": 1797253395
+  },
+  "nonexistent|topic": {
+   "count": 1,
+   "last": 1796873607
+  },
+  "cardiovascular benefits|renal protection": {
+   "count": 5,
+   "last": 1796886670
+  },
+  "cardiovascular|outcomes": {
+   "count": 1,
+   "last": 1796883696
+  },
+  "abbreviated|report": {
+   "count": 1,
+   "last": 1796884551
+  },
+  "abbreviated|testing": {
+   "count": 1,
+   "last": 1796884551
+  },
+  "report|testing": {
+   "count": 1,
+   "last": 1796884551
+  },
+  "headache|tension-type": {
+   "count": 1,
+   "last": 1796906329
+  }
+ }
+}

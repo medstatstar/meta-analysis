@@ -3,41 +3,34 @@
 """
 drug_name_resolver.py / 中文药物名 → 英文标准名解析
 
-检测非 ASCII（如中文）药物名，从 references/drug_name_map.json 查找候选英文名，
-通过 CLI 编号菜单让用户确认。找不到时提示手动输入英文名。
+检测非 ASCII（如中文）药物名，查「中文 → 英文标准名」候选，通过 CLI 编号菜单
+让用户确认。找不到时提示手动输入英文名。
 
-映射表单一真源：ct-base/references/drug_name_map.json（471 条）。
-开发期通过「本地优先 + ct-base 回退」查找；发布期由 publish_inject.py 注入副本。
-零保密数据，所有映射来自公开 INN/通用名标准翻译。
+词表真源：`ct-py-backend/src/assets/lexicon/drug_name_map.json`（471 条，公开 INN/
+通用名标准翻译，零保密数据）。2026-12-10 起按 §23.8.6 R15.1「词典上收」改为经
+`kw_localize.load_lexicon("drug_name_map")` 薄调用获取——技能端不再携带词典明文，
+发布包内无该 json。后端不可用 → 无词表降级（提示手动输入），不在本地重建（R15.2）。
 """
-import json
-import os
 import sys
-
-# 映射表路径：本地 references/ 优先，回退 ct-base/references/
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_LOCAL_REF = os.path.join(os.path.dirname(_HERE), "references", "drug_name_map.json")
-_CTBASE_REF = os.path.join(os.path.dirname(_HERE), "..", "..", "ct-base", "references", "drug_name_map.json")
-
-_MAP_PATH = None
-if os.path.isfile(_LOCAL_REF):
-    _MAP_PATH = _LOCAL_REF
-elif os.path.isfile(_CTBASE_REF):
-    _MAP_PATH = _CTBASE_REF
 
 _CACHE = None
 
 
 def _load_map():
+    """加载「中文药名 → 英文候选」映射表（后端薄调用，进程内缓存）。"""
     global _CACHE
     if _CACHE is not None:
         return _CACHE
-    if _MAP_PATH is None or not os.path.isfile(_MAP_PATH):
-        _CACHE = {}
-        return _CACHE
-    with open(_MAP_PATH, "r", encoding="utf-8") as f:
-        _CACHE = json.load(f)
-    _CACHE.pop("_meta", None)
+    m = {}
+    try:
+        import kw_localize as _kwl
+        d = _kwl.load_lexicon("drug_name_map")
+        if isinstance(d, dict):
+            m = dict(d)
+            m.pop("_meta", None)
+    except Exception:  # noqa: BLE001 - 薄壳缺失 / 后端不可用 → 无词表降级
+        m = {}
+    _CACHE = m
     return _CACHE
 
 
